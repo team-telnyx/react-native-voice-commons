@@ -55,6 +55,23 @@ function sliceBetween(source, startToken, endToken) {
   return source.slice(start, end + endToken.length);
 }
 
+function findBlockEnd(source, openBraceIndex) {
+  let depth = 0;
+  for (let index = openBraceIndex; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === '{') {
+      depth += 1;
+    } else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return index + 1;
+      }
+    }
+  }
+
+  throw new Error('Unable to find the end of the block');
+}
+
 function createSerialExecutor() {
   let tail = Promise.resolve();
 
@@ -100,6 +117,36 @@ describe('iOS CallKitBridge audio lifecycle', () => {
     expect(reportCallConnected).toContain(
       '} else {\n                manager.verifyAudioAfterConnection(for: uuid)'
     );
+  });
+
+  it('verifies audio after fulfilling a deferred answer action', () => {
+    const pendingAnswerGuard =
+      'if let pendingAction = manager.pendingAnswerActions.removeValue(forKey: uuid) {';
+    const guardIndex = reportCallConnected.indexOf(pendingAnswerGuard);
+    const elseIndex = reportCallConnected.indexOf('} else {', guardIndex);
+    const elseBodyStart = reportCallConnected.indexOf('{', elseIndex);
+    const afterPendingAnswerBlock = reportCallConnected.slice(
+      findBlockEnd(reportCallConnected, elseBodyStart)
+    );
+
+    // Answered calls take the deferred-answer branch, so verification that only lives in the
+    // else branch never runs for them. Reporting connected must still schedule it after the
+    // if/else block, otherwise an answered call whose didActivate never enables WebRTC audio
+    // stays muted and sends no microphone RTP.
+    expect(guardIndex).toBeGreaterThanOrEqual(0);
+    expect(elseIndex).toBeGreaterThan(guardIndex);
+    expect(afterPendingAnswerBlock).toContain('manager.verifyAudioAfterConnection(for: uuid)');
+  });
+
+  it('does not let CallKit activation cancel the post-connection verification', () => {
+    const didActivate = extractFunction(
+      'public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession)'
+    );
+
+    // reportCallConnected schedules verification before didActivate can run. If activation
+    // advanced the lifecycle generation, that pending verification would be skipped and a
+    // failed didActivate would leave the microphone disabled.
+    expect(didActivate).not.toContain('advanceAudioLifecycleGeneration');
   });
 
   it('does not report audio enabled when activation fails', () => {
