@@ -78,6 +78,9 @@ const answerCall = extractFunction('@objc func answerCall(');
 const handleIncomingVoipPush = extractFunction('@objc public func handleVoipPush(');
 const setupCallKit = extractFunction('private func setupCallKit()');
 const reportCallConnected = extractFunction('@objc func reportCallConnected(');
+const didActivate = extractFunction(
+  'public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession)'
+);
 const activateWebRTCAudio = extractFunction('fileprivate func activateWebRTCAudio(');
 const performIncomingRegistrationIfOwned = extractFunction(
   'fileprivate func performIncomingRegistrationIfOwned('
@@ -100,6 +103,28 @@ describe('iOS CallKitBridge audio lifecycle', () => {
     expect(reportCallConnected).toContain(
       '} else {\n                manager.verifyAudioAfterConnection(for: uuid)'
     );
+  });
+
+  it('verifies audio after fulfilling a deferred answer action', () => {
+    // Answered calls take the deferred-answer branch, so verification that only lives in the
+    // else branch never runs for them. Reporting connected must still schedule it after
+    // fulfilling the action, otherwise a call whose CallKit activation fails stays muted and
+    // sends no microphone RTP.
+    const fulfilledIndex = reportCallConnected.indexOf('pendingAction.fulfill()');
+    const elseIndex = reportCallConnected.indexOf('} else {', fulfilledIndex);
+
+    expect(fulfilledIndex).toBeGreaterThanOrEqual(0);
+    expect(elseIndex).toBeGreaterThan(fulfilledIndex);
+    expect(reportCallConnected.slice(fulfilledIndex, elseIndex)).toContain(
+      'manager.verifyAudioAfterConnection(for: uuid)'
+    );
+  });
+
+  it('does not let CallKit activation discard the post-connection verification', () => {
+    // reportCallConnected schedules verification before didActivate can run. If activation
+    // advanced the lifecycle generation, that pending verification would be skipped and a
+    // failed activation would leave the microphone disabled.
+    expect(didActivate).not.toContain('advanceAudioLifecycleGeneration');
   });
 
   it('does not report audio enabled when activation fails', () => {
