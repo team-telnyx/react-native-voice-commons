@@ -414,7 +414,30 @@ export class CallStateController {
     void callKitCoordinator.handlePendingPushCallRemoteEnded(callId, reason).catch((error) => {
       console.error('CallStateController: Failed to end pending push CallKit call:', error);
     });
+
+    // The BYE that triggered this event may belong to a call whose Call object
+    // is still attached to the closed socket of an earlier session (a pending
+    // ringing call kept across a network interruption, VSDK-1423). In that
+    // case the state-listener teardown cannot fire, so drop the tracked call
+    // here to keep the recovery from leaving a stale call behind.
+    this._removeTrackedCallForRemoteEnd(callId);
   };
+
+  /**
+   * Remove a tracked call matching a remotely-ended identity (its signaling
+   * call ID, or the CallKit UUID a push assigned to it). No-op when the call
+   * is not tracked or has already reached a terminal state.
+   */
+  private _removeTrackedCallForRemoteEnd(callId: string): void {
+    const identity = callId?.toLowerCase?.() ?? callId;
+    for (const call of this._callMap.values()) {
+      const callKitUUID = (call.telnyxCall as any)?._callKitUUID;
+      if (call.callId === identity || (callKitUUID && callKitUUID.toLowerCase() === identity)) {
+        this._removeCall(call.callId);
+        return;
+      }
+    }
+  }
 
   private _handleTelnyxCallStateChanged = (telnyxCall: TelnyxCall, state: string): void => {
     console.log(
@@ -471,8 +494,34 @@ export class CallStateController {
 
     // Check if we already have this call (for non-reattached calls)
     if (this._callMap.has(callId) && !isReattached) {
-      console.log('Call already exists:', callId);
-      return;
+      const existingCall = this._callMap.get(callId);
+      const isPendingIncomingCall =
+        existingCall?.currentState === TelnyxCallState.RINGING ||
+        existingCall?.currentState === TelnyxCallState.DROPPED;
+      if (!isPendingIncomingCall) {
+        console.log('Call already exists:', callId);
+        return;
+      }
+
+      // An INVITE for a call still tracked as RINGING or DROPPED is a
+      // re-delivery from the gateway after a network interruption
+      // (VSDK-1423): the socket was re-established and the still-pending
+      // incoming call was offered again. Adopt the replacement call instead
+      // of ignoring it, so the call is answerable again with the same
+      // CallKit presentation it already had.
+      console.log(
+        'CallStateController: Re-delivered INVITE for a pending call, recovering:',
+        callId
+      );
+      this._removeCall(callId);
+      const existingCallKitUUID = callKitCoordinator.isAvailable()
+        ? callKitCoordinator.getCallKitUUID(existingCall.telnyxCall)
+        : null;
+      if (existingCallKitUUID && !(telnyxCall as any)._callKitUUID) {
+        // Keep answering the CallKit call that is already ringing for this
+        // pending call instead of reporting a second incoming call.
+        (telnyxCall as any)._callKitUUID = existingCallKitUUID;
+      }
     }
 
     // Get caller information from the invite message (preferred) or fallback to TelnyxCall

@@ -349,6 +349,15 @@ if (!success) {
 - Network reconnection after connectivity loss
 - App state changes (foreground/background transitions)
 
+**Incoming Calls During A Network Change**
+
+No app-side handling is needed when the network changes (Wi-Fi to cellular, or
+a brief loss) while an incoming call is ringing. The SDK keeps the call
+pending: once the session is restored the gateway re-offers the same call, the
+original CallKit presentation is kept (no second incoming call is reported),
+and the call becomes answerable again. A call that was cancelled remotely
+while the phone was offline is not resurrected.
+
 **Demo App Note**: When using the library in a demo application, the `TelnyxLoginForm` component may do additional storage for UI convenience (pre-filling login forms). This is separate from the library's internal authentication storage and is not required for production apps.
 
 ### Manual Storage Management (Advanced Use Only)
