@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { TelnyxVoipClient } from '../telnyx-voip-client';
 import { TelnyxConnectionState } from '../models/connection-state';
 import { TelnyxCallState, CallStateHelpers } from '../models/call-state';
+import { shouldPreserveReattachingCall } from '../internal/calls/dropped-call-recovery';
 
 interface UseAppStateHandlerOptions {
   voipClient: TelnyxVoipClient;
@@ -66,7 +67,13 @@ export const useAppStateHandler = ({
           })),
         });
 
-        if (!hasActiveCall && disconnectOnBackground) {
+        const hasReattachingCall = shouldPreserveReattachingCall(activeCalls, connectionState);
+
+        if (!hasActiveCall && hasReattachingCall) {
+          log(
+            'AppStateHandler: Dropped call is still recoverable, keeping socket connected for reattach'
+          );
+        } else if (!hasActiveCall && disconnectOnBackground) {
           // Check if there's a push notification call in progress
           const isPushNotificationInProgress = await AsyncStorage.getItem(
             '@push_notification_payload'
