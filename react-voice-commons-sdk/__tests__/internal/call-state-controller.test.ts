@@ -346,9 +346,16 @@ describe('CallStateController', () => {
       controller.setActiveCall('call-1');
       expect(controller.currentActiveCall?.callId).toBe('call-1');
 
+      // clearAllCalls only tears down terminal calls; non-terminal calls
+      // (RINGING/CONNECTING/ACTIVE/HELD) are retained across a socket drop
+      // for reattach recovery (VSDK-1423). Drive call-1 into a terminal
+      // state so clearAllCalls disposes it and resets active-call tracking.
+      mock1.triggerState('dropped');
+
       (controller as any).clearAllCalls();
 
       expect(controller.currentActiveCall).toBeNull();
+      expect(controller.getCall('call-1')).toBeNull();
 
       const mock2 = createMockTelnyxCall('call-2');
       addIncomingCall(mock2.call);
