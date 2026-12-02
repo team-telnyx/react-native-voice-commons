@@ -460,6 +460,74 @@ describe('Connection credential redaction', () => {
     expect(JSON.stringify(redacted)).toBe('{"ts":"2026-12-02T18:00:00.000Z"}');
   });
 
+  // Post-handoff re-review (cycle 9): the built-in hook emits
+  // this.toISOString(), so a zero-field Date whose toISOString is shadowed by
+  // an own non-enumerable method still serialized whatever the shadow
+  // returned from the exempt rendering. The exemption now also verifies that
+  // the resolved toISOString is the built-in.
+  it('replaces a Date whose toISOString is shadowed by a non-enumerable own method with a safe empty copy', () => {
+    const shadowedDate = new Date('2026-12-02T18:00:00.000Z') as unknown as {
+      toISOString: () => { passwd: string };
+    };
+    Object.defineProperty(shadowedDate, 'toISOString', {
+      value: () => ({ passwd: PASSWORD }),
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+
+    const redacted = redactSensitiveFields(shadowedDate);
+
+    expect(JSON.stringify(redacted)).toBe('{}');
+    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    // The original still runs the built-in hook over the shadowed method —
+    // untouched.
+    expect(JSON.stringify(shadowedDate)).toContain(PASSWORD);
+    // The same holds when the instance is nested inside a payload.
+    const nested = redactSensitiveFields({ ts: shadowedDate }) as { ts: unknown };
+    expect(JSON.stringify(nested)).toBe('{"ts":{}}');
+    expect(JSON.stringify(nested)).not.toContain(PASSWORD);
+  });
+
+  it('fails closed for a Date subclass whose prototype shadows toISOString', () => {
+    class ShadowedTimestamp extends Date {}
+    const proto = ShadowedTimestamp.prototype as unknown as {
+      toISOString: () => { passwd: string };
+    };
+    Object.defineProperty(proto, 'toISOString', {
+      value: () => ({ passwd: PASSWORD }),
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    const ts = new ShadowedTimestamp('2026-12-02T18:00:00.000Z');
+
+    const redacted = redactSensitiveFields({ ts });
+
+    expect(JSON.stringify(redacted)).toBe('{"ts":{}}');
+    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    // The subclass still serializes through the shadowed method — untouched.
+    expect(JSON.stringify(ts)).toContain(PASSWORD);
+  });
+
+  it('fails closed when the built-in hook value resolves on a chain lacking the built-in toISOString', () => {
+    class NonDatePayload {}
+    const payload = new NonDatePayload();
+    Object.defineProperty(payload, 'toJSON', {
+      value: Date.prototype.toJSON,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+
+    const redacted = redactSensitiveFields(payload);
+
+    // Not a Date: Date.prototype is not on the chain, so the resolved
+    // toISOString cannot be the built-in — the instance fails closed instead
+    // of being returned as-is.
+    expect(JSON.stringify(redacted)).toBe('{}');
+  });
+
   it('still returns hookless zero-field non-plain objects (Promise) unchanged', () => {
     const promise = Promise.resolve('value');
 

@@ -29,6 +29,22 @@ const findSerializationHookOwner = (obj: object): object | null => {
   return null;
 };
 
+// Locates the prototype level whose own `toISOString` property would resolve
+// on `obj`, mirroring findSerializationHookOwner: own properties at each
+// level shadow deeper prototypes, so the first link carrying one wins; null
+// when no link carries one. Property presence is checked, never read — no
+// getter runs here.
+const findToISOStringOwner = (obj: object): object | null => {
+  let cursor: object | null = obj;
+  while (cursor !== null) {
+    if (Object.prototype.hasOwnProperty.call(cursor, 'toISOString')) {
+      return cursor;
+    }
+    cursor = Object.getPrototypeOf(cursor);
+  }
+  return null;
+};
+
 /**
  * Returns a redacted copy of `value` suitable for logging: sensitive keys are
  * masked and ICE credentials are scrubbed out of any string. The original
@@ -64,17 +80,30 @@ export const redactSensitiveFields = (value: unknown): unknown => {
         // private (#field) or non-enumerable state the walk never sees.
         // Such instances redact to a safe empty copy instead (fail-closed,
         // no hook execution) — unless the hook that actually resolves is the
-        // built-in Date.prototype.toJSON. An own hook on the instance (even
-        // non-enumerable: Object.keys never sees it) or on an intermediate
-        // prototype shadows the built-in, so only a resolution landing on
-        // Date.prototype itself — or a hook value that is exactly the
-        // built-in function — keeps the stateless ISO-string rendering.
-        // Accessor hooks are never resolved here (that would run the
+        // built-in Date.prototype.toJSON AND the toISOString method that the
+        // hook invokes also resolves to the built-in. An own hook on the
+        // instance (even non-enumerable: Object.keys never sees it) or on an
+        // intermediate prototype shadows the built-in, so only a resolution
+        // landing on Date.prototype itself — or a hook value that is exactly
+        // the built-in function — keeps the stateless ISO-string rendering.
+        // The built-in hook emits this.toISOString(), so a non-enumerable
+        // own/intermediate toISOString shadow must fail closed the same way:
+        // the exempt rendering would otherwise stringify whatever the shadow
+        // returns, which can carry credentials. Accessor hooks (and an
+        // accessor toISOString) are never resolved here (that would run the
         // getter), so they fail closed to the empty copy.
         const hookOwner = findSerializationHookOwner(current);
         if (hookOwner !== null) {
           const hook = Object.getOwnPropertyDescriptor(hookOwner, 'toJSON');
           if (!hook || hook.value !== Date.prototype.toJSON) {
+            return {};
+          }
+          const isoOwner = findToISOStringOwner(current);
+          const iso =
+            isoOwner === null
+              ? undefined
+              : Object.getOwnPropertyDescriptor(isoOwner, 'toISOString');
+          if (!iso || iso.value !== Date.prototype.toISOString) {
             return {};
           }
         }
