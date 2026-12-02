@@ -25,6 +25,7 @@ import {
   SECURE_STORAGE_USERNAME_KEY,
   loadStoredCredentials,
   clearSecureCredentialStorage,
+  migrateLegacyCredentialStorage,
   removeSecureItem,
   setSecureItem,
 } from './internal/secure-storage';
@@ -826,7 +827,11 @@ export class TelnyxVoipClient {
 
       // SIP credentials are secrets: store them in secure storage (iOS
       // Keychain / Android EncryptedSharedPreferences), never in plain
-      // AsyncStorage.
+      // AsyncStorage. Migrate first so a login that omits the optional push
+      // token still moves any legacy plain-AsyncStorage copy (e.g. a stored
+      // push token from before this SDK version) into the encrypted store
+      // instead of leaving it extractable in plain storage.
+      await migrateLegacyCredentialStorage();
       await setSecureItem(SECURE_STORAGE_USERNAME_KEY, config.sipUser);
       await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, config.sipPassword);
 
@@ -891,7 +896,11 @@ export class TelnyxVoipClient {
 
       // The credential token is a secret: store it in secure storage (iOS
       // Keychain / Android EncryptedSharedPreferences), never in plain
-      // AsyncStorage.
+      // AsyncStorage. Migrate first so a login that omits the optional push
+      // token still moves any legacy plain-AsyncStorage copy (e.g. a stored
+      // push token from before this SDK version) into the encrypted store
+      // instead of leaving it extractable in plain storage.
+      await migrateLegacyCredentialStorage();
       await setSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY, config.token);
 
       if (config.pushNotificationDeviceToken) {

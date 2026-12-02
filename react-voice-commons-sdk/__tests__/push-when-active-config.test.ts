@@ -1,5 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import EncryptedStorage, { __resetSecureStorageForTests } from 'react-native-encrypted-storage';
+import EncryptedStorage, {
+  __resetSecureStorageForTests,
+  __peekSecureStorageForTests,
+} from 'react-native-encrypted-storage';
 import * as TelnyxSDK from '@telnyx/react-native-voice-sdk';
 import { TelnyxVoipClient } from '../src/telnyx-voip-client';
 import { createCredentialConfig, createTokenConfig } from '../src/models/config';
@@ -365,4 +368,87 @@ describe('push-when-active configuration persistence', () => {
     await expect(client.loginFromStoredConfig()).resolves.toBe(false);
     expect(connect).not.toHaveBeenCalled();
   });
+
+  describe.each([
+    [
+      'credential',
+      () => createCredentialConfig('sip-user', 'sip-password'),
+      'connectWithCredential',
+      'login',
+      [
+        ['@telnyx_username', 'sip-user'],
+        ['@telnyx_password', 'sip-password'],
+      ],
+    ],
+    [
+      'token',
+      () => createTokenConfig('stored-token'),
+      'connectWithToken',
+      'loginWithToken',
+      [['@credential_token', 'stored-token']],
+    ],
+  ])(
+    'legacy plain push-token migration on %s-login writes',
+    (_kind, makeConfig, connectMethod, loginMethod, expectedSecureWrites) => {
+      // In-memory AsyncStorage so the migration's plain-copy removal is
+      // observable. The seed models an installation from before this SDK
+      // version: the push token still lives in plain AsyncStorage and no
+      // install marker has been written yet.
+      let store: Record<string, string>;
+      beforeEach(() => {
+        store = { '@push_token': 'legacy-push-token' };
+        (AsyncStorage.setItem as jest.Mock).mockImplementation(
+          async (key: string, value: string) => {
+            store[key] = value;
+          }
+        );
+        (AsyncStorage.removeItem as jest.Mock).mockImplementation(async (key: string) => {
+          delete store[key];
+        });
+        (AsyncStorage.getItem as jest.Mock).mockImplementation(
+          async (key: string) => store[key] ?? null
+        );
+      });
+
+      it('migrates the legacy plain copy on a login that omits the push token', async () => {
+        const client = new TelnyxVoipClient();
+        const connect = jest
+          .spyOn((client as any)._sessionManager, connectMethod)
+          .mockResolvedValue(undefined);
+
+        await (client as any)[loginMethod](makeConfig());
+        expect(connect).toHaveBeenCalledTimes(1);
+
+        // The legacy push token was copied into the encrypted store and its
+        // plain-AsyncStorage copy was deleted, so the token is no longer
+        // extractable from plain storage even though the login did not carry
+        // a new push token.
+        expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@push_token', 'legacy-push-token');
+        expect(__peekSecureStorageForTests('@push_token')).toBe('legacy-push-token');
+        expect(store['@push_token']).toBeUndefined();
+        // Secrets are never written back to plain AsyncStorage.
+        expect(AsyncStorage.setItem).not.toHaveBeenCalledWith('@push_token', expect.any(String));
+
+        // The login's own credential writes still land in the encrypted store.
+        for (const [key, value] of expectedSecureWrites) {
+          expect(EncryptedStorage.setItem).toHaveBeenCalledWith(key, value);
+        }
+      });
+
+      it('lets an explicit push token win over the migrated legacy copy', async () => {
+        const client = new TelnyxVoipClient();
+        jest.spyOn((client as any)._sessionManager, connectMethod).mockResolvedValue(undefined);
+
+        await (client as any)[loginMethod]({
+          ...makeConfig(),
+          pushNotificationDeviceToken: 'new-push-token',
+        });
+
+        // The explicit token overwrites the migrated value in the encrypted
+        // store; the plain copy stays deleted either way.
+        expect(__peekSecureStorageForTests('@push_token')).toBe('new-push-token');
+        expect(store['@push_token']).toBeUndefined();
+      });
+    }
+  );
 });
