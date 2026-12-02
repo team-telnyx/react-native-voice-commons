@@ -273,12 +273,30 @@ async function removeSecureItem(key) {
   }
 }
 /**
+ * The platform OS, or null when react-native is not importable (non-RN
+ * environments). Inline literal require — same Metro bundling constraint as
+ * the backend requires above.
+ */
+function getPlatformOs() {
+  try {
+    const Platform = require('react-native').Platform;
+    return Platform && typeof Platform.OS === 'string' ? Platform.OS : null;
+  } catch {
+    return null;
+  }
+}
+/**
  * Cross-store migration: credentials written through the encrypted-storage
  * fallback (a native build that did not ship — or had not yet linked —
  * SecureStorageBridge) must follow the app into the native bridge once it
- * becomes available. The two stores are different Keychain services, so a
- * bridge-only read would otherwise never see the fallback values and the
- * previously persisted login would vanish until the user signs in again.
+ * becomes available. iOS only: the bridge and the fallback there use two
+ * different Keychain services, so a bridge-only read would otherwise never
+ * see the fallback values and the previously persisted login would vanish
+ * until the user signs in again. On Android the two backends alias ONE
+ * store — `react-native-encrypted-storage` and this SDK's bridge both write
+ * the same `RN_ENCRYPTED_STORAGE_SHARED_PREF` file — so the bridge already
+ * reads whatever the fallback wrote, and migrating (then deleting the
+ * fallback copy) would erase the bridge's only copy of the credential.
  * Runs best-effort per key on every load: the bridge copy is written before
  * the fallback copy is deleted, a newer bridge value is never overwritten,
  * and a failed migration keeps the fallback copy in place for the next load
@@ -293,6 +311,9 @@ async function migrateFallbackCredentialsToNativeBridge() {
   const bridge = resolveNativeSecureStorageBackend();
   const fallback = resolveEncryptedStorageBackend();
   if (!bridge || !fallback) {
+    return {};
+  }
+  if (getPlatformOs() !== 'ios') {
     return {};
   }
   const retained = {};

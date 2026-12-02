@@ -2,10 +2,13 @@
 <!--
   fullBackupContent (API < 31): excludes the Telnyx voice prefs files from
   Auto Backup. The demo app also sets android:allowBackup="false", so these
-  rules are defense-in-depth: if backup is ever re-enabled, the push token and
-  the pending push payload still stay out of backups.
+  rules are defense-in-depth: if backup is ever re-enabled, the push token,
+  the pending push payload, and the SDK's encrypted credential store
+  (RN_ENCRYPTED_STORAGE_SHARED_PREF, written by the secure-storage bridge and
+  the react-native-encrypted-storage fallback) still stay out of backups.
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
     <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+    <exclude domain="sharedpref" path="RN_ENCRYPTED_STORAGE_SHARED_PREF.xml" />
 </full-backup-content>

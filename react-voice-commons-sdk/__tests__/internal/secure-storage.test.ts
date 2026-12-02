@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NativeModules } from 'react-native';
+import { NativeModules, Platform } from 'react-native';
 import EncryptedStorage, {
   __deleteSecureStorageForTests,
   __peekSecureStorageForTests,
@@ -627,6 +627,42 @@ describe('secure credential storage', () => {
       // one stays behind for the next load to retry.
       expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
       expect(EncryptedStorage.removeItem).not.toHaveBeenCalledWith('@telnyx_username');
+    });
+
+    it('skips the cross-store migration on Android, where both backends alias one store', async () => {
+      // On Android the fallback backend and this SDK's bridge write the SAME
+      // SharedPreferences file (RN_ENCRYPTED_STORAGE_SHARED_PREF), so the
+      // bridge already reads whatever the fallback wrote — and the migration's
+      // trailing fallback deletion would erase the bridge's only copy of the
+      // credential.
+      const previousOS = Platform.OS;
+      (Platform as { OS: string }).OS = 'android';
+      try {
+        (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+          key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+        );
+        await EncryptedStorage.setItem(SECURE_STORAGE_USERNAME_KEY, 'fallback-user');
+
+        // The bridge reads the same store the fallback wrote.
+        const nativeBridge = makeNativeBridge();
+        (nativeBridge.getSecureItem as jest.Mock).mockImplementation(async (key: string) =>
+          __peekSecureStorageForTests(key)
+        );
+        setNativeBridge(nativeBridge);
+        resetSecureBackendForTesting();
+
+        await expect(loadStoredCredentials()).resolves.toMatchObject({
+          username: 'fallback-user',
+        });
+
+        expect(nativeBridge.setSecureItem).not.toHaveBeenCalled();
+        expect(EncryptedStorage.removeItem).not.toHaveBeenCalled();
+        // The shared copy survives: the next bridge read still sees it.
+        expect(__peekSecureStorageForTests(SECURE_STORAGE_USERNAME_KEY)).toBe('fallback-user');
+        await expect(getSecureItem(SECURE_STORAGE_USERNAME_KEY)).resolves.toBe('fallback-user');
+      } finally {
+        (Platform as { OS: string }).OS = previousOS;
+      }
     });
   });
 
