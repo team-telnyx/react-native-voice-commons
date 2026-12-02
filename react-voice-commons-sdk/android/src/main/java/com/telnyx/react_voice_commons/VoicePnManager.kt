@@ -18,6 +18,14 @@ object VoicePnManager {
     private const val PENDING_PUSH_METADATA_KEY = "pending_push_metadata"
     private const val MISSED_CALL_NOTIFICATIONS_ENABLED = "telnyx_enable_missed_call_notifications"
     private const val INCOMING_CALL_RINGTONE_RESOURCE = "telnyx_incoming_call_ringtone_resource"
+
+    // Serializes secure-store recovery (evict + recreate) and the pending push
+    // action/metadata pair. Concurrent callers (the FCM/notification paths and
+    // the React Native bridge share one process) must not interleave the delete
+    // and recreate of the secure store — a second recovery could evict a freshly
+    // recreated store — or split an action from its payload across overlapping
+    // updates.
+    private val secureStoreLock = Any()
     
     private fun getSharedPreferences(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -43,12 +51,22 @@ object VoicePnManager {
      * in that case.
      */
     private fun getSecureSharedPreferences(context: Context): SharedPreferences {
-        return try {
-            createSecureSharedPreferences(context)
+        try {
+            return createSecureSharedPreferences(context)
         } catch (e: Exception) {
             Log.e(TAG, "Secure store unreadable; recreating it", e)
+        }
+        synchronized(secureStoreLock) {
+            // Another caller may have already evicted and recreated the store while this
+            // thread waited for the lock; only delete when creation still fails so the
+            // serialized sequence cannot evict a store another caller just healed.
+            try {
+                return createSecureSharedPreferences(context)
+            } catch (e2: Exception) {
+                Log.e(TAG, "Secure store still unreadable; recreating it", e2)
+            }
             deleteSecureStore(context)
-            createSecureSharedPreferences(context)
+            return createSecureSharedPreferences(context)
         }
     }
 
@@ -233,40 +251,48 @@ object VoicePnManager {
     // PnModule functions
     fun setPendingPushAction(context: Context, action: String, metadata: String) {
         Log.d(TAG, "setPendingPushAction called with action: $action")
-        val editor = getSharedPreferences(context).edit()
-        // The action label is not sensitive (it is one of "incoming_call",
-        // "answer", "reject") and stays in the plain prefs. The payload it
-        // belongs to — caller/call metadata from the FCM push — is stored
-        // encrypted: this is the key the Android incoming-call fallback
-        // (TelnyxNotificationHelper) and the notification action receiver
-        // actually write and read.
-        editor.putString("pending_push_action", action)
-        editor.apply()
-        setSecureValue(context, PENDING_PUSH_METADATA_KEY, metadata)
+        synchronized(secureStoreLock) {
+            val editor = getSharedPreferences(context).edit()
+            // The action label is not sensitive (it is one of "incoming_call",
+            // "answer", "reject") and stays in the plain prefs. The payload it
+            // belongs to — caller/call metadata from the FCM push — is stored
+            // encrypted: this is the key the Android incoming-call fallback
+            // (TelnyxNotificationHelper) and the notification action receiver
+            // actually write and read. Holding the lock across both writes (and
+            // across readers) keeps an overlapping update from pairing one
+            // caller's action label with another caller's payload.
+            editor.putString("pending_push_action", action)
+            editor.apply()
+            setSecureValue(context, PENDING_PUSH_METADATA_KEY, metadata)
+        }
     }
 
     fun getPendingPushAction(context: Context): Pair<String?, String?> {
         Log.d(TAG, "getPendingPushAction called")
-        val prefs = getSharedPreferences(context)
-        val action = prefs.getString("pending_push_action", null)
-        // getSecureValue migrates any legacy plaintext copy into the encrypted
-        // store and removes it only after the encrypted write succeeds, so an
-        // upgrade keeps the pending payload working.
-        val metadata = getSecureValue(context, PENDING_PUSH_METADATA_KEY)
-        return Pair(action, metadata)
+        synchronized(secureStoreLock) {
+            val prefs = getSharedPreferences(context)
+            val action = prefs.getString("pending_push_action", null)
+            // getSecureValue migrates any legacy plaintext copy into the encrypted
+            // store and removes it only after the encrypted write succeeds, so an
+            // upgrade keeps the pending payload working.
+            val metadata = getSecureValue(context, PENDING_PUSH_METADATA_KEY)
+            return Pair(action, metadata)
+        }
     }
 
     fun clearPendingPushAction(context: Context): Boolean {
         Log.d(TAG, "clearPendingPushAction called")
-        try {
-            getSecureSharedPreferences(context).edit().remove(PENDING_PUSH_METADATA_KEY).apply()
-        } catch (e: Exception) {
-            Log.e(TAG, "Secure storage unavailable; clearing legacy value for '$PENDING_PUSH_METADATA_KEY'", e)
+        synchronized(secureStoreLock) {
+            try {
+                getSecureSharedPreferences(context).edit().remove(PENDING_PUSH_METADATA_KEY).apply()
+            } catch (e: Exception) {
+                Log.e(TAG, "Secure storage unavailable; clearing legacy value for '$PENDING_PUSH_METADATA_KEY'", e)
+            }
+            val editor = getSharedPreferences(context).edit()
+            editor.remove("pending_push_action")
+            editor.remove(PENDING_PUSH_METADATA_KEY)
+            editor.apply()
         }
-        val editor = getSharedPreferences(context).edit()
-        editor.remove("pending_push_action")
-        editor.remove(PENDING_PUSH_METADATA_KEY)
-        editor.apply()
         return true
     }
     
