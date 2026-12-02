@@ -24,6 +24,60 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 // "PASSWD") gets the same protection.
 const RAW_JSON_CREDENTIAL_RE =
   /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
+// A raw frame may also carry a sensitive key written with legal JSON
+// escapes (`pass\u0077d` decodes to `passwd`). When such a frame is
+// malformed elsewhere — or its raw text reaches a log line before parsing —
+// the plain matcher above never sees the decoded name, so escaped spellings
+// need their own pass: match any quoted key/value pair, decode the key, and
+// redact the value only when the decoded name is sensitive. The key text is
+// kept verbatim (only the value is masked), like the plain matcher. The
+// pass runs only when the string contains a backslash — no escape sequence
+// can exist without one — and decodes only key tokens that themselves carry
+// one, so every escape-free spelling stays on the plain matcher.
+const RAW_JSON_ESCAPED_KEY_RE =
+  /"((?:\\.|[^"\\])*)"(\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
+// A key token decodes to a sensitive name only if it is at most six source
+// characters per decoded character (`\uXXXX`); the longest sensitive name is
+// `usernamefragment` (16 chars), so a token longer than 6 * 16 can never
+// decode to one (decoding never lengthens a token). The cap also bounds the
+// JSON.parse cost on adversarial "key" tokens in logged text.
+const MAX_DECODE_KEY_TOKEN_LENGTH = 128;
+
+// Decodes one raw-frame key token. Returns null when the token carries no
+// escape (the plain matcher already covers every literal name
+// case-insensitively), exceeds the length cap, or is not a valid JSON
+// string — an invalid escape never hides a decodable name, so the matched
+// text is left untouched (fail-closed, no throw). JSON.parse is safe here:
+// it decodes a short token and never runs user code.
+const decodeJsonKeyToken = (token: string): string | null => {
+  if (token.length > MAX_DECODE_KEY_TOKEN_LENGTH) {
+    return null;
+  }
+  if (!token.includes('\\')) {
+    return null;
+  }
+  try {
+    return JSON.parse(`"${token}"`) as string;
+  } catch {
+    return null;
+  }
+};
+
+// Replacer for the escaped-key pass: redact the value only when the decoded
+// key is a sensitive name; otherwise hand the matched text back unchanged.
+const replaceEscapedCredentialPair = (
+  match: string,
+  keyToken: string,
+  keyWithSeparator: string,
+  value: string,
+  closingQuote: string
+): string => {
+  const decoded = decodeJsonKeyToken(keyToken);
+  if (decoded === null || !SENSITIVE_FIELDS.has(decoded.toLowerCase())) {
+    return match;
+  }
+  return `"${keyToken}"${keyWithSeparator}${REDACTED_VALUE}${closingQuote}`;
+};
 // Trickle ICE candidates carry the same username fragment as a space-delimited
 // `ufrag <value>` attribute inside the candidate string (the SDP path renders
 // it as `a=ice-ufrag:`), so the scrubber masks the value wherever a
@@ -85,10 +139,15 @@ export const redactSensitiveFields = (value: unknown): unknown => {
 
   const walk = (current: unknown, depth: number): unknown => {
     if (typeof current === 'string') {
-      return current
+      let scrubbed = current
         .replace(SDP_CREDENTIAL_RE, `$1${REDACTED_VALUE}`)
-        .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`)
-        .replace(CANDIDATE_UFRAG_RE, `ufrag ${REDACTED_VALUE}`);
+        .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`);
+      // Escape sequences can only exist where a backslash exists; strings
+      // without one are fully covered by the plain matchers above.
+      if (current.includes('\\')) {
+        scrubbed = scrubbed.replace(RAW_JSON_ESCAPED_KEY_RE, replaceEscapedCredentialPair);
+      }
+      return scrubbed.replace(CANDIDATE_UFRAG_RE, `ufrag ${REDACTED_VALUE}`);
     }
     if (depth > MAX_REDACTION_DEPTH) {
       return REDACTED_VALUE;
