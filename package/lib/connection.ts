@@ -178,21 +178,28 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       return;
     }
 
-    // The log copy must never gate delivery: if redaction throws (e.g. an
-    // enumerable getter that throws), fall back to a fail-closed marker and
-    // let the send proceed — a redaction failure must not silently drop the
-    // signaling message, and the un-redactable original must never reach the
-    // log either.
-    let logCopy: unknown = '[REDACTED]';
+    // The log copy must never gate delivery, and it must never read the
+    // original's accessors: redactSensitiveFields walks enumerable own
+    // properties, so redacting `msg` directly would evaluate every stateful
+    // getter BEFORE `JSON.stringify` reads it — a second read can throw
+    // inside `JSON.stringify` (dropping a previously successful send) or
+    // return an incrementing value (changing the transmitted payload), even
+    // when debug logging is disabled. Serialize the original exactly once
+    // and derive the redacted copy from the parsed wire: plain data with no
+    // getters or hooks left to run. A redaction failure still fails closed
+    // to the marker and never silently drops the message, and the
+    // un-redactable original must never reach the log either.
     try {
-      logCopy = redactSensitiveFields(msg);
-    } catch (error) {
-      log.debug('Sending message to gateway (redaction failed)');
-    }
+      const wire = JSON.stringify(msg);
+      let logCopy: unknown = '[REDACTED]';
+      try {
+        logCopy = redactSensitiveFields(JSON.parse(wire));
+      } catch (error) {
+        log.debug('Sending message to gateway (redaction failed)');
+      }
 
-    try {
       log.debug('Sending message to gateway', logCopy);
-      this.socket.send(JSON.stringify(msg));
+      this.socket.send(wire);
       // Only stamp activity AFTER a successful send so a throwing/queued
       // send doesn't make a dead socket look fresh to isFresh() callers.
       this._lastActivityAt = Date.now();

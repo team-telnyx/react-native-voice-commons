@@ -795,10 +795,15 @@ describe('Connection credential redaction', () => {
 
     connection.send(payload);
 
-    // The logged copy is a plain array: its elements are walked and the
-    // subclass hook never runs on it.
-    expect(loggedText()).toContain('public-payload-element');
-    expect(loggedText()).not.toContain(closedOverToken);
+    // The redacted copy now derives from the serialized wire: the subclass
+    // hook runs exactly once — inside JSON.stringify, exactly as for
+    // delivery — and its output is what the gateway receives. The copy is
+    // parsed from that wire, so the closed-over token never reaches the log
+    // (its login_token key is masked) and the hook is never run by the
+    // redactor itself.
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(closedOverToken);
     // The original payload still serializes through its own hook — the
     // gateway receives it untouched.
     expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify(payload));
@@ -823,14 +828,17 @@ describe('Connection credential redaction', () => {
     expect(text).not.toContain(ICE_UFRAG);
   });
 
-  it('delivers a payload whose log redaction fails instead of dropping it', () => {
+  it('delivers a payload whose log redaction used to throw instead of dropping it', () => {
     openSocket();
 
-    // JSON.stringify succeeds (the toJSON hook avoids the getter), but the
-    // redaction walk touches the throwing enumerable getter.
+    // JSON.stringify succeeds through the toJSON hook — which never reads
+    // the getter — but the redaction walk used to touch the throwing
+    // enumerable getter on the original before serialization.
+    let reads = 0;
     const payload: any = {};
     Object.defineProperty(payload, 'params', {
       get() {
+        reads += 1;
         throw new Error('getter exploded');
       },
       enumerable: true,
@@ -843,9 +851,97 @@ describe('Connection credential redaction', () => {
     // Delivery still happens: the original payload serializes through its
     // own hook and reaches the socket.
     expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify(payload));
-    // The log copy fails closed to the redacted marker — never the original,
-    // and the redaction failure never propagates to the caller.
-    expect(loggedText()).toContain(REDACTED);
+    // The throwing getter is never evaluated at all: serialization resolves
+    // the hook, and the redacted copy derives from the serialized wire, so
+    // nothing walks the original's accessors.
+    expect(reads).toBe(0);
+    // ...and the getter's error text never reaches the log.
+    expect(loggedText()).not.toContain('getter exploded');
+  });
+
+  it('evaluates an outbound stateful getter exactly once — serialization, not the log pass', () => {
+    openSocket();
+
+    // The getter succeeds on its first read and throws on a second one.
+    // Redacting the original directly would evaluate it before serialization:
+    // the second read (inside JSON.stringify) then throws and drops an
+    // otherwise-successful send.
+    let reads = 0;
+    const payload: any = {};
+    Object.defineProperty(payload, 'passwd', {
+      get() {
+        reads += 1;
+        if (reads === 1) {
+          return PASSWORD;
+        }
+        throw new Error(`getter exploded on read ${reads}`);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    connection.send(payload);
+
+    // The getter ran exactly once — inside JSON.stringify for the wire.
+    expect(reads).toBe(1);
+    // The first-read value is what the gateway receives...
+    expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify({ passwd: PASSWORD }));
+    // ...and the log copy is redacted — never the plaintext credential.
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain('getter exploded');
+  });
+
+  it('transmits the first getter read — an incrementing getter is not re-evaluated by the log pass', () => {
+    openSocket();
+
+    // A getter returning incrementing values: the transmitted payload must
+    // stay the value serialization saw, not a later read from the log pass.
+    let reads = 0;
+    const payload: any = {};
+    Object.defineProperty(payload, 'counter', {
+      get() {
+        reads += 1;
+        return `seq-${reads}`;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    connection.send(payload);
+
+    expect(reads).toBe(1);
+    expect(mockSocket.send).toHaveBeenCalledWith('{"counter":"seq-1"}');
+  });
+
+  it('delivers a payload whose non-sensitive getter throws on the second read', () => {
+    openSocket();
+
+    // The finding's first scenario: a getter that succeeds only on its first
+    // read. Redacting the original directly evaluated it once, and
+    // JSON.stringify then read it again — the second read threw and dropped
+    // an otherwise-successful send. The log copy now derives from the
+    // serialized wire, so the getter runs exactly once and delivery is not
+    // affected.
+    let reads = 0;
+    const payload: any = {};
+    Object.defineProperty(payload, 'state', {
+      get() {
+        reads += 1;
+        if (reads === 1) {
+          return 'first-read-ok';
+        }
+        throw new Error(`getter exploded on read ${reads}`);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    connection.send(payload);
+
+    expect(reads).toBe(1);
+    expect(mockSocket.send).toHaveBeenCalledWith('{"state":"first-read-ok"}');
     expect(loggedText()).not.toContain('getter exploded');
   });
 
