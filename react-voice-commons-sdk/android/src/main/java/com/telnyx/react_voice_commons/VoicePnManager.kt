@@ -2,6 +2,7 @@ package com.telnyx.react_voice_commons
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -66,12 +67,24 @@ object VoicePnManager {
 
     private fun deleteSecureStore(context: Context) {
         try {
-            val prefsFile = File(
-                context.applicationInfo.dataDir,
-                "shared_prefs/$SECURE_PREFS_NAME.xml"
-            )
-            if (prefsFile.exists()) {
-                prefsFile.delete()
+            // A SharedPreferences instance already cached for SECURE_PREFS_NAME keeps the
+            // undecryptable keyset in memory: deleting only the backing file does not evict
+            // it, so the recreate below would read the same corrupt keyset and throw again
+            // until the process restarted. Clear the cached entries, evict the instance for
+            // the name (deleteSharedPreferences on API 24+ also removes the backing file),
+            // and delete the files directly on API 21-23, so the next create starts clean.
+            val cached = context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+            cached.edit().clear().commit()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                context.deleteSharedPreferences(SECURE_PREFS_NAME)
+            } else {
+                val sharedPrefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
+                for (suffix in listOf(".xml", ".xml.bak", ".xml.new")) {
+                    val prefsFile = File(sharedPrefsDir, SECURE_PREFS_NAME + suffix)
+                    if (prefsFile.exists()) {
+                        prefsFile.delete()
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Could not delete unreadable secure store", e)
