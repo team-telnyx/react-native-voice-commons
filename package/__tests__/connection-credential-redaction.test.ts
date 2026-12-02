@@ -26,6 +26,7 @@ const PASSWORD = 'sup3r-s3cret-passwd!';
 const LOGIN_TOKEN = 'login-token-abc123def456';
 const ICE_PWD = 'asbdclpr0topsecreticepwd';
 const ICE_UFRAG = '8hhietopsecretufrag';
+const NUMERIC_PASSWORD = '987654321';
 const SDP = [
   'v=0',
   'o=- 1753331097 1753331099 IN IP4 185.246.41.194',
@@ -306,6 +307,40 @@ describe('Connection credential redaction', () => {
     expect(redactedClosed).toContain(`"passwd":"${REDACTED}"`);
     // The non-credential remainder survives in the closed case.
     expect(redactedClosed).toContain('"id":"x"');
+  });
+
+  it('redacts numeric credential literals from a raw message that fails to parse', () => {
+    // A numeric SIP password is a legal runtime value despite the TypeScript
+    // annotation: the structured-object path masks a sensitive key whatever
+    // the value type, but only when the frame parses. A frame truncated
+    // mid-value never parses, so its raw text reaches the error log and the
+    // raw matcher must redact the bare number too — through the next
+    // delimiter or end of string.
+    const truncated = `{"params":{"passwd":${NUMERIC_PASSWORD},"x":`; // cut mid-object
+    const closed = `{"params":{"passwd":${NUMERIC_PASSWORD},"x":null}`; // numeric value, closed frame
+
+    const redactedTruncated = redactSensitiveFields(truncated);
+    const redactedClosed = redactSensitiveFields(closed);
+
+    expect(redactedTruncated).not.toContain(NUMERIC_PASSWORD);
+    expect(redactedTruncated).toContain(`"passwd":${REDACTED}`);
+    expect(redactedClosed).not.toContain(NUMERIC_PASSWORD);
+    expect(redactedClosed).toContain(`"passwd":${REDACTED}`);
+    // The non-credential remainder survives in the closed case.
+    expect(redactedClosed).toContain('"x":null');
+  });
+
+  it('redacts numeric and boolean credential literals end-to-end', () => {
+    openSocket();
+    // End-to-end: the truncated numeric frame reaches the parse-failure log
+    // line; a closed boolean literal masks the same way through the raw
+    // matcher (the structured path already masks any value type by key).
+    const rawFrame = `{"method":"login","params":{"passwd":${NUMERIC_PASSWORD},"x":`;
+    messageCallbacks.forEach((callback) => callback(rawFrame));
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(NUMERIC_PASSWORD);
+    expect(redactSensitiveFields('{"passwd":true,"id":1}')).toBe(`{"passwd":${REDACTED},"id":1}`);
   });
 
   it('redacts credential values that contain JSON-escaped quotes', () => {

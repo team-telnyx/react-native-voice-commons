@@ -24,6 +24,18 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 // "PASSWD") gets the same protection.
 const RAW_JSON_CREDENTIAL_RE =
   /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
+// Bare JSON primitive literals (number / bool / null) after a sensitive key:
+// the structured-object path masks a sensitive key whatever the value type,
+// but only when the frame parses. A JavaScript caller can supply a numeric
+// SIP password despite the TypeScript annotation, and a frame truncated
+// mid-value never parses, so its raw text reaches the log line unchanged —
+// the raw matcher must therefore redact bare primitive literals too. A
+// number matches its well-formed run: it stops at the next delimiter (`,`,
+// `}`, `]`) or end of string; the keyword forms match as prefixes, which
+// fails safe by over-redacting rather than leaking. Runs after the quoted
+// matcher so an already-redacted string value never re-matches.
+const RAW_JSON_PRIMITIVE_CREDENTIAL_RE =
+  /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/gi;
 // A raw frame may also carry a sensitive key written with legal JSON
 // escapes (`pass\u0077d` decodes to `passwd`). When such a frame is
 // malformed elsewhere — or its raw text reaches a log line before parsing —
@@ -141,7 +153,8 @@ export const redactSensitiveFields = (value: unknown): unknown => {
     if (typeof current === 'string') {
       let scrubbed = current
         .replace(SDP_CREDENTIAL_RE, `$1${REDACTED_VALUE}`)
-        .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`);
+        .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`)
+        .replace(RAW_JSON_PRIMITIVE_CREDENTIAL_RE, `$1${REDACTED_VALUE}`);
       // Escape sequences can only exist where a backslash exists; strings
       // without one are fully covered by the plain matchers above.
       if (current.includes('\\')) {
