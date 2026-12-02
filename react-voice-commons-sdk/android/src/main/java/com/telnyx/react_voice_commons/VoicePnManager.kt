@@ -13,6 +13,7 @@ object VoicePnManager {
     private const val SECURE_PREFS_NAME = "telnyx_voice_secure_prefs"
     private const val VOIP_TOKEN_KEY = "voip_token"
     private const val PENDING_VOIP_PUSH_KEY = "pending_voip_push"
+    private const val PENDING_PUSH_METADATA_KEY = "pending_push_metadata"
     private const val MISSED_CALL_NOTIFICATIONS_ENABLED = "telnyx_enable_missed_call_notifications"
     private const val INCOMING_CALL_RINGTONE_RESOURCE = "telnyx_incoming_call_ringtone_resource"
     
@@ -186,24 +187,37 @@ object VoicePnManager {
     fun setPendingPushAction(context: Context, action: String, metadata: String) {
         Log.d(TAG, "setPendingPushAction called with action: $action")
         val editor = getSharedPreferences(context).edit()
+        // The action label is not sensitive (it is one of "incoming_call",
+        // "answer", "reject") and stays in the plain prefs. The payload it
+        // belongs to — caller/call metadata from the FCM push — is stored
+        // encrypted: this is the key the Android incoming-call fallback
+        // (TelnyxNotificationHelper) and the notification action receiver
+        // actually write and read.
         editor.putString("pending_push_action", action)
-        editor.putString("pending_push_metadata", metadata)
-        editor.apply()
+        setSecureValue(context, PENDING_PUSH_METADATA_KEY, metadata)
     }
-    
+
     fun getPendingPushAction(context: Context): Pair<String?, String?> {
         Log.d(TAG, "getPendingPushAction called")
         val prefs = getSharedPreferences(context)
         val action = prefs.getString("pending_push_action", null)
-        val metadata = prefs.getString("pending_push_metadata", null)
+        // getSecureValue migrates any legacy plaintext copy into the encrypted
+        // store and removes it only after the encrypted write succeeds, so an
+        // upgrade keeps the pending payload working.
+        val metadata = getSecureValue(context, PENDING_PUSH_METADATA_KEY)
         return Pair(action, metadata)
     }
-    
+
     fun clearPendingPushAction(context: Context): Boolean {
         Log.d(TAG, "clearPendingPushAction called")
+        try {
+            getSecureSharedPreferences(context).edit().remove(PENDING_PUSH_METADATA_KEY).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Secure storage unavailable; clearing legacy value for '$PENDING_PUSH_METADATA_KEY'", e)
+        }
         val editor = getSharedPreferences(context).edit()
         editor.remove("pending_push_action")
-        editor.remove("pending_push_metadata")
+        editor.remove(PENDING_PUSH_METADATA_KEY)
         editor.apply()
         return true
     }
