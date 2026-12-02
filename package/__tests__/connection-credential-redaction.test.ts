@@ -139,6 +139,35 @@ describe('Connection credential redaction', () => {
     expect(socketMessage.mock.calls[0][0].result.sdp).toBe(sdp);
   });
 
+  it('redacts credential keys regardless of case in raw frames', () => {
+    // The structured-object path normalizes keys with toLowerCase(), so the
+    // raw fallback must match case-insensitively too: a truncated frame whose
+    // credential key uses different casing (e.g. "PASSWD") would otherwise
+    // reach the parse-failure log line unredacted.
+    const truncatedUppercase = `{"params":{"PASSWD":"${PASSWORD}`; // frame cut mid-value
+    const closedMixedCase = `{"params":{"Ice-Pwd":"${ICE_PWD}","id":"x"}`; // well-formed value
+
+    const redactedTruncated = redactSensitiveFields(truncatedUppercase);
+    const redactedClosed = redactSensitiveFields(closedMixedCase);
+
+    expect(redactedTruncated).not.toContain(PASSWORD);
+    expect(redactedTruncated).toContain(`"PASSWD":"${REDACTED}`);
+    // The key text is preserved verbatim; only the value is masked.
+    expect(redactedClosed).not.toContain(ICE_PWD);
+    expect(redactedClosed).toContain(`"Ice-Pwd":"${REDACTED}"`);
+    // The non-credential remainder survives in the closed case.
+    expect(redactedClosed).toContain('"id":"x"');
+
+    // End-to-end: the differently-cased truncated frame reaches the
+    // parse-failure log line through safeParseMessage and must arrive
+    // redacted, exactly like the lowercase-key frames above.
+    openSocket();
+    messageCallbacks.forEach((callback) => callback(truncatedUppercase));
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(PASSWORD);
+  });
+
   it('redacts credentials from a raw message that fails to parse', () => {
     openSocket();
     // A frame truncated before the closing quotes is not valid JSON: JSON.parse

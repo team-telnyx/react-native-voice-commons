@@ -9,9 +9,12 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 // The closing quote is optional so a frame truncated mid-value (JSON parsing
 // fails, the raw text reaches a log line) still redacts through end of string.
 // Inside the value, a backslash escape (`\"`, `\\`, ...) is consumed as a unit
-// so a JSON-escaped quote inside a credential cannot terminate it early.
+// so a JSON-escaped quote inside a credential cannot terminate it early. The
+// key match is case-insensitive: the structured-object path normalizes keys
+// with toLowerCase(), so a raw frame carrying a differently-cased key (e.g.
+// "PASSWD") gets the same protection.
 const RAW_JSON_CREDENTIAL_RE =
-  /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")((?:\\.|[^"\\])*)("?)/g;
+  /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
 
 // Locates the prototype level whose own `toJSON` property is the hook that
 // JSON.stringify would resolve on `obj`: own properties at each level shadow
