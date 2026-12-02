@@ -468,7 +468,7 @@ export class Peer {
   };
 
   private onIceCandidate = (ev: RTCIceCandidateEvent<'icecandidate'>) => {
-    log.debug('[Peer] ICE candidate', ev);
+    log.debug('[Peer] ICE candidate', redactSensitiveFields(ev));
 
     // Report to WebRTCReporter if available
     if (this.reporter && ev.candidate) {

@@ -325,4 +325,74 @@ describe('message log redaction beyond the connection boundary', () => {
     // The original message keeps its real SDP — only the log copy is redacted.
     expect((invite as any).params.sdp).toBe(SDP);
   });
+
+  // Codex P2 (2026-12-02, post-41e9116 review): a local trickle candidate
+  // still reached the raw debug calls before the outbound message hits the
+  // redacted connection log — once in Peer.onIceCandidate and again in
+  // WebRTCReporter.onIceCandidate when debug reporting is active. Both
+  // candidates carry the same `ufrag <value>` credential, so each site must
+  // pass its log argument through the redactor.
+  it('redacts the local ICE candidate in the peer debug log', () => {
+    const peer = new Peer({ destinationNumber: '+1555****4567' } as any).createPeerConnection();
+    const ev = {
+      candidate: {
+        candidate:
+          'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host generation 0 ufrag 8hhietopsecretufrag network-id 3',
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+        usernameFragment: '8hhi',
+      },
+    };
+
+    (peer as any).onIceCandidate(ev as any);
+
+    const matched = debugSpy.mock.calls.find((c) =>
+      c.some((a) => typeof a === 'string' && a.includes('[Peer] ICE candidate'))
+    );
+    expect(matched).toBeDefined();
+    const rendered = JSON.stringify(matched);
+    expect(rendered).toContain('[REDACTED]');
+    expect(rendered).not.toContain(ICE_UFRAG);
+    // The structured usernameFragment fragment is masked with the string form.
+    expect(rendered).not.toContain('8hhi');
+    // Non-credential candidate fields survive in the log copy.
+    expect(rendered).toContain('candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host');
+  });
+
+  it('redacts the ICE candidate in the WebRTCReporter debug log', () => {
+    const { WebRTCReporter } =
+      require('../lib/webrtc-reporter.ts') as typeof import('../lib/webrtc-reporter');
+    const connection = { send: jest.fn() };
+    const reporter = new WebRTCReporter({
+      connection,
+      peerId: 'reporter-peer',
+      connectionId: 'reporter-connection',
+      peerConnection: {},
+    } as any);
+    // The debug line sits behind the debugReportStarted gate; enable it
+    // directly so the test does not need the stats timer.
+    (reporter as any).debugReportStarted = true;
+    const candidate = {
+      candidate:
+        'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host generation 0 ufrag 8hhietopsecretufrag network-id 3',
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+      usernameFragment: '8hhi',
+    };
+
+    reporter.onIceCandidate(candidate as any);
+
+    const matched = debugSpy.mock.calls.find((c) =>
+      c.some((a) => typeof a === 'string' && a.includes('[WebRTCReporter] ICE candidate'))
+    );
+    expect(matched).toBeDefined();
+    const rendered = JSON.stringify(matched);
+    expect(rendered).toContain('[REDACTED]');
+    expect(rendered).not.toContain(ICE_UFRAG);
+    expect(rendered).not.toContain('8hhi');
+    expect(rendered).toContain('candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host');
+    // Behavior is unchanged: the debug report still carries the real candidate.
+    expect(connection.send).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(connection.send.mock.calls[0][0])).toContain(ICE_UFRAG);
+  });
 });

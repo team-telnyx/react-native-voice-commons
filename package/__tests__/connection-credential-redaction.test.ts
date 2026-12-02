@@ -198,6 +198,58 @@ describe('Connection credential redaction', () => {
     expect(text).not.toContain('8hhietopsecretufrag');
   });
 
+  // Codex P2 (2026-12-02, post-41e9116 review): the reporter copies the ICE
+  // username fragment out of a local candidate into `data.usernameFragment`
+  // and sends that object through Connection.send. The candidate string is
+  // scrubbed by the candidate rule, but a bare `usernameFragment` field is a
+  // structured key, so the structured redaction must mask it like its sibling
+  // ICE-credential keys.
+  it('redacts the usernameFragment structured field', () => {
+    const redacted = redactSensitiveFields({
+      candidate: 'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host ufrag xyz',
+      usernameFragment: ICE_UFRAG,
+    }) as { candidate: string; usernameFragment: string };
+
+    expect(redacted.usernameFragment).toBe(REDACTED);
+    expect(JSON.stringify(redacted)).not.toContain(ICE_UFRAG);
+    // The candidate string attribute is masked by the string scrubber.
+    expect(redacted.candidate).toContain(`ufrag ${REDACTED}`);
+  });
+
+  it('redacts the usernameFragment from the outbound gateway debug log', () => {
+    openSocket();
+
+    connection.send({
+      method: 'telnyx_debug',
+      params: {
+        debugStatsId: 'report-1',
+        data: {
+          candidate: 'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host ufrag xyz',
+          usernameFragment: ICE_UFRAG,
+        },
+      },
+    });
+
+    const text = loggedText();
+    expect(text).toContain('Sending message to gateway');
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(ICE_UFRAG);
+    expect(text).not.toContain('xyz');
+    // Behavior is unchanged: the gateway still receives the real payload.
+    expect(mockSocket.send).toHaveBeenCalledWith(
+      JSON.stringify({
+        method: 'telnyx_debug',
+        params: {
+          debugStatsId: 'report-1',
+          data: {
+            candidate: 'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host ufrag xyz',
+            usernameFragment: ICE_UFRAG,
+          },
+        },
+      })
+    );
+  });
+
   it('redacts credential keys regardless of case in raw frames', () => {
     // The structured-object path normalizes keys with toLowerCase(), so the
     // raw fallback must match case-insensitively too: a truncated frame whose

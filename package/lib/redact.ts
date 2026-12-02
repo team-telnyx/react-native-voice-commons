@@ -1,7 +1,16 @@
 const REDACTED_VALUE = '[REDACTED]';
 // Gateway login credentials and ICE credentials that must never reach a
-// debug log line.
-const SENSITIVE_FIELDS = new Set(['passwd', 'login_token', 'ice-pwd', 'ice-ufrag']);
+// debug log line. `usernamefragment` is the normalized form of the
+// RTCIceCandidate `usernameFragment` field — the ICE username fragment the
+// reporter copies out of a local candidate — so the structured-object path
+// masks it the same way as the SDP/candidate string forms.
+const SENSITIVE_FIELDS = new Set([
+  'passwd',
+  'login_token',
+  'ice-pwd',
+  'ice-ufrag',
+  'usernamefragment',
+]);
 // SDP carries ICE credentials as `a=ice-pwd:<value>` / `a=ice-ufrag:<value>`;
 // the value runs to end of line. Raw (non-JSON) frames may embed the same
 // credentials under JSON keys.
