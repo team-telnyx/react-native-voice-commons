@@ -86,15 +86,39 @@ class SecureStorageBridge: NSObject {
             return
         }
 
-        // SecItemAdd fails with errSecDuplicateItem when an item for the key already
-        // exists, so delete first (matching the fallback backend's delete-then-add).
-        SecItemDelete(SecureStorageBridge.baseQuery(key: key) as CFDictionary)
-
         var attributes = SecureStorageBridge.baseQuery(key: key)
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+        // Update an existing item in place instead of delete-then-add. SecItemUpdate
+        // rewrites the value and accessibility class without removing the old
+        // credential first, so a transient Keychain failure leaves the previously
+        // valid value in place (the JS login paths warn and continue, and a lost
+        // credential would break the next relaunch or cold-start reconnect).
+        // SecItemAdd runs only when no item exists yet, where a failure cannot
+        // destroy anything.
+        var status = SecItemUpdate(
+            SecureStorageBridge.baseQuery(key: key) as CFDictionary,
+            [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ] as CFDictionary
+        )
+        if status == errSecItemNotFound {
+            status = SecItemAdd(attributes as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                // An item appeared between the update attempt and the add; update it
+                // in place rather than deleting it, keeping the same
+                // preserve-until-confirmed guarantee for the concurrent writer.
+                status = SecItemUpdate(
+                    SecureStorageBridge.baseQuery(key: key) as CFDictionary,
+                    [
+                        kSecValueData as String: data,
+                        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                    ] as CFDictionary
+                )
+            }
+        }
         if status == errSecSuccess {
             resolve(true)
         } else {
