@@ -593,6 +593,41 @@ describe('secure credential storage', () => {
       expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
       expect(__peekSecureStorageForTests(SECURE_STORAGE_USERNAME_KEY)).toBeNull();
     });
+
+    it('returns the retained fallback value when the bridge migration write fails', async () => {
+      // Same installation: the plain marker was written by the fallback-era
+      // binary, so the fresh-install purge must not fire.
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+      );
+      // Era 1: the fallback store holds the persisted login.
+      await EncryptedStorage.setItem(SECURE_STORAGE_USERNAME_KEY, 'fallback-user');
+      await EncryptedStorage.setItem(SECURE_STORAGE_PASSWORD_KEY, 'fallback-password');
+
+      // Era 2: the app updates and the bridge becomes available, but its
+      // write fails for the username — the migration catch keeps that fallback
+      // copy in place while the password migrates successfully.
+      const nativeBridge = makeNativeBridge();
+      (nativeBridge.setSecureItem as jest.Mock).mockRejectedValueOnce(
+        new Error('bridge write unavailable')
+      );
+      setNativeBridge(nativeBridge);
+      resetSecureBackendForTesting();
+
+      // The load must still surface the retained fallback value for the
+      // current snapshot: resolveSecureBackend() reads only the bridge, whose
+      // store lacks the failed key, so a cold-start push can reconnect with
+      // the preserved credential while the next load retries the migration.
+      await expect(loadStoredCredentials()).resolves.toMatchObject({
+        username: 'fallback-user',
+        password: 'fallback-password',
+      });
+
+      // Only the successful migration removed its fallback copy; the failed
+      // one stays behind for the next load to retry.
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
+      expect(EncryptedStorage.removeItem).not.toHaveBeenCalledWith('@telnyx_username');
+    });
   });
 
   describe('encrypted-storage fallback removal normalization', () => {

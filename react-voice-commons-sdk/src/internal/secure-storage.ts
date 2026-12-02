@@ -314,23 +314,35 @@ export async function removeSecureItem(key: string): Promise<void> {
  * Runs best-effort per key on every load: the bridge copy is written before
  * the fallback copy is deleted, a newer bridge value is never overwritten,
  * and a failed migration keeps the fallback copy in place for the next load
- * to retry. After the first successful pass the fallback store is empty, so
- * subsequent loads only pay for the four reads.
+ * to retry. Returns the fallback values that are still the only usable copy
+ * for this launch (their bridge write failed or was never reached): the
+ * caller merges them into the snapshot, because resolveSecureBackend() reads
+ * only the bridge and would otherwise report no usable credential even
+ * though the fallback value survived. After the first successful pass the
+ * fallback store is empty, so subsequent loads only pay for the four reads.
  */
-async function migrateFallbackCredentialsToNativeBridge(): Promise<void> {
+async function migrateFallbackCredentialsToNativeBridge(): Promise<
+  Partial<Record<string, string>>
+> {
   const bridge = resolveNativeSecureStorageBackend();
   const fallback = resolveEncryptedStorageBackend();
   if (!bridge || !fallback) {
-    return;
+    return {};
   }
 
+  const retained: Partial<Record<string, string>> = {};
   for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+    // Tracked outside the try so a catch that fires after the fallback read
+    // can tell whether the bridge still lacks the value (the fallback copy
+    // is then the only usable one for this launch).
+    let fallbackValue: string | null | undefined;
+    let bridgeValue: string | null | undefined;
     try {
-      const fallbackValue = await fallback.getItem(key);
+      fallbackValue = await fallback.getItem(key);
       if (fallbackValue === null || fallbackValue === undefined) {
         continue;
       }
-      const bridgeValue = await bridge.getItem(key);
+      bridgeValue = await bridge.getItem(key);
       if (bridgeValue === null || bridgeValue === undefined) {
         await bridge.setItem(key, fallbackValue);
       }
@@ -340,8 +352,16 @@ async function migrateFallbackCredentialsToNativeBridge(): Promise<void> {
         `TelnyxVoipClient: failed to migrate stored credential '${key}' from the encrypted-storage fallback into the native bridge:`,
         error
       );
+      if (
+        fallbackValue !== null &&
+        fallbackValue !== undefined &&
+        (bridgeValue === null || bridgeValue === undefined)
+      ) {
+        retained[key] = fallbackValue;
+      }
     }
   }
+  return retained;
 }
 
 /**
@@ -460,12 +480,13 @@ async function purgeRetainedCredentialsOnFreshInstall(): Promise<void> {
 
 /**
  * Read the SIP username/password, credential token and push token from secure
- * storage, purging retained values after a fresh install and migrating legacy
- * plain-AsyncStorage copies first.
+ * storage, purging retained values after a fresh install, migrating legacy
+ * plain-AsyncStorage copies first, and falling back to the retained
+ * encrypted-storage copies a failed bridge migration left behind.
  */
 export async function loadStoredCredentials(): Promise<StoredCredentialSnapshot> {
   await purgeRetainedCredentialsOnFreshInstall();
-  await migrateFallbackCredentialsToNativeBridge();
+  const retainedFallback = await migrateFallbackCredentialsToNativeBridge();
   await migrateLegacyCredentialStorage();
 
   const [username, password, credentialToken, pushToken] = await Promise.all([
@@ -475,7 +496,16 @@ export async function loadStoredCredentials(): Promise<StoredCredentialSnapshot>
     getSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY),
   ]);
 
-  return { username, password, credentialToken, pushToken };
+  // The bridge-write failure above kept the fallback copy: use it for this
+  // snapshot so the load does not report no usable credential while the
+  // preserved value is still available for reconnection.
+  return {
+    username: username ?? retainedFallback[SECURE_STORAGE_USERNAME_KEY] ?? null,
+    password: password ?? retainedFallback[SECURE_STORAGE_PASSWORD_KEY] ?? null,
+    credentialToken:
+      credentialToken ?? retainedFallback[SECURE_STORAGE_CREDENTIAL_TOKEN_KEY] ?? null,
+    pushToken: pushToken ?? retainedFallback[SECURE_STORAGE_PUSH_TOKEN_KEY] ?? null,
+  };
 }
 
 /**

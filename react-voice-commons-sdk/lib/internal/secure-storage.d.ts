@@ -81,8 +81,9 @@ export declare function removeSecureItem(key: string): Promise<void>;
 export declare function migrateLegacyCredentialStorage(): Promise<void>;
 /**
  * Read the SIP username/password, credential token and push token from secure
- * storage, purging retained values after a fresh install and migrating legacy
- * plain-AsyncStorage copies first.
+ * storage, purging retained values after a fresh install, migrating legacy
+ * plain-AsyncStorage copies first, and falling back to the retained
+ * encrypted-storage copies a failed bridge migration left behind.
  */
 export declare function loadStoredCredentials(): Promise<StoredCredentialSnapshot>;
 /**
