@@ -294,6 +294,32 @@ describe('Connection credential redaction', () => {
     expect(text).not.toContain(PASSWORD);
   });
 
+  it('does not pass the raw parser error to the parse-failure log', () => {
+    // The SyntaxError's own message can embed a slice of the original input
+    // (V8 formats it as `Unexpected token 'u', "..." is not valid JSON`), so
+    // passing the error object itself would leak the credential tail even
+    // though the frame argument is redacted. Only safe error metadata (the
+    // error name) may reach the logger.
+    openSocket();
+    const malformed = `{"passwd":"${PASSWORD}","x":undefined}`;
+
+    messageCallbacks.forEach((callback) => callback(malformed));
+
+    const errorCall = errorSpy.mock.calls.find(
+      ([firstArg]) => firstArg === 'Failed to parse message:'
+    );
+    expect(errorCall).toBeDefined();
+    const call = errorCall!;
+    // The frame argument is the redacted string, not the raw frame.
+    expect(call[1]).toContain(REDACTED);
+    expect(call[1]).not.toContain(PASSWORD);
+    // V8's parser error embeds a slice of the original input ending inside
+    // the credential value — the tail must not survive in the logged error.
+    expect(String(call[2])).not.toContain(PASSWORD.slice(-5));
+    expect(String(call[2])).not.toContain(PASSWORD);
+    expect(call[2]).toBe('SyntaxError');
+  });
+
   it('redacts unterminated credential values that appear before other content', () => {
     const rawString = `{"params":{"passwd":"${PASSWORD}`; // truncated frame
     const closedString = `{"params":{"passwd":"${PASSWORD}","id":"x"}`; // well-formed value

@@ -345,7 +345,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     try {
       return JSON.parse(msg);
     } catch (error) {
-      log.error('Failed to parse message:', redactSensitiveFields(msg), error);
+      // The parser error's own message can embed a slice of the original
+      // input (V8 formats it as `Unexpected token 'u', "..." is not valid
+      // JSON`), so the raw error object must never reach the logger: even
+      // though `msg` is redacted here, the error's message would carry the
+      // credential. The error name is safe metadata and is enough to
+      // classify the failure.
+      log.error(
+        'Failed to parse message:',
+        redactSensitiveFields(msg),
+        error instanceof Error ? error.name : 'non-error thrown'
+      );
       return msg;
     }
   };
