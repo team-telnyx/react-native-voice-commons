@@ -13,19 +13,20 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 const RAW_JSON_CREDENTIAL_RE =
   /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")((?:\\.|[^"\\])*)("?)/g;
 
-// Whether JSON.stringify would invoke a serialization hook while serializing
-// `obj`: the toJSON property is resolved through the prototype chain (an own
-// non-enumerable hook counts too), so checking each link for an own property
-// is enough. Descriptors are inspected, never read — no getter runs here.
-const hasSerializationHook = (obj: object): boolean => {
+// Locates the prototype level whose own `toJSON` property is the hook that
+// JSON.stringify would resolve on `obj`: own properties at each level shadow
+// deeper prototypes, so the first link carrying one wins; null when no link
+// carries one. Property presence is checked, never read — no getter runs
+// here.
+const findSerializationHookOwner = (obj: object): object | null => {
   let cursor: object | null = obj;
   while (cursor !== null) {
     if (Object.prototype.hasOwnProperty.call(cursor, 'toJSON')) {
-      return true;
+      return cursor;
     }
     cursor = Object.getPrototypeOf(cursor);
   }
-  return false;
+  return null;
 };
 
 /**
@@ -62,11 +63,20 @@ export const redactSensitiveFields = (value: unknown): unknown => {
         // and runs it on the ORIGINAL instance, and the hook can emit
         // private (#field) or non-enumerable state the walk never sees.
         // Such instances redact to a safe empty copy instead (fail-closed,
-        // no hook execution). Date is the one built-in whose prototype
-        // carries toJSON, and its output is a stateless ISO string, so its
-        // rendering is preserved.
-        if (proto !== Date.prototype && hasSerializationHook(current)) {
-          return {};
+        // no hook execution) — unless the hook that actually resolves is the
+        // built-in Date.prototype.toJSON. An own hook on the instance (even
+        // non-enumerable: Object.keys never sees it) or on an intermediate
+        // prototype shadows the built-in, so only a resolution landing on
+        // Date.prototype itself — or a hook value that is exactly the
+        // built-in function — keeps the stateless ISO-string rendering.
+        // Accessor hooks are never resolved here (that would run the
+        // getter), so they fail closed to the empty copy.
+        const hookOwner = findSerializationHookOwner(current);
+        if (hookOwner !== null) {
+          const hook = Object.getOwnPropertyDescriptor(hookOwner, 'toJSON');
+          if (!hook || hook.value !== Date.prototype.toJSON) {
+            return {};
+          }
         }
         return current;
       }

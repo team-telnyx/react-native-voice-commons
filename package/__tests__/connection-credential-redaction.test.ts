@@ -383,6 +383,83 @@ describe('Connection credential redaction', () => {
     expect(JSON.stringify(redacted)).toBe('{"ts":"2026-12-02T18:00:00.000Z"}');
   });
 
+  // Post-handoff re-review (cycle 8): a Date instance can SHADOW the built-in
+  // hook with an own non-enumerable toJSON — the prototype-only exemption
+  // previously returned the original instance, so a logger stringifying the
+  // redacted value ran the shadowing hook and exposed its secret.
+  it('replaces a Date carrying an own shadowing toJSON hook by a safe empty copy', () => {
+    const hookedDate = new Date('2026-12-02T18:00:00.000Z') as unknown as {
+      toJSON: () => { passwd: string };
+    };
+    Object.defineProperty(hookedDate, 'toJSON', {
+      value: () => ({ passwd: PASSWORD }),
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+
+    const redacted = redactSensitiveFields(hookedDate);
+
+    expect(JSON.stringify(redacted)).toBe('{}');
+    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    // The original still runs its own hook — untouched.
+    expect(JSON.stringify(hookedDate)).toContain(PASSWORD);
+    // The same holds when the instance is nested inside a payload.
+    const nested = redactSensitiveFields({ ts: hookedDate }) as { ts: unknown };
+    expect(JSON.stringify(nested)).toBe('{"ts":{}}');
+    expect(JSON.stringify(nested)).not.toContain(PASSWORD);
+  });
+
+  it('fails closed on an own accessor hook without running the getter', () => {
+    // An accessor hook resolves through the getter: JSON.stringify runs the
+    // getter, and when the result is callable it is invoked as the hook — the
+    // redactor cannot verify identity without running the getter, so this
+    // shape fails closed.
+    const hookSpy = jest.fn(() => ({ passwd: PASSWORD }));
+    const getterSpy = jest.fn(() => hookSpy);
+    const hookedDate = new Date('2026-12-02T18:00:00.000Z');
+    Object.defineProperty(hookedDate, 'toJSON', {
+      get: getterSpy,
+      enumerable: false,
+      configurable: true,
+    });
+
+    const redacted = redactSensitiveFields(hookedDate);
+
+    // The redactor must not resolve the hook — that would run the getter —
+    // so an accessor hook cannot be verified as the built-in and fails closed.
+    expect(getterSpy).not.toHaveBeenCalled();
+    expect(hookSpy).not.toHaveBeenCalled();
+    expect(JSON.stringify(redacted)).toBe('{}');
+    // At stringify time the getter resolves the callable hook, which still
+    // emits the secret from the original — untouched.
+    expect(JSON.stringify(hookedDate)).toContain(PASSWORD);
+  });
+
+  it('keeps rendering a Date subclass without its own hook as its ISO string', () => {
+    class Timestamp extends Date {}
+    const ts = new Timestamp('2026-12-02T18:00:00.000Z');
+    const redacted = redactSensitiveFields({ ts }) as { ts: unknown };
+
+    expect(JSON.stringify(redacted)).toBe('{"ts":"2026-12-02T18:00:00.000Z"}');
+  });
+
+  it('keeps rendering a subclass whose prototype re-exports the built-in Date hook', () => {
+    class Timestamp extends Date {}
+    // The hook that actually resolves is this re-exported reference — the
+    // built-in function itself — so the stateless ISO rendering stays exempt.
+    Object.defineProperty(Timestamp.prototype, 'toJSON', {
+      value: Date.prototype.toJSON,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    const ts = new Timestamp('2026-12-02T18:00:00.000Z');
+    const redacted = redactSensitiveFields({ ts }) as { ts: unknown };
+
+    expect(JSON.stringify(redacted)).toBe('{"ts":"2026-12-02T18:00:00.000Z"}');
+  });
+
   it('still returns hookless zero-field non-plain objects (Promise) unchanged', () => {
     const promise = Promise.resolve('value');
 
