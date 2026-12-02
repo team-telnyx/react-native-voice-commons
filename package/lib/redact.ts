@@ -64,6 +64,16 @@ const findToISOStringOwner = (obj: object): object | null => {
   return null;
 };
 
+// Bounding the traversal depth keeps deeply nested frames from overflowing
+// the JS call stack: JSON.parse is iterative, so an inbound frame nested
+// deeper than the stack permits parses fine, but the recursive walk would
+// throw RangeError and — at call sites not isolated like the outbound send —
+// abort socket-message processing. Past the bound the redactor fails closed
+// to the marker instead of recursing: the deep subtree is never copied into
+// the redacted log value, so nothing beyond the bound can leak, and the
+// original payload still reaches its consumers untouched.
+const MAX_REDACTION_DEPTH = 100;
+
 /**
  * Returns a redacted copy of `value` suitable for logging: sensitive keys are
  * masked and ICE credentials are scrubbed out of any string. The original
@@ -73,12 +83,15 @@ const findToISOStringOwner = (obj: object): object | null => {
 export const redactSensitiveFields = (value: unknown): unknown => {
   const seen = new WeakMap<object, unknown>();
 
-  const walk = (current: unknown): unknown => {
+  const walk = (current: unknown, depth: number): unknown => {
     if (typeof current === 'string') {
       return current
         .replace(SDP_CREDENTIAL_RE, `$1${REDACTED_VALUE}`)
         .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`)
         .replace(CANDIDATE_UFRAG_RE, `ufrag ${REDACTED_VALUE}`);
+    }
+    if (depth > MAX_REDACTION_DEPTH) {
+      return REDACTED_VALUE;
     }
     if (Array.isArray(current)) {
       // Array.prototype.map builds its result through Symbol.species, so on
@@ -98,7 +111,7 @@ export const redactSensitiveFields = (value: unknown): unknown => {
       seen.set(current, redactedArray);
       for (let i = 0; i < current.length; i += 1) {
         if (Object.prototype.hasOwnProperty.call(current, i)) {
-          redactedArray[i] = walk(current[i]);
+          redactedArray[i] = walk(current[i], depth + 1);
         }
       }
       return redactedArray;
@@ -167,12 +180,12 @@ export const redactSensitiveFields = (value: unknown): unknown => {
         }
         redacted[key] = SENSITIVE_FIELDS.has(key.toLowerCase())
           ? REDACTED_VALUE
-          : walk(source[key]);
+          : walk(source[key], depth + 1);
       }
       return redacted;
     }
     return current;
   };
 
-  return walk(value);
+  return walk(value, 0);
 };

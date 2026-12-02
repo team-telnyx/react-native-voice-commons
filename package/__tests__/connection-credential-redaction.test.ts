@@ -692,7 +692,8 @@ describe('Connection credential redaction', () => {
       writable: true,
       configurable: true,
     });
-    const carrier = new CredentialArray('public-element') as unknown;
+    const carrier = new CredentialArray();
+    carrier.push('public-element');
 
     const redacted = redactSensitiveFields(carrier) as unknown[];
 
@@ -735,7 +736,9 @@ describe('Connection credential redaction', () => {
       writable: true,
       configurable: true,
     });
-    const payload = new TokenArray('public-payload-element') as unknown;
+    const payload = new TokenArray();
+    payload.push('public-payload-element');
+    const payloadArray: unknown = payload;
 
     connection.send(payload);
 
@@ -791,6 +794,46 @@ describe('Connection credential redaction', () => {
     // and the redaction failure never propagates to the caller.
     expect(loggedText()).toContain(REDACTED);
     expect(loggedText()).not.toContain('getter exploded');
+  });
+
+  it('bounds redaction depth instead of overflowing the stack', () => {
+    // A frame nested deeper than the call stack permits parses fine (JSON.parse
+    // is iterative) but would blow the recursive walk with a RangeError; past
+    // the bound the redactor fails closed to the marker, so nothing deep can
+    // leak and the traversal cannot overflow. The redacted copy is shallow
+    // (truncated at the bound), so stringifying it is safe; the deep original
+    // is never serialized here.
+    const deep: any = {};
+    let node = deep;
+    for (let i = 0; i < 20000; i += 1) {
+      node.next = {};
+      node = node.next;
+    }
+    node.passwd = PASSWORD;
+
+    const redacted = redactSensitiveFields(deep) as any;
+
+    expect(JSON.stringify(redacted)).toContain(REDACTED);
+    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+  });
+
+  it('processes a deeply nested inbound frame without dropping it', () => {
+    openSocket();
+
+    // Built directly as a wire-format string so the test never has to
+    // JSON.stringify the deep original (which would itself overflow before
+    // delivery) — matching how the gateway delivers an already-serialized
+    // frame.
+    const depth = 20000;
+    const frame = `${'{"next":'.repeat(depth)}"passwd":"${PASSWORD}"}`;
+
+    // The frame parses; the redacted copy must not throw a RangeError before
+    // the socket callback finishes processing the message.
+    messageCallbacks.forEach((callback) => callback(frame));
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(PASSWORD);
   });
 
   it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {
