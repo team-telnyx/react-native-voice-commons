@@ -152,8 +152,36 @@ export class Peer {
     if (!this.instance) {
       throw new Error('[Peer] Peer connection not created');
     }
-    log.debug('[Peer] Setting remote description', redactSensitiveFields(session));
-    await this.instance.setRemoteDescription(new RTCSessionDescription(session));
+    // The log copy is derived from the serialized wire, never from the
+    // original: redactSensitiveFields walks enumerable own properties, so
+    // redacting `session` directly would evaluate every stateful accessor
+    // BEFORE `new RTCSessionDescription(session)` reads it — a second read
+    // can throw (failing remote-description setup) or return an incrementing
+    // value (making the logged and applied SDP differ), even when debug
+    // logging is disabled. Serialize the original exactly once and use the
+    // parsed wire for the redacted log copy and the description alike: plain
+    // data with no getters left to run. A serialization failure keeps the
+    // pre-existing failure path (setup fails, logged by setRemoteDescription);
+    // a redaction failure fails closed to the marker and never gates setup.
+    const wire = JSON.stringify(session);
+    const decoded = JSON.parse(wire) as unknown;
+    // Only a dict-shaped decoded value is safe to hand to the constructor:
+    // a serialization hook on the init dict emits its own shape, so fall
+    // back to the original for delivery in that case (the hook bypassed the
+    // accessors during serialization, so no second getter read happens).
+    const snapshot =
+      decoded !== null && typeof decoded === 'object' && !Array.isArray(decoded)
+        ? (decoded as RTCSessionDescriptionInit)
+        : session;
+    let logCopy: unknown = '[REDACTED]';
+    try {
+      logCopy = redactSensitiveFields(snapshot === session ? decoded : snapshot);
+    } catch (error) {
+      log.debug('Setting remote description (redaction failed)');
+    }
+
+    log.debug('[Peer] Setting remote description', logCopy);
+    await this.instance.setRemoteDescription(new RTCSessionDescription(snapshot));
     await this.flushPendingRemoteCandidates();
     return this;
   };

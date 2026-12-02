@@ -220,6 +220,43 @@ describe('message log redaction beyond the connection boundary', () => {
     expect(session.sdp).toContain(ICE_PWD);
   });
 
+  // Post-handoff re-review (cycle 15): the serialize-once guarantee restored
+  // for Connection.send must hold at the remote-description site too — a
+  // stateful accessor on the session init is read exactly once, by
+  // serialization, and both the redacted log copy and the applied
+  // description derive from that single read. Redacting the original
+  // directly evaluated the accessor before `new RTCSessionDescription`
+  // read it again: a getter that succeeds once and then throws made
+  // remote-description setup fail.
+  it('reads a stateful session accessor exactly once and delivers the first-read value', async () => {
+    const peer = new Peer({ destinationNumber: '+1555****4567' } as any).createPeerConnection();
+
+    let reads = 0;
+    const session: any = {};
+    Object.defineProperty(session, 'sdp', {
+      get() {
+        reads += 1;
+        if (reads === 1) {
+          return 'first-read-sdp';
+        }
+        throw new Error(`getter exploded on read ${reads}`);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    await expect(peer.setRemoteDescriptionStrict(session as any)).resolves.toBe(peer);
+
+    // The accessor ran exactly once — inside JSON.stringify for the wire.
+    expect(reads).toBe(1);
+    // The description is built from the serialized snapshot, not by a second
+    // accessor pass over the original.
+    const { RTCSessionDescription } = require('react-native-webrtc');
+    expect(RTCSessionDescription).toHaveBeenCalledWith({ sdp: 'first-read-sdp' });
+    // The log copy renders the wire — the accessor's error text never leaks.
+    expect(loggedDebugText()).not.toContain('getter exploded');
+  });
+
   // Post-handoff re-review of the PR branch: the RELEASE DEBUG console.log
   // copies in onSocketMessage and the raw invite log in handleCallInvite used
   // the original message — ICE credentials and login secrets reached production
