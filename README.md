@@ -256,13 +256,17 @@ The library automatically stores authentication data securely for seamless recon
 
 ### Internal Storage (Managed Automatically)
 
-The library uses these AsyncStorage keys internally:
+The SIP username, SIP password, credential token and push token are stored in encrypted storage, never plain AsyncStorage: on iOS through the SDK's own Keychain bridge, which stores items with the After First Unlock accessibility class so a PushKit cold-start can read the stored login and answer an incoming call while the device is locked, and on Android through `react-native-encrypted-storage` (EncryptedSharedPreferences backed by the Android Keystore). Values stored by earlier versions are migrated to the encrypted store on the first read or write, and their plain AsyncStorage copies are deleted. If neither secure backend is available, credentials are not persisted at all and a warning is logged once — they are never written back to plain storage.
 
-- `@telnyx_username` - SIP username (credential auth)
-- `@telnyx_password` - SIP password (credential auth)
-- `@credential_token` - JWT authentication token (token auth)
-- `@push_token` - Push notification device token
+The library keeps these non-secret keys in plain AsyncStorage:
+
+- `@telnyx_secure_creds_installed` - install marker that lets the load path tell a same-installation read from a reinstall (a reinstall's retained Keychain credentials are purged, not silently reconnected)
+- `@use_trickle_ice` - whether ICE candidates are sent trickle-style
 - `@push_when_active` - Whether the device remains eligible for PushKit calls while connected
+- `@enable_missed_call_notifications` - missed call notification preference
+- `@enable_quality_metrics` - call quality metrics preference
+- `@ice_servers` - custom ICE server configuration
+- `@telnyx_signaling_environment` - selected signaling environment
 
 **Note**: These are managed automatically by the library. You only need to call `login()` once, and the library will handle storage and future reconnections.
 

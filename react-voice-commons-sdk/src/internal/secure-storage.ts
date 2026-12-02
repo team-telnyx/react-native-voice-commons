@@ -5,10 +5,13 @@
  * live in plain AsyncStorage: on Android the app-private preferences file is
  * extractable via `adb backup` (SEC-263 / SEC-279), and on iOS plain storage
  * bypasses the hardware-backed Keychain. This module writes those values
- * through `react-native-encrypted-storage`, which stores them in the iOS
- * Keychain and in Android EncryptedSharedPreferences (Keystore-backed), and
- * migrates any legacy AsyncStorage copies out of the plain store the first
- * time the SDK reads or writes credentials.
+ * through the SDK's own iOS Keychain bridge (which stores them with the After
+ * First Unlock accessibility class, so a PushKit cold-start can read them while
+ * the device is locked) or, on Android and where the bridge is not shipped,
+ * through `react-native-encrypted-storage` (iOS Keychain / Android
+ * EncryptedSharedPreferences backed by the Android Keystore), and migrates any
+ * legacy AsyncStorage copies out of the plain store the first time the SDK
+ * reads or writes credentials.
  *
  * On iOS the Keychain survives app uninstalls while plain AsyncStorage does
  * not, so this module also keeps a plain-AsyncStorage install marker: when
@@ -45,6 +48,18 @@ interface SecureStorageBackend {
   removeItem(key: string): Promise<void>;
 }
 
+/**
+ * Shape of the SDK's own iOS Keychain bridge (SecureStorageBridge.swift), exposed
+ * through react-native NativeModules. The bridge stores credential items with
+ * `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so a PushKit cold-start can
+ * read them while the device is locked.
+ */
+interface SecureStorageNativeModule {
+  getSecureItem(key: string): Promise<string | null>;
+  setSecureItem(key: string, value: string): Promise<void>;
+  removeSecureItem(key: string): Promise<void>;
+}
+
 /** Credential values needed to rebuild a stored login, as read from secure storage. */
 export interface StoredCredentialSnapshot {
   username: string | null;
@@ -66,11 +81,86 @@ function getAsyncStorage(): SecureStorageBackend {
   return require('@react-native-async-storage/async-storage').default;
 }
 
+function getNativeModules(): Record<string, unknown> | null {
+  try {
+    // Keep the module name a literal so Metro statically resolves it (same
+    // constraint as the backend requires below).
+    const NativeModules = require('react-native').NativeModules;
+    return NativeModules && typeof NativeModules === 'object'
+      ? (NativeModules as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the SDK's own iOS Keychain bridge when the host app's native build
+ * ships it. The bridge stores credential items with the After First Unlock
+ * (ThisDeviceOnly) accessibility class, so a PushKit cold-start can read them
+ * while the device is locked.
+ */
+function resolveNativeSecureStorageBackend(): SecureStorageBackend | null {
+  const nativeModules = getNativeModules();
+  if (!nativeModules) {
+    return null;
+  }
+
+  const bridge = nativeModules.SecureStorageBridge as SecureStorageNativeModule | null | undefined;
+  if (
+    bridge &&
+    typeof bridge.getSecureItem === 'function' &&
+    typeof bridge.setSecureItem === 'function' &&
+    typeof bridge.removeSecureItem === 'function'
+  ) {
+    return {
+      getItem: (key: string) => bridge.getSecureItem(key),
+      setItem: (key: string, value: string) => bridge.setSecureItem(key, value),
+      removeItem: (key: string) => bridge.removeSecureItem(key),
+    };
+  }
+
+  return null;
+}
+
 /**
  * Resolve the encrypted-storage backend (`react-native-encrypted-storage`).
  * Returns null when the module is not installed in the host app; in that case
  * credentials are not persisted at all — they are never written to plain
  * AsyncStorage as a fallback.
+ */
+function resolveEncryptedStorageBackend(): SecureStorageBackend | null {
+  try {
+    const mod = require('react-native-encrypted-storage');
+    const impl = mod && (mod.default ?? mod);
+    if (
+      impl &&
+      typeof impl.setItem === 'function' &&
+      typeof impl.getItem === 'function' &&
+      typeof impl.removeItem === 'function'
+    ) {
+      return impl as SecureStorageBackend;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the encrypted-storage backend used for credential persistence.
+ *
+ * The SDK's own iOS Keychain bridge (`SecureStorageBridge` native module) is
+ * preferred: it stores items with the After First Unlock (ThisDeviceOnly)
+ * accessibility class, so a PushKit cold-start can read credentials while the
+ * device is locked. `react-native-encrypted-storage` writes the platform-default
+ * WhenUnlocked accessibility, whose locked reads break the incoming-call path
+ * (its issue #91), so it remains as the Android backend and the fallback for
+ * consumers whose native build predates the bridge.
+ *
+ * Returns null when neither backend is available; in that case credentials are
+ * not persisted at all — they are never written to plain AsyncStorage as a
+ * fallback.
  */
 export function resolveSecureBackend(): SecureStorageBackend | null {
   if (backendOverride !== undefined) {
@@ -79,26 +169,12 @@ export function resolveSecureBackend(): SecureStorageBackend | null {
 
   if (!backendResolved) {
     backendResolved = true;
-    try {
-      const mod = require('react-native-encrypted-storage');
-      const impl = mod && (mod.default ?? mod);
-      if (
-        impl &&
-        typeof impl.setItem === 'function' &&
-        typeof impl.getItem === 'function' &&
-        typeof impl.removeItem === 'function'
-      ) {
-        cachedBackend = impl as SecureStorageBackend;
-      }
-    } catch (error) {
-      cachedBackend = null;
-    }
-
+    cachedBackend = resolveNativeSecureStorageBackend() ?? resolveEncryptedStorageBackend();
     if (!cachedBackend && !missingBackendWarned) {
       missingBackendWarned = true;
       console.warn(
-        'TelnyxVoipClient: react-native-encrypted-storage is not installed; SIP credentials ' +
-          'and tokens will not be persisted for automatic reconnection'
+        'TelnyxVoipClient: neither the iOS secure-storage bridge nor react-native-encrypted-storage is ' +
+          'available; SIP credentials and tokens will not be persisted for automatic reconnection'
       );
     }
   }

@@ -5,10 +5,13 @@
  * live in plain AsyncStorage: on Android the app-private preferences file is
  * extractable via `adb backup` (SEC-263 / SEC-279), and on iOS plain storage
  * bypasses the hardware-backed Keychain. This module writes those values
- * through `react-native-encrypted-storage`, which stores them in the iOS
- * Keychain and in Android EncryptedSharedPreferences (Keystore-backed), and
- * migrates any legacy AsyncStorage copies out of the plain store the first
- * time the SDK reads or writes credentials.
+ * through the SDK's own iOS Keychain bridge (which stores them with the After
+ * First Unlock accessibility class, so a PushKit cold-start can read them while
+ * the device is locked) or, on Android and where the bridge is not shipped,
+ * through `react-native-encrypted-storage` (iOS Keychain / Android
+ * EncryptedSharedPreferences backed by the Android Keystore), and migrates any
+ * legacy AsyncStorage copies out of the plain store the first time the SDK
+ * reads or writes credentials.
  *
  * On iOS the Keychain survives app uninstalls while plain AsyncStorage does
  * not, so this module also keeps a plain-AsyncStorage install marker: when
@@ -42,10 +45,19 @@ export interface StoredCredentialSnapshot {
   pushToken: string | null;
 }
 /**
- * Resolve the encrypted-storage backend (`react-native-encrypted-storage`).
- * Returns null when the module is not installed in the host app; in that case
- * credentials are not persisted at all — they are never written to plain
- * AsyncStorage as a fallback.
+ * Resolve the encrypted-storage backend used for credential persistence.
+ *
+ * The SDK's own iOS Keychain bridge (`SecureStorageBridge` native module) is
+ * preferred: it stores items with the After First Unlock (ThisDeviceOnly)
+ * accessibility class, so a PushKit cold-start can read credentials while the
+ * device is locked. `react-native-encrypted-storage` writes the platform-default
+ * WhenUnlocked accessibility, whose locked reads break the incoming-call path
+ * (its issue #91), so it remains as the Android backend and the fallback for
+ * consumers whose native build predates the bridge.
+ *
+ * Returns null when neither backend is available; in that case credentials are
+ * not persisted at all — they are never written to plain AsyncStorage as a
+ * fallback.
  */
 export declare function resolveSecureBackend(): SecureStorageBackend | null;
 /** @internal Test hook: pin the backend used by resolveSecureBackend(). */

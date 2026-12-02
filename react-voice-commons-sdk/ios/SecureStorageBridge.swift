@@ -1,0 +1,106 @@
+import Foundation
+import React
+import Security
+
+/**
+ * Keychain-backed secure credential storage for the Telnyx Voice Commons SDK (iOS).
+ *
+ * SIP credentials and push tokens must stay readable when iOS cold-starts the app
+ * from a PushKit call while the device is locked: the cold-start path in
+ * session-manager.ts loads the stored login to reconnect, and a Keychain item is
+ * only readable while locked when its accessibility class allows it.
+ * `react-native-encrypted-storage` writes items without an accessibility class, so
+ * iOS applies the platform default (`kSecAttrAccessibleWhenUnlocked`) and its reads
+ * reject while locked (its issue #91), which leaves the stored login unreadable and
+ * the incoming call missed. This bridge stores items with
+ * `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: readable while locked once the
+ * device has been unlocked at least once after a reboot (Apple's recommended class
+ * for background access), while still never leaving the device (no iCloud
+ * synchronization, matching the non-synchronizable default of the fallback backend).
+ *
+ * Values are never logged. Read failures while locked surface as a rejection so the
+ * load path fails closed instead of silently reconnecting.
+ */
+@objc(SecureStorageBridge)
+class SecureStorageBridge: NSObject {
+
+    @objc
+    static func requiresMainQueueSetup() -> Bool {
+        return false
+    }
+
+    private static func baseQuery(key: String) -> [String: Any] {
+        return [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: key,
+        ]
+    }
+
+    @objc
+    func getSecureItem(_ key: String,
+                       resolver resolve: @escaping RCTPromiseResolveBlock,
+                       rejecter reject: @escaping RCTPromiseRejectBlock) {
+        var query = SecureStorageBridge.baseQuery(key: key)
+        query[kSecReturnData as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+
+        if status == errSecSuccess, let data = item as? Data {
+            if let value = String(data: data, encoding: .utf8) {
+                resolve(value)
+            } else {
+                reject("ERR_SECURE_STORAGE", "Secure storage value could not be decoded", nil)
+            }
+        } else if status == errSecItemNotFound {
+            resolve(nil)
+        } else if status == errSecInteractionNotAllowed {
+            reject(
+                "ERR_SECURE_STORAGE_LOCKED",
+                "Secure storage is not available while the device is locked before its first unlock",
+                nil
+            )
+        } else {
+            reject("ERR_SECURE_STORAGE", "Keychain read failed with OSStatus \(status)", nil)
+        }
+    }
+
+    @objc
+    func setSecureItem(_ key: String,
+                       value: String,
+                       resolver resolve: @escaping RCTPromiseResolveBlock,
+                       rejecter reject: @escaping RCTPromiseRejectBlock) {
+        guard let data = value.data(using: .utf8) else {
+            reject("ERR_SECURE_STORAGE", "Credential value could not be encoded", nil)
+            return
+        }
+
+        // SecItemAdd fails with errSecDuplicateItem when an item for the key already
+        // exists, so delete first (matching the fallback backend's delete-then-add).
+        SecItemDelete(SecureStorageBridge.baseQuery(key: key) as CFDictionary)
+
+        var attributes = SecureStorageBridge.baseQuery(key: key)
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        if status == errSecSuccess {
+            resolve(true)
+        } else {
+            reject("ERR_SECURE_STORAGE", "Keychain write failed with OSStatus \(status)", nil)
+        }
+    }
+
+    @objc
+    func removeSecureItem(_ key: String,
+                          resolver resolve: @escaping RCTPromiseResolveBlock,
+                          rejecter reject: @escaping RCTPromiseRejectBlock) {
+        let status = SecItemDelete(SecureStorageBridge.baseQuery(key: key) as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound {
+            resolve(true)
+        } else {
+            reject("ERR_SECURE_STORAGE", "Keychain delete failed with OSStatus \(status)", nil)
+        }
+    }
+}

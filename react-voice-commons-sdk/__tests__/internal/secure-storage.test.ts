@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { NativeModules } from 'react-native';
 import EncryptedStorage, { __resetSecureStorageForTests } from 'react-native-encrypted-storage';
 import {
   SECURE_STORAGE_CREDENTIAL_TOKEN_KEY,
@@ -401,6 +402,124 @@ describe('secure credential storage', () => {
       // credentials from a previous installation could not be purged.
       expect(AsyncStorage.setItem).not.toHaveBeenCalledWith(SECURE_STORAGE_INSTALL_MARKER_KEY, '1');
       expect(retainedBackend.setItem).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('native iOS secure-storage bridge', () => {
+    // The bridge is exposed through react-native's NativeModules; in the jest
+    // suite that object is the module-level `{}` from __mocks__/react-native.js,
+    // so tests install a stand-in and clean it up afterwards.
+    const setNativeBridge = (bridge: unknown) => {
+      (NativeModules as unknown as Record<string, unknown>).SecureStorageBridge = bridge;
+    };
+
+    const makeNativeBridge = () => {
+      const store = new Map<string, string>();
+      const bridge = {
+        getSecureItem: jest.fn(async (key: string) => (store.has(key) ? store.get(key) : null)),
+        setSecureItem: jest.fn(async (key: string, value: string) => {
+          store.set(key, value);
+        }),
+        removeSecureItem: jest.fn(async (key: string) => {
+          store.delete(key);
+        }),
+      };
+      return bridge;
+    };
+
+    afterEach(() => {
+      setNativeBridge(undefined);
+      resetSecureBackendForTesting();
+    });
+
+    it('routes credential storage through the native Keychain bridge when available', async () => {
+      const nativeBridge = makeNativeBridge();
+      setNativeBridge(nativeBridge);
+      resetSecureBackendForTesting();
+      // Same installation while writing: the marker must read as present so the
+      // second write's fresh-install check does not purge the first write.
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+      );
+
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, 'sip-password');
+
+      expect(nativeBridge.setSecureItem).toHaveBeenCalledWith('@telnyx_username', 'sip-user');
+      expect(nativeBridge.setSecureItem).toHaveBeenCalledWith('@telnyx_password', 'sip-password');
+      // The encrypted-storage backend is bypassed while the bridge is available.
+      expect(EncryptedStorage.setItem).not.toHaveBeenCalledWith('@telnyx_username', 'sip-user');
+      expect(EncryptedStorage.setItem).not.toHaveBeenCalledWith('@telnyx_password', 'sip-password');
+
+      await expect(getSecureItem(SECURE_STORAGE_USERNAME_KEY)).resolves.toBe('sip-user');
+      expect(nativeBridge.getSecureItem).toHaveBeenCalledWith('@telnyx_username');
+
+      await removeSecureItem(SECURE_STORAGE_USERNAME_KEY);
+      expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@telnyx_username');
+      await expect(getSecureItem(SECURE_STORAGE_USERNAME_KEY)).resolves.toBeNull();
+    });
+
+    it('migrates legacy plain copies into the native bridge and clears the plain store', async () => {
+      const nativeBridge = makeNativeBridge();
+      setNativeBridge(nativeBridge);
+      resetSecureBackendForTesting();
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_USERNAME_KEY ? 'sip-user' : null
+      );
+
+      await expect(loadStoredCredentials()).resolves.toMatchObject({ username: 'sip-user' });
+
+      expect(nativeBridge.setSecureItem).toHaveBeenCalledWith('@telnyx_username', 'sip-user');
+      expect(EncryptedStorage.setItem).not.toHaveBeenCalledWith('@telnyx_username', 'sip-user');
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+    });
+
+    it('clears every credential through the native bridge', async () => {
+      const nativeBridge = makeNativeBridge();
+      setNativeBridge(nativeBridge);
+      resetSecureBackendForTesting();
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+      );
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'push-token');
+
+      await expect(clearSecureCredentialStorage()).resolves.toBeUndefined();
+
+      expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@telnyx_password');
+      expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@credential_token');
+      expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@push_token');
+      expect(EncryptedStorage.removeItem).not.toHaveBeenCalled();
+      await expect(loadStoredCredentials()).resolves.toEqual({
+        username: null,
+        password: null,
+        credentialToken: null,
+        pushToken: null,
+      });
+    });
+
+    it('falls back to the encrypted-storage backend when the bridge is absent', async () => {
+      const nativeBridge = makeNativeBridge();
+      setNativeBridge(nativeBridge);
+      resetSecureBackendForTesting();
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      expect(nativeBridge.setSecureItem).toHaveBeenCalledWith('@telnyx_username', 'sip-user');
+
+      setNativeBridge(undefined);
+      resetSecureBackendForTesting();
+      await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, 'sip-password');
+
+      expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@telnyx_password', 'sip-password');
+    });
+
+    it('falls back to the encrypted-storage backend when the bridge surface is incomplete', async () => {
+      setNativeBridge({ setSecureItem: jest.fn() });
+      resetSecureBackendForTesting();
+
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+
+      expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@telnyx_username', 'sip-user');
     });
   });
 });
