@@ -71,7 +71,7 @@ const findToISOStringOwner = (obj: object): object | null => {
  * copy exists only for the log line.
  */
 export const redactSensitiveFields = (value: unknown): unknown => {
-  const seen = new WeakMap<object, Record<string, unknown>>();
+  const seen = new WeakMap<object, unknown>();
 
   const walk = (current: unknown): unknown => {
     if (typeof current === 'string') {
@@ -81,7 +81,27 @@ export const redactSensitiveFields = (value: unknown): unknown => {
         .replace(CANDIDATE_UFRAG_RE, `ufrag ${REDACTED_VALUE}`);
     }
     if (Array.isArray(current)) {
-      return current.map(walk);
+      // Array.prototype.map builds its result through Symbol.species, so on
+      // an Array subclass the "redacted copy" is another instance of that
+      // subclass — and JSON.stringify would then resolve and run the
+      // subclass's inherited toJSON hook, which can emit plaintext
+      // credentials from private or closed-over state the walk never sees.
+      // Materialize a plain array (its prototype chain carries no hook to
+      // run) and register it in seen BEFORE walking the elements so a
+      // self-referential array resolves to its copy instead of recursing
+      // forever.
+      const cachedArray = seen.get(current);
+      if (cachedArray) {
+        return cachedArray;
+      }
+      const redactedArray: unknown[] = new Array(current.length);
+      seen.set(current, redactedArray);
+      for (let i = 0; i < current.length; i += 1) {
+        if (Object.prototype.hasOwnProperty.call(current, i)) {
+          redactedArray[i] = walk(current[i]);
+        }
+      }
+      return redactedArray;
     }
     if (current !== null && typeof current === 'object') {
       const cached = seen.get(current);

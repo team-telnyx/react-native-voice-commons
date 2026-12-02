@@ -674,6 +674,80 @@ describe('Connection credential redaction', () => {
     expect(redactSensitiveFields(promise)).toBe(promise);
   });
 
+  // Post-handoff re-review: the array branch built its copy with
+  // Array.prototype.map, which constructs the result through
+  // Symbol.species — on an array subclass the redacted "copy" was another
+  // instance of that subclass, and JSON.stringify then resolved and ran the
+  // subclass's inherited toJSON hook, emitting closed-over/private state the
+  // walk never sees. The walk now materializes a plain array and registers
+  // it in `seen` before walking elements.
+  it('strips serialization hooks from array subclasses by materializing a plain copy', () => {
+    const closedOverPasswd = 'closed-over-hook-passwd';
+    class CredentialArray extends Array {}
+    Object.defineProperty(CredentialArray.prototype, 'toJSON', {
+      value: function toJSON() {
+        return { passwd: closedOverPasswd };
+      },
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    const carrier = new CredentialArray('public-element') as unknown;
+
+    const redacted = redactSensitiveFields(carrier) as unknown[];
+
+    // The copy is a plain array — the subclass identity (and with it the
+    // inherited hook) is gone, so stringifying it runs no hook.
+    expect(Object.getPrototypeOf(redacted)).toBe(Array.prototype);
+    expect(JSON.stringify(redacted)).toBe('["public-element"]');
+    expect(JSON.stringify(redacted)).not.toContain(closedOverPasswd);
+    // The same holds when the instance is nested inside a payload.
+    const nested = redactSensitiveFields({ payload: carrier }) as {
+      payload: unknown;
+    };
+    expect(JSON.stringify(nested)).toBe('{"payload":["public-element"]}');
+    expect(JSON.stringify(nested)).not.toContain(closedOverPasswd);
+    // The original still runs its own hook — untouched.
+    expect(JSON.stringify(carrier)).toContain(closedOverPasswd);
+  });
+
+  it('handles a self-referential array without hanging', () => {
+    const cyclic: unknown[] = ['public'];
+    cyclic.push(cyclic as unknown);
+
+    const redacted = redactSensitiveFields(cyclic) as unknown[];
+
+    expect(redacted[0]).toBe('public');
+    // The self-reference resolves to the redacted copy, not a re-walk.
+    expect(redacted[1]).toBe(redacted);
+  });
+
+  it('redacts an array-subclass payload sent through Connection.send without running its hook', () => {
+    openSocket();
+
+    const closedOverToken = 'closed-over-hook-token';
+    class TokenArray extends Array {}
+    Object.defineProperty(TokenArray.prototype, 'toJSON', {
+      value: function toJSON() {
+        return { login_token: closedOverToken };
+      },
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    const payload = new TokenArray('public-payload-element') as unknown;
+
+    connection.send(payload);
+
+    // The logged copy is a plain array: its elements are walked and the
+    // subclass hook never runs on it.
+    expect(loggedText()).toContain('public-payload-element');
+    expect(loggedText()).not.toContain(closedOverToken);
+    // The original payload still serializes through its own hook — the
+    // gateway receives it untouched.
+    expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify(payload));
+  });
+
   it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {
     const redacted = redactSensitiveFields({
       id: '1',
