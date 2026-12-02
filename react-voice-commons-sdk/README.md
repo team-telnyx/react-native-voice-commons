@@ -365,7 +365,9 @@ await AsyncStorage.multiRemove([
 
 ### Android Native Storage & Backups
 
-On Android the push notification device token and the pending push payload are stored in an encrypted `SharedPreferences` file (`telnyx_voice_secure_prefs.xml`, protected by a non-exportable Android Keystore master key) instead of AsyncStorage. If the secure store cannot be decrypted, the library recreates it automatically — a push token is simply re-issued by the next refresh, so encrypted storage keeps working after a restore.
+On Android the library's pending push payload and its native `voip_token` / `pending_voip_push` entries are stored in an encrypted `SharedPreferences` file (`telnyx_voice_secure_prefs.xml`, protected by a non-exportable Android Keystore master key) rather than as plaintext in `SharedPreferences`. If the secure store cannot be decrypted, the library recreates it automatically — a push token is simply re-issued by the next refresh, so encrypted storage keeps working after a restore.
+
+Note that the FCM push notification device token used by the JavaScript login flow is a different storage surface: it is written as `@push_token` in AsyncStorage (`telnyx-voip-client.ts`) and is not covered by this library's native encrypted store. Encrypting that value is tracked as separate work; this section covers the library's native keys only.
 
 Because the Keystore master key is never included in Android backups or device transfers, also exclude the two Telnyx prefs files from backups so secrets never leave the device in the first place:
 

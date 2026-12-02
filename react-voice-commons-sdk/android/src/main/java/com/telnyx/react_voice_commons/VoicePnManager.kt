@@ -138,12 +138,13 @@ object VoicePnManager {
     }
     
     /**
-     * Writes a secret value to the encrypted store. Nothing is ever written to
-     * plaintext as a fallback: when the secure store is unavailable the write is
-     * logged and dropped. After a successful encrypted write, any legacy
+     * Writes a secret value to the encrypted store and reports whether the write
+     * succeeded. Nothing is ever written to plaintext as a fallback: when the
+     * secure store is unavailable the write is logged and dropped and the
+     * function returns false. After a successful encrypted write, any legacy
      * plaintext copy is removed so the encrypted value stays authoritative.
      */
-    private fun setSecureValue(context: Context, key: String, value: String?) {
+    private fun setSecureValue(context: Context, key: String, value: String?): Boolean {
         try {
             val editor = getSecureSharedPreferences(context).edit()
             if (value != null) {
@@ -154,9 +155,10 @@ object VoicePnManager {
             editor.apply()
         } catch (e: Exception) {
             Log.e(TAG, "Secure storage unavailable; not storing '$key'", e)
-            return
+            return false
         }
         getSharedPreferences(context).edit().remove(key).apply()
+        return true
     }
     
     // UserDefaults equivalent functions
@@ -252,18 +254,25 @@ object VoicePnManager {
     fun setPendingPushAction(context: Context, action: String, metadata: String) {
         Log.d(TAG, "setPendingPushAction called with action: $action")
         synchronized(secureStoreLock) {
-            val editor = getSharedPreferences(context).edit()
             // The action label is not sensitive (it is one of "incoming_call",
             // "answer", "reject") and stays in the plain prefs. The payload it
             // belongs to — caller/call metadata from the FCM push — is stored
             // encrypted: this is the key the Android incoming-call fallback
             // (TelnyxNotificationHelper) and the notification action receiver
-            // actually write and read. Holding the lock across both writes (and
+            // actually write and read. The metadata is written FIRST and the
+            // action label is published only when that write succeeds: if the
+            // secure store stays unavailable (even after recovery) the label is
+            // never persisted, so no orphaned action — or action paired with
+            // stale metadata — can make the launch look like a push launch
+            // without a payload. Holding the lock across both writes (and
             // across readers) keeps an overlapping update from pairing one
             // caller's action label with another caller's payload.
-            editor.putString("pending_push_action", action)
-            editor.apply()
-            setSecureValue(context, PENDING_PUSH_METADATA_KEY, metadata)
+            if (setSecureValue(context, PENDING_PUSH_METADATA_KEY, metadata)) {
+                getSharedPreferences(context)
+                    .edit()
+                    .putString("pending_push_action", action)
+                    .apply()
+            }
         }
     }
 
