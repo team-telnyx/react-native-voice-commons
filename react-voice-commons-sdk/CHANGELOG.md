@@ -1,5 +1,11 @@
 # CHANGELOG.md
 
+## Unreleased
+
+### Security
+
+- Encrypt the Android push token and pending push payload at rest: `VoicePnManager` now stores `voip_token` and `pending_voip_push` in EncryptedSharedPreferences (master key in the Android Keystore) instead of plain SharedPreferences, and legacy plaintext copies are migrated and removed on the next read. The demo app now also sets `android:allowBackup="false"` with backup rules excluding both prefs files, so the values are never included in cloud backups or device transfers.
+
 ## [1.2.2] (2026-11-10)
 
 ### Enhancement

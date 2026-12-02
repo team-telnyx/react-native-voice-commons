@@ -3,11 +3,16 @@ package com.telnyx.react_voice_commons
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 
 object VoicePnManager {
     
     private const val TAG = "VoicePnManager"
     private const val PREFS_NAME = "telnyx_voice_prefs"
+    private const val SECURE_PREFS_NAME = "telnyx_voice_secure_prefs"
+    private const val VOIP_TOKEN_KEY = "voip_token"
+    private const val PENDING_VOIP_PUSH_KEY = "pending_voip_push"
     private const val MISSED_CALL_NOTIFICATIONS_ENABLED = "telnyx_enable_missed_call_notifications"
     private const val INCOMING_CALL_RINGTONE_RESOURCE = "telnyx_incoming_call_ringtone_resource"
     
@@ -15,44 +20,108 @@ object VoicePnManager {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
     
+    /**
+     * Encrypted store for push tokens and pending push payloads.
+     *
+     * Uses EncryptedSharedPreferences with an AES256_GCM master key kept in the
+     * Android Keystore. Secret values are never persisted as plaintext: if the
+     * secure store cannot be initialized, writes fail closed (logged and dropped
+     * — the value is re-issued by the next token refresh or push) and reads fall
+     * back to the legacy plaintext file so an already-stored value keeps working
+     * and migration is retried on the next access.
+     */
+    private fun getSecureSharedPreferences(context: Context): SharedPreferences {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        return EncryptedSharedPreferences.create(
+            context,
+            SECURE_PREFS_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+    
+    /**
+     * Reads a secret value, migrating the legacy plaintext copy into the
+     * encrypted store on the way. The plaintext copy is removed only after the
+     * encrypted write succeeds, so the value survives a failed migration, and a
+     * value already present in the encrypted store is never overwritten by its
+     * legacy copy.
+     */
+    private fun getSecureValue(context: Context, key: String): String? {
+        return try {
+            val plainPrefs = getSharedPreferences(context)
+            val securePrefs = getSecureSharedPreferences(context)
+            val secureValue = securePrefs.getString(key, null)
+            if (secureValue != null) {
+                // The encrypted copy is authoritative; drop any leftover plaintext copy.
+                plainPrefs.edit().remove(key).apply()
+                secureValue
+            } else {
+                val legacyValue = plainPrefs.getString(key, null) ?: return null
+                securePrefs.edit().putString(key, legacyValue).apply()
+                plainPrefs.edit().remove(key).apply()
+                legacyValue
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Secure storage unavailable; reading legacy value for '$key'", e)
+            getSharedPreferences(context).getString(key, null)
+        }
+    }
+    
+    /**
+     * Writes a secret value to the encrypted store. Nothing is ever written to
+     * plaintext as a fallback: when the secure store is unavailable the write is
+     * logged and dropped. After a successful encrypted write, any legacy
+     * plaintext copy is removed so the encrypted value stays authoritative.
+     */
+    private fun setSecureValue(context: Context, key: String, value: String?) {
+        try {
+            val editor = getSecureSharedPreferences(context).edit()
+            if (value != null) {
+                editor.putString(key, value)
+            } else {
+                editor.remove(key)
+            }
+            editor.apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Secure storage unavailable; not storing '$key'", e)
+            return
+        }
+        getSharedPreferences(context).edit().remove(key).apply()
+    }
+    
     // UserDefaults equivalent functions
     fun getVoipToken(context: Context): String? {
         Log.d(TAG, "getVoipToken called")
-        return getSharedPreferences(context).getString("voip_token", null)
+        return getSecureValue(context, VOIP_TOKEN_KEY)
     }
     
     fun setVoipToken(context: Context, token: String?) {
         Log.d(TAG, "setVoipToken called with: $token")
-        val editor = getSharedPreferences(context).edit()
-        if (token != null) {
-            editor.putString("voip_token", token)
-        } else {
-            editor.remove("voip_token")
-        }
-        editor.apply()
+        setSecureValue(context, VOIP_TOKEN_KEY, token)
     }
 
     fun getPendingVoipPush(context: Context): String? {
         Log.d(TAG, "getPendingVoipPush called")
-        return getSharedPreferences(context).getString("pending_voip_push", null)
+        return getSecureValue(context, PENDING_VOIP_PUSH_KEY)
     }
     
     fun setPendingVoipPush(context: Context, push: String?) {
         Log.d(TAG, "setPendingVoipPush called with: $push")
-        val editor = getSharedPreferences(context).edit()
-        if (push != null) {
-            editor.putString("pending_voip_push", push)
-        } else {
-            editor.remove("pending_voip_push")
-        }
-        editor.apply()
+        setSecureValue(context, PENDING_VOIP_PUSH_KEY, push)
     }
 
     fun clearPendingVoipPush(context: Context): Boolean {
         Log.d(TAG, "clearPendingVoipPush called")
-        val editor = getSharedPreferences(context).edit()
-        editor.remove("pending_voip_push")
-        editor.apply()
+        try {
+            getSecureSharedPreferences(context).edit().remove(PENDING_VOIP_PUSH_KEY).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Secure storage unavailable; clearing legacy value for '$PENDING_VOIP_PUSH_KEY'", e)
+        }
+        getSharedPreferences(context).edit().remove(PENDING_VOIP_PUSH_KEY).apply()
         return true
     }
 
