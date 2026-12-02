@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.io.File
 
 object VoicePnManager {
     
@@ -30,8 +31,27 @@ object VoicePnManager {
      * — the value is re-issued by the next token refresh or push) and reads fall
      * back to the legacy plaintext file so an already-stored value keeps working
      * and migration is retried on the next access.
+     *
+     * A store that can no longer be decrypted is recreated instead of failing
+     * forever. Android backups and device transfers never include the
+     * non-exportable Keystore master key, so restoring
+     * `telnyx_voice_secure_prefs.xml` on a device without it would otherwise
+     * make every later access throw and — because callers fail closed —
+     * silently drop all future writes until app data was cleared. Only values
+     * the SDK can re-issue (push token) or drop (pending push payload) are lost
+     * in that case.
      */
     private fun getSecureSharedPreferences(context: Context): SharedPreferences {
+        return try {
+            createSecureSharedPreferences(context)
+        } catch (e: Exception) {
+            Log.e(TAG, "Secure store unreadable; recreating it", e)
+            deleteSecureStore(context)
+            createSecureSharedPreferences(context)
+        }
+    }
+
+    private fun createSecureSharedPreferences(context: Context): SharedPreferences {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
@@ -42,6 +62,20 @@ object VoicePnManager {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
+    }
+
+    private fun deleteSecureStore(context: Context) {
+        try {
+            val prefsFile = File(
+                context.applicationInfo.dataDir,
+                "shared_prefs/$SECURE_PREFS_NAME.xml"
+            )
+            if (prefsFile.exists()) {
+                prefsFile.delete()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not delete unreadable secure store", e)
+        }
     }
     
     /**
@@ -194,6 +228,7 @@ object VoicePnManager {
         // (TelnyxNotificationHelper) and the notification action receiver
         // actually write and read.
         editor.putString("pending_push_action", action)
+        editor.apply()
         setSecureValue(context, PENDING_PUSH_METADATA_KEY, metadata)
     }
 

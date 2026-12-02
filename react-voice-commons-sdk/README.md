@@ -363,6 +363,43 @@ await AsyncStorage.multiRemove([
 
 **Important**: This is typically not needed. The library manages authentication storage automatically. Only use this for advanced scenarios like implementing a "logout" feature that clears all stored data.
 
+### Android Native Storage & Backups
+
+On Android the push notification device token and the pending push payload are stored in an encrypted `SharedPreferences` file (`telnyx_voice_secure_prefs.xml`, protected by a non-exportable Android Keystore master key) instead of AsyncStorage. If the secure store cannot be decrypted, the library recreates it automatically — a push token is simply re-issued by the next refresh, so encrypted storage keeps working after a restore.
+
+Because the Keystore master key is never included in Android backups or device transfers, also exclude the two Telnyx prefs files from backups so secrets never leave the device in the first place:
+
+```xml
+<!-- res/xml/telnyx_voice_backup_rules.xml (API < 31) -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+    <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+</full-backup-content>
+```
+
+```xml
+<!-- res/xml/telnyx_voice_data_extraction_rules.xml (API 31+) -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>
+```
+
+Then reference both rules on the `<application>` element of `AndroidManifest.xml`:
+
+```xml
+<application
+    android:fullBackupContent="@xml/telnyx_voice_backup_rules"
+    android:dataExtractionRules="@xml/telnyx_voice_data_extraction_rules"
+    ... >
+```
+
 ### Native Integration
 
 The library provides complete native integration for both platforms. These integrations are required for production apps using the library.
