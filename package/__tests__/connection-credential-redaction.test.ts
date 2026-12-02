@@ -1,0 +1,207 @@
+let mockSocket: {
+  onOpen: jest.Mock;
+  onError: jest.Mock;
+  onClose: jest.Mock;
+  onMessage: jest.Mock;
+  connect: jest.Mock;
+  send: jest.Mock;
+  close: jest.Mock;
+  removeOnOpenListener: jest.Mock;
+  removeOnErrorListener: jest.Mock;
+  removeOnCloseListener: jest.Mock;
+  removeOnMessageListener: jest.Mock;
+};
+
+let openCallbacks: Array<() => void>;
+let messageCallbacks: Array<(message: string) => void>;
+
+jest.mock('../lib/signaling-socket', () => ({
+  createSignalingSocket: jest.fn(() => mockSocket),
+}));
+
+import log from 'loglevel';
+
+const REDACTED = '[REDACTED]';
+const PASSWORD = 'sup3r-s3cret-passwd!';
+const LOGIN_TOKEN = 'login-token-abc123def456';
+const ICE_PWD = 'asbdclpr0topsecreticepwd';
+const ICE_UFRAG = '8hhietopsecretufrag';
+
+describe('Connection credential redaction', () => {
+  const { Connection, redactSensitiveFields } =
+    require('../lib/connection.ts') as typeof import('../lib/connection');
+  let connection: InstanceType<typeof Connection>;
+  let debugSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    openCallbacks = [];
+    messageCallbacks = [];
+    mockSocket = {
+      onOpen: jest.fn((callback: () => void) => {
+        openCallbacks.push(callback);
+      }),
+      onError: jest.fn(),
+      onClose: jest.fn(),
+      onMessage: jest.fn((callback: (message: string) => void) => {
+        messageCallbacks.push(callback);
+      }),
+      connect: jest.fn(() => Promise.resolve()),
+      send: jest.fn(),
+      close: jest.fn(),
+      removeOnOpenListener: jest.fn(),
+      removeOnErrorListener: jest.fn(),
+      removeOnCloseListener: jest.fn(),
+      removeOnMessageListener: jest.fn(),
+    };
+    connection = new Connection();
+    debugSpy = jest.spyOn(log, 'debug');
+    errorSpy = jest.spyOn(log, 'error');
+    debugSpy.mockClear();
+    errorSpy.mockClear();
+  });
+
+  const openSocket = () => {
+    openCallbacks.forEach((callback) => callback());
+  };
+
+  const receive = (message: unknown) => {
+    const payload = JSON.stringify(message);
+    messageCallbacks.forEach((callback) => callback(payload));
+  };
+
+  const loggedText = () =>
+    [...debugSpy.mock.calls, ...errorSpy.mock.calls]
+      .map((callArgs) =>
+        callArgs
+          .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg ?? null)))
+          .join(' ')
+      )
+      .join('\n');
+
+  it('redacts the password from the outbound login payload debug log', () => {
+    openSocket();
+
+    connection.send({
+      method: 'login',
+      params: { login: 'user@example.com', passwd: PASSWORD },
+    });
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(PASSWORD);
+    // Behavior is unchanged: the gateway still receives the real payload.
+    expect(mockSocket.send).toHaveBeenCalledWith(
+      JSON.stringify({
+        method: 'login',
+        params: { login: 'user@example.com', passwd: PASSWORD },
+      })
+    );
+  });
+
+  it('redacts the token from the outbound token-login payload debug log', () => {
+    openSocket();
+
+    connection.send({ method: 'login', params: { login_token: LOGIN_TOKEN } });
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(LOGIN_TOKEN);
+  });
+
+  it('redacts ICE credentials from the inbound SDP debug log', () => {
+    openSocket();
+    const sdp = [
+      'v=0',
+      'o=- 1753331097 1753331099 IN IP4 185.246.41.194',
+      `a=ice-ufrag:${ICE_UFRAG}`,
+      `a=ice-pwd:${ICE_PWD}`,
+      'a=candidate:1 1 UDP 2130706431 185.246.41.194 16952 typ host',
+    ].join('\r\n');
+    const socketMessage = jest.fn();
+    connection.addListener('telnyx.socket.message', socketMessage);
+
+    receive({ id: 'resp-1', result: { sdp } });
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_UFRAG);
+    // Downstream consumers still receive the real, unredacted message.
+    expect(socketMessage).toHaveBeenCalledTimes(1);
+    expect(socketMessage.mock.calls[0][0].result.sdp).toBe(sdp);
+  });
+
+  it('redacts credentials from a raw message that fails to parse', () => {
+    openSocket();
+    const rawFrame = `{"method":"login","params":{"passwd":"${PASSWORD}"},"id":"x"}`;
+
+    messageCallbacks.forEach((callback) => callback(rawFrame));
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(PASSWORD);
+  });
+
+  it('does not mutate the original outbound payload when redacting', () => {
+    openSocket();
+    const payload = {
+      method: 'login',
+      params: { login: 'user@example.com', passwd: PASSWORD },
+    };
+
+    connection.send(payload);
+
+    expect(payload.params.passwd).toBe(PASSWORD);
+    const loggedArg = debugSpy.mock.calls
+      .flat()
+      .find((arg) => typeof arg === 'object' && arg !== null) as Record<string, any>;
+    expect(loggedArg.params.passwd).toBe(REDACTED);
+  });
+
+  it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {
+    const redacted = redactSensitiveFields({
+      id: '1',
+      params: {
+        passwd: PASSWORD,
+        nested: [{ login_token: LOGIN_TOKEN }],
+        sdp: `a=ice-pwd:${ICE_PWD}\r\na=ice-ufrag:${ICE_UFRAG}`,
+        plain: 'harmless',
+      },
+    }) as {
+      id: string;
+      params: {
+        passwd: string;
+        nested: Array<{ login_token: string }>;
+        sdp: string;
+        plain: string;
+      };
+    };
+
+    expect(redacted.id).toBe('1');
+    expect(redacted.params.passwd).toBe(REDACTED);
+    expect(redacted.params.nested[0].login_token).toBe(REDACTED);
+    expect(redacted.params.sdp).not.toContain(ICE_PWD);
+    expect(redacted.params.sdp).not.toContain(ICE_UFRAG);
+    expect(redacted.params.sdp).toContain('a=ice-pwd:' + REDACTED);
+    expect(redacted.params.plain).toBe('harmless');
+  });
+
+  it('handles cyclic references without hanging', () => {
+    const cyclic: any = { params: {} };
+    cyclic.params.parent = cyclic;
+    cyclic.params.passwd = PASSWORD;
+
+    const redacted = redactSensitiveFields(cyclic) as any;
+
+    expect(redacted.params.passwd).toBe(REDACTED);
+    expect(redacted.params.parent).toBe(redacted);
+    expect(cyclic.params.passwd).toBe(PASSWORD);
+  });
+
+  it('leaves messages without credentials untouched by the helper directly', () => {
+    const message = { id: '1', method: 'keepalive', params: { heartbeat: true } };
+
+    expect(redactSensitiveFields(message)).toEqual(message);
+  });
+});
