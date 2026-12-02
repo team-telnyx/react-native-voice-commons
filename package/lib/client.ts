@@ -1183,7 +1183,13 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
     // Check if this is an invite message that's not being detected
     if (msg && typeof msg === 'object' && (msg as any).method === TelnyxRTCMethod.INVITE) {
-      log.warn('[TelnyxRTC] Received invite message but isInviteEvent returned false:', msg);
+      // The warning stays enabled at the `warn` level in production builds, and
+      // a malformed invite can still carry SDP with ICE credentials — redact the
+      // copy before it reaches the log line (original object untouched).
+      log.warn(
+        '[TelnyxRTC] Received invite message but isInviteEvent returned false:',
+        redactSensitiveFields(msg)
+      );
     }
 
     return;

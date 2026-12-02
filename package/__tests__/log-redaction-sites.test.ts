@@ -63,10 +63,18 @@ const SDP = [
 describe('message log redaction beyond the connection boundary', () => {
   let client: TelnyxRTC;
   let debugSpy: jest.SpyInstance;
+  let warnSpy: jest.SpyInstance;
   let consoleLogSpy: jest.SpyInstance;
 
   const loggedDebugText = () =>
     debugSpy.mock.calls
+      .map((args) =>
+        args.map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' ')
+      )
+      .join('\n');
+
+  const loggedWarnText = () =>
+    warnSpy.mock.calls
       .map((args) =>
         args.map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' ')
       )
@@ -85,11 +93,13 @@ describe('message log redaction beyond the connection boundary', () => {
     // which rebinds loglevel's methods and would detach a pre-existing spy.
     client = new TelnyxRTC({ logLevel: 'debug' });
     debugSpy = jest.spyOn(log, 'debug');
+    warnSpy = jest.spyOn(log, 'warn');
     consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
   });
 
   afterEach(() => {
     debugSpy.mockRestore();
+    warnSpy.mockRestore();
     consoleLogSpy.mockRestore();
   });
 
@@ -250,6 +260,28 @@ describe('message log redaction beyond the connection boundary', () => {
     expect(text).toContain('[REDACTED]');
     expect(text).not.toContain(ICE_PWD);
     expect(text).not.toContain(ICE_UFRAG);
+    expect((invite as any).params.sdp).toBe(SDP);
+  });
+
+  // Post-handoff re-review #2 of the PR branch: an INVITE carrying SDP but a
+  // missing/falsy params.callID fails isInviteEvent and reaches the warn-level
+  // "isInviteEvent returned false" line, which logged the original message.
+  // The warning stays enabled in production builds, so a malformed invite must
+  // have its ICE credentials redacted too.
+  it('redacts ICE credentials in the invalid-invite warn log', () => {
+    const invite = {
+      method: 'telnyx_rtc.invite',
+      params: { sdp: SDP },
+    };
+
+    (client as any).onSocketMessage(invite);
+
+    const text = loggedWarnText();
+    expect(text).toContain('isInviteEvent returned false');
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_UFRAG);
+    // The original message keeps its real SDP — only the log copy is redacted.
     expect((invite as any).params.sdp).toBe(SDP);
   });
 });
