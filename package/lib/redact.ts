@@ -13,6 +13,21 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 const RAW_JSON_CREDENTIAL_RE =
   /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")((?:\\.|[^"\\])*)("?)/g;
 
+// Whether JSON.stringify would invoke a serialization hook while serializing
+// `obj`: the toJSON property is resolved through the prototype chain (an own
+// non-enumerable hook counts too), so checking each link for an own property
+// is enough. Descriptors are inspected, never read — no getter runs here.
+const hasSerializationHook = (obj: object): boolean => {
+  let cursor: object | null = obj;
+  while (cursor !== null) {
+    if (Object.prototype.hasOwnProperty.call(cursor, 'toJSON')) {
+      return true;
+    }
+    cursor = Object.getPrototypeOf(cursor);
+  }
+  return false;
+};
+
 /**
  * Returns a redacted copy of `value` suitable for logging: sensitive keys are
  * masked and ICE credentials are scrubbed out of any string. The original
@@ -40,9 +55,19 @@ export const redactSensitiveFields = (value: unknown): unknown => {
       const proto = Object.getPrototypeOf(current);
       const isPlainObjectOrArray = proto === Object.prototype || proto === null;
       if (!isPlainObjectOrArray && Object.keys(source).length === 0) {
-        // Non-plain object with no enumerable own properties (Date, RegExp,
+        // Non-plain object with no enumerable own properties (RegExp,
         // Promise, Map, Set, ...): none of its data is enumerable, so the
-        // original is safe to log as-is.
+        // original is safe to log as-is. The exception is a serialization
+        // hook: JSON.stringify resolves toJSON through the prototype chain
+        // and runs it on the ORIGINAL instance, and the hook can emit
+        // private (#field) or non-enumerable state the walk never sees.
+        // Such instances redact to a safe empty copy instead (fail-closed,
+        // no hook execution). Date is the one built-in whose prototype
+        // carries toJSON, and its output is a stateless ISO string, so its
+        // rendering is preserved.
+        if (proto !== Date.prototype && hasSerializationHook(current)) {
+          return {};
+        }
         return current;
       }
       // JSON-serializable non-plain objects (class instances such as an

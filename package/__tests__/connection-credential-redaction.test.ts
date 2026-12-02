@@ -312,6 +312,83 @@ describe('Connection credential redaction', () => {
     expect(JSON.stringify(payload)).toContain(PASSWORD);
   });
 
+  // Post-handoff re-review (cycle 7): a class whose credential lives in a
+  // non-enumerable (or private) field and whose toJSON hook is a prototype
+  // method has NO enumerable own fields at all, so the walk previously
+  // returned the original instance and JSON.stringify ran the inherited
+  // hook, emitting the unredacted secret.
+  it('replaces a zero-field instance with an inherited toJSON hook by a safe empty copy', () => {
+    class PrivateFieldPayload {
+      // Prototype method: an own property of the prototype — invisible to
+      // Object.keys(instance) but resolved and run by JSON.stringify.
+      toJSON() {
+        return { passwd: (this as { secret?: string }).secret ?? null };
+      }
+    }
+
+    const payload = new PrivateFieldPayload() as {
+      secret?: string;
+      toJSON: () => { passwd: string | null };
+    };
+    // The credential is stored non-enumerably: Object.keys is empty and the
+    // walk never sees it, but the inherited hook serializes it.
+    Object.defineProperty(payload, 'secret', {
+      value: PASSWORD,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+
+    const redacted = redactSensitiveFields(payload);
+
+    // The instance is never returned as-is: stringify of the redacted copy
+    // cannot reach the hook, so nothing secret is emitted.
+    expect(JSON.stringify(redacted)).toBe('{}');
+    // The original hook still serializes the real secret — untouched.
+    expect(JSON.stringify(payload)).toContain(PASSWORD);
+  });
+
+  it('does not run an inherited hook when a zero-field instance is nested in a redacted copy', () => {
+    class NestedHookPayload {
+      toJSON() {
+        return { passwd: (this as { secret?: string }).secret ?? null };
+      }
+    }
+
+    const payload = new NestedHookPayload() as {
+      secret?: string;
+      toJSON: () => { passwd: string | null };
+    };
+    Object.defineProperty(payload, 'secret', {
+      value: PASSWORD,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+
+    const redacted = redactSensitiveFields({ payload }) as { payload: unknown };
+
+    // The copy holds the empty stand-in, not the original instance, so
+    // JSON.stringify on the copy never executes the hook.
+    expect(JSON.stringify(redacted)).toBe('{"payload":{}}');
+    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    // The original nested instance still serializes the secret — untouched.
+    expect(JSON.stringify({ payload })).toContain(PASSWORD);
+  });
+
+  it('keeps rendering a Date (prototype toJSON, no enumerable fields) as its ISO string', () => {
+    const ts = new Date('2026-12-02T18:00:00.000Z');
+    const redacted = redactSensitiveFields({ ts }) as { ts: Date };
+
+    expect(JSON.stringify(redacted)).toBe('{"ts":"2026-12-02T18:00:00.000Z"}');
+  });
+
+  it('still returns hookless zero-field non-plain objects (Promise) unchanged', () => {
+    const promise = Promise.resolve('value');
+
+    expect(redactSensitiveFields(promise)).toBe(promise);
+  });
+
   it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {
     const redacted = redactSensitiveFields({
       id: '1',
