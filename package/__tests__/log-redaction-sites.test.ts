@@ -257,6 +257,38 @@ describe('message log redaction beyond the connection boundary', () => {
     expect(loggedDebugText()).not.toContain('getter exploded');
   });
 
+  // Post-handoff re-review (cycle 15b): prototype-backed inits must survive
+  // the materialized-snapshot path — JSON.stringify only covers own
+  // enumerable properties, so an init that exposes type/sdp through
+  // prototype getters serializes to {} and would have lost its SDP.
+  // Materializing the members once (instead of treating the serialized
+  // object as the init dictionary) reads each prototype getter exactly
+  // once — the same read the constructor itself performs.
+  it('materializes prototype-backed session members once and still delivers the SDP', async () => {
+    const peer = new Peer({ destinationNumber: '+1555****4567' } as any).createPeerConnection();
+
+    let sdpReads = 0;
+    class ProtoSession {
+      get type() {
+        return 'answer';
+      }
+      get sdp() {
+        sdpReads += 1;
+        return `p-${sdpReads}`;
+      }
+    }
+
+    const session: any = new ProtoSession();
+
+    await expect(peer.setRemoteDescriptionStrict(session)).resolves.toBe(peer);
+
+    // The prototype getter ran exactly once, at materialization time; the
+    // applied description carries the value that single read produced.
+    expect(sdpReads).toBe(1);
+    const { RTCSessionDescription } = require('react-native-webrtc');
+    expect(RTCSessionDescription).toHaveBeenCalledWith({ type: 'answer', sdp: 'p-1' });
+  });
+
   // Post-handoff re-review of the PR branch: the RELEASE DEBUG console.log
   // copies in onSocketMessage and the raw invite log in handleCallInvite used
   // the original message — ICE credentials and login secrets reached production

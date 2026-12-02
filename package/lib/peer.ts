@@ -152,36 +152,38 @@ export class Peer {
     if (!this.instance) {
       throw new Error('[Peer] Peer connection not created');
     }
-    // The log copy is derived from the serialized wire, never from the
-    // original: redactSensitiveFields walks enumerable own properties, so
-    // redacting `session` directly would evaluate every stateful accessor
-    // BEFORE `new RTCSessionDescription(session)` reads it — a second read
-    // can throw (failing remote-description setup) or return an incrementing
-    // value (making the logged and applied SDP differ), even when debug
-    // logging is disabled. Serialize the original exactly once and use the
-    // parsed wire for the redacted log copy and the description alike: plain
-    // data with no getters left to run. A serialization failure keeps the
-    // pre-existing failure path (setup fails, logged by setRemoteDescription);
-    // a redaction failure fails closed to the marker and never gates setup.
-    const wire = JSON.stringify(session);
-    const decoded = JSON.parse(wire) as unknown;
-    // Only a dict-shaped decoded value is safe to hand to the constructor:
-    // a serialization hook on the init dict emits its own shape, so fall
-    // back to the original for delivery in that case (the hook bypassed the
-    // accessors during serialization, so no second getter read happens).
-    const snapshot =
-      decoded !== null && typeof decoded === 'object' && !Array.isArray(decoded)
-        ? (decoded as RTCSessionDescriptionInit)
-        : session;
+    // The log copy is derived from a materialized snapshot of the two
+    // dictionary members the description constructor reads, never from a
+    // fresh walk of the original: redactSensitiveFields walks enumerable
+    // own properties, so redacting `session` directly would evaluate every
+    // stateful own accessor BEFORE `new RTCSessionDescription(session)`
+    // reads it — a second read can throw (failing remote-description
+    // setup) or return an incrementing value (making the logged and applied
+    // SDP differ), even when debug logging is disabled. Materializing
+    // `type` and `sdp` exactly once — each read replacing the read the
+    // constructor itself would perform — keeps every accessor at one read
+    // total, and it keeps prototype-backed inits working (a bare
+    // JSON.stringify only covers own enumerable properties, so a
+    // prototype-getter init serializes to {} and would lose its SDP). The
+    // redacted log copy derives from the snapshot; a redaction failure
+    // fails closed to the marker and never gates setup.
+    const snapshot: Record<string, unknown> = {};
+    for (const member of ['type', 'sdp'] as const) {
+      if (member in session) {
+        snapshot[member] = (session as Record<string, unknown>)[member];
+      }
+    }
     let logCopy: unknown = '[REDACTED]';
     try {
-      logCopy = redactSensitiveFields(snapshot === session ? decoded : snapshot);
+      logCopy = redactSensitiveFields(snapshot);
     } catch (error) {
       log.debug('Setting remote description (redaction failed)');
     }
 
     log.debug('[Peer] Setting remote description', logCopy);
-    await this.instance.setRemoteDescription(new RTCSessionDescription(snapshot));
+    await this.instance.setRemoteDescription(
+      new RTCSessionDescription(snapshot as RTCSessionDescriptionInit)
+    );
     await this.flushPendingRemoteCandidates();
     return this;
   };
