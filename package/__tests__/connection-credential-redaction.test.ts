@@ -420,6 +420,58 @@ describe('Connection credential redaction', () => {
     expect(text).not.toContain(PASSWORD);
   });
 
+  it('redacts primitives behind escaped credential keys in raw frames', () => {
+    // The escaped-key fallback required the value to open with a quote and
+    // the plain primitive matcher only knows literal key spellings, so a
+    // malformed frame pairing a JSON-escaped sensitive key with a primitive
+    // value (`{"pass\u0077d":987654321,"x":`) leaked the numeric credential
+    // to the parse-failure log. The escaped-key primitive pass decodes the
+    // key and redacts the same well-formed primitive run as the plain
+    // matcher.
+    const truncated = `{"params":{"pass\\u0077d":${NUMERIC_PASSWORD},"x":`; // cut mid-object
+    const closed = `{"params":{"pass\\u0077d":${NUMERIC_PASSWORD},"x":null}`; // closed frame
+    const keyword = `{"login_tok\\u0065n":false,"id":1}`; // decodes to login_token
+    const uppercase = `{"PASS\\u0057D":${NUMERIC_PASSWORD},"id":2}`; // decodes to PASSWD
+    const benign = `{"pass\\u0077or\\u0064":${NUMERIC_PASSWORD},"id":3}`; // decodes to password (NOT sensitive)
+    const invalidEscape = `{"pass\\x77d":${NUMERIC_PASSWORD},"id":4}`; // \x is not a JSON escape
+
+    const redactedTruncated = redactSensitiveFields(truncated);
+    const redactedClosed = redactSensitiveFields(closed);
+    const redactedKeyword = redactSensitiveFields(keyword);
+    const redactedUppercase = redactSensitiveFields(uppercase);
+    const redactedBenign = redactSensitiveFields(benign);
+    const redactedInvalid = redactSensitiveFields(invalidEscape);
+
+    // Truncated: the primitive redacts, the remainder of the frame survives.
+    expect(redactedTruncated).toBe(`{"params":{"pass\\u0077d":${REDACTED},"x":`);
+    // Closed: same masking, non-credential remainder intact.
+    expect(redactedClosed).toBe(`{"params":{"pass\\u0077d":${REDACTED},"x":null}`);
+    // Keyword literals mask the same way.
+    expect(redactedKeyword).toBe(`{"login_tok\\u0065n":${REDACTED},"id":1}`);
+    // Case-insensitive like the plain matchers: PASSWD is the same sensitive
+    // name.
+    expect(redactedUppercase).toBe(`{"PASS\\u0057D":${REDACTED},"id":2}`);
+    // A decoded NON-sensitive name keeps its primitive value untouched.
+    expect(redactedBenign).toBe(benign);
+    // An invalid escape decodes to nothing: pass through unmodified
+    // (fail-closed, never corrupted).
+    expect(redactedInvalid).toBe(invalidEscape);
+  });
+
+  it('redacts escaped-key primitive credentials from the parse-failure log', () => {
+    openSocket();
+    // Truncated frame: JSON.parse fails, so the raw text — escaped sensitive
+    // key + bare numeric credential — reaches the error log through
+    // safeParseMessage, exactly like the literal-key primitive frames.
+    const rawFrame = `{"method":"login","params":{"pass\\u0077d":${NUMERIC_PASSWORD},"x":`;
+
+    messageCallbacks.forEach((callback) => callback(rawFrame));
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(NUMERIC_PASSWORD);
+  });
+
   it('does not mutate the original outbound payload when redacting', () => {
     openSocket();
     const payload = {

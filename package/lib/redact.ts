@@ -48,6 +48,18 @@ const RAW_JSON_PRIMITIVE_CREDENTIAL_RE =
 // one, so every escape-free spelling stays on the plain matcher.
 const RAW_JSON_ESCAPED_KEY_RE =
   /"((?:\\.|[^"\\])*)"(\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
+// Primitive values behind escaped keys: the escaped-key fallback above
+// requires the value to open with a quote, so a malformed frame pairing a
+// JSON-escaped sensitive key with a bare primitive
+// (`{"pass\u0077d":987654321,"x":`) slipped both passes — the plain
+// primitive matcher only knows literal key spellings. This pass decodes the
+// key and redacts the same well-formed primitive run as the plain matcher:
+// a number stops at the next delimiter (`,`, `}`, `]`) or end of string,
+// the keyword forms match as prefixes (failing safe by over-redaction). It
+// never matches a quoted value, so it stays disjoint from the quoted
+// escaped-key pass and from every plain matcher above.
+const RAW_JSON_ESCAPED_KEY_PRIMITIVE_RE =
+  /"((?:\\.|[^"\\])*)"(\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/gi;
 // A key token decodes to a sensitive name only if it is at most six source
 // characters per decoded character (`\uXXXX`); the longest sensitive name is
 // `usernamefragment` (16 chars), so a token longer than 6 * 16 can never
@@ -89,6 +101,20 @@ const replaceEscapedCredentialPair = (
     return match;
   }
   return `"${keyToken}"${keyWithSeparator}${REDACTED_VALUE}${closingQuote}`;
+};
+// Replacer for the escaped-key primitive pass: decode the key and redact
+// the primitive only when the decoded name is sensitive; otherwise hand the
+// matched text back unchanged (fail-closed, never corrupted).
+const replaceEscapedCredentialPrimitive = (
+  match: string,
+  keyToken: string,
+  keyWithSeparator: string
+): string => {
+  const decoded = decodeJsonKeyToken(keyToken);
+  if (decoded === null || !SENSITIVE_FIELDS.has(decoded.toLowerCase())) {
+    return match;
+  }
+  return `"${keyToken}"${keyWithSeparator}${REDACTED_VALUE}`;
 };
 // Trickle ICE candidates carry the same username fragment as a space-delimited
 // `ufrag <value>` attribute inside the candidate string (the SDP path renders
@@ -159,6 +185,10 @@ export const redactSensitiveFields = (value: unknown): unknown => {
       // without one are fully covered by the plain matchers above.
       if (current.includes('\\')) {
         scrubbed = scrubbed.replace(RAW_JSON_ESCAPED_KEY_RE, replaceEscapedCredentialPair);
+        scrubbed = scrubbed.replace(
+          RAW_JSON_ESCAPED_KEY_PRIMITIVE_RE,
+          replaceEscapedCredentialPrimitive
+        );
       }
       return scrubbed.replace(CANDIDATE_UFRAG_RE, `ufrag ${REDACTED_VALUE}`);
     }
