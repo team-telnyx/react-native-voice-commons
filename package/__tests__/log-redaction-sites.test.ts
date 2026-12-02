@@ -63,9 +63,17 @@ const SDP = [
 describe('message log redaction beyond the connection boundary', () => {
   let client: TelnyxRTC;
   let debugSpy: jest.SpyInstance;
+  let consoleLogSpy: jest.SpyInstance;
 
   const loggedDebugText = () =>
     debugSpy.mock.calls
+      .map((args) =>
+        args.map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' ')
+      )
+      .join('\n');
+
+  const loggedConsoleText = () =>
+    consoleLogSpy.mock.calls
       .map((args) =>
         args.map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' ')
       )
@@ -77,10 +85,12 @@ describe('message log redaction beyond the connection boundary', () => {
     // which rebinds loglevel's methods and would detach a pre-existing spy.
     client = new TelnyxRTC({ logLevel: 'debug' });
     debugSpy = jest.spyOn(log, 'debug');
+    consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
   });
 
   afterEach(() => {
     debugSpy.mockRestore();
+    consoleLogSpy.mockRestore();
   });
 
   it('redacts ICE credentials in the socket-message debug log', () => {
@@ -157,5 +167,89 @@ describe('message log redaction beyond the connection boundary', () => {
     expect(rendered).not.toContain(ICE_UFRAG);
     // Original session object is untouched.
     expect(session.sdp).toBe(SDP);
+  });
+
+  // Post-handoff re-review of the PR branch: the RELEASE DEBUG console.log
+  // copies in onSocketMessage and the raw invite log in handleCallInvite used
+  // the original message — ICE credentials and login secrets reached production
+  // logs regardless of the configured log level. Each must log redacted text.
+  it('redacts ICE credentials in the RELEASE DEBUG invite console log', () => {
+    const invite = {
+      method: 'telnyx_rtc.invite',
+      params: { callID: 'invite-console-1', sdp: SDP },
+    };
+
+    Promise.resolve((client as any).onSocketMessage(invite)).catch(() => {});
+
+    const text = loggedConsoleText();
+    expect(text).toContain('RELEASE DEBUG - Detected invite event');
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_UFRAG);
+    expect((invite as any).params.sdp).toBe(SDP);
+  });
+
+  it('redacts ICE credentials in the RELEASE DEBUG attach console log', () => {
+    const attach = {
+      method: 'telnyx_rtc.attach',
+      params: { callID: 'attach-console-1', sdp: SDP },
+    };
+
+    Promise.resolve((client as any).onSocketMessage(attach)).catch(() => {});
+
+    const text = loggedConsoleText();
+    expect(text).toContain('RELEASE DEBUG - Detected attach event');
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_UFRAG);
+    expect((attach as any).params.sdp).toBe(SDP);
+  });
+
+  it('redacts ICE credentials in the RELEASE DEBUG media console log', () => {
+    const media = {
+      method: 'telnyx_rtc.media',
+      params: { callID: 'media-console-1', sdp: SDP, target: 'remote' },
+    };
+
+    Promise.resolve((client as any).onSocketMessage(media)).catch(() => {});
+
+    const text = loggedConsoleText();
+    expect(text).toContain('RELEASE DEBUG - Detected media event');
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_UFRAG);
+    expect((media as any).params.sdp).toBe(SDP);
+  });
+
+  it('redacts ICE credentials in the RELEASE DEBUG answer console log', () => {
+    const answer = {
+      method: 'telnyx_rtc.answer',
+      params: { callID: 'answer-console-1', sdp: SDP },
+    };
+
+    Promise.resolve((client as any).onSocketMessage(answer)).catch(() => {});
+
+    const text = loggedConsoleText();
+    expect(text).toContain('RELEASE DEBUG - Detected answer event');
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_UFRAG);
+    expect((answer as any).params.sdp).toBe(SDP);
+  });
+
+  it('redacts the raw invite in the handleCallInvite debug log', () => {
+    const invite = {
+      method: 'telnyx_rtc.invite',
+      params: { callID: 'invite-debug-1', sdp: SDP },
+    };
+
+    Promise.resolve((client as any).onSocketMessage(invite)).catch(() => {});
+
+    const text = loggedDebugText();
+    expect(text).toContain('Invite message:');
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_UFRAG);
+    expect((invite as any).params.sdp).toBe(SDP);
   });
 });

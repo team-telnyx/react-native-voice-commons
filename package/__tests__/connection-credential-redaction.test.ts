@@ -161,6 +161,30 @@ describe('Connection credential redaction', () => {
     expect(redactedClosed).toContain('"id":"x"');
   });
 
+  it('redacts credential values that contain JSON-escaped quotes', () => {
+    // A credential value may legally contain a JSON-escaped quote (\" in the
+    // raw frame). The old value pattern ([^"]*) terminated the match at that
+    // quote and leaked the suffix after it; the value group must consume the
+    // escape sequence as a unit.
+    const truncated = '{"params":{"passwd":"abc\\"def'; // frame cut mid-value
+    const closed = '{"params":{"passwd":"abc\\"def","id":"x"}'; // closed value
+    const escapedBackslashClosed = '{"passwd":"a\\\\"}'; // value ends with `\\`, then closes
+
+    const redactedTruncated = redactSensitiveFields(truncated);
+    const redactedClosed = redactSensitiveFields(closed);
+    const redactedEscapedBackslash = redactSensitiveFields(escapedBackslashClosed);
+
+    expect(redactedTruncated).not.toContain('def');
+    expect(redactedTruncated).toContain(`"passwd":"${REDACTED}`);
+    expect(redactedClosed).not.toContain('def');
+    expect(redactedClosed).not.toContain('abc');
+    expect(redactedClosed).toContain(`"passwd":"${REDACTED}"`);
+    // The rest of the frame survives.
+    expect(redactedClosed).toContain('"id":"x"');
+    expect(redactedEscapedBackslash).not.toContain('a\\');
+    expect(redactedEscapedBackslash).toBe(`{"passwd":"${REDACTED}"}`);
+  });
+
   it('does not mutate the original outbound payload when redacting', () => {
     openSocket();
     const payload = {

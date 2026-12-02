@@ -1138,7 +1138,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       // Console log for release debugging
       console.log(
         '[TelnyxRTC] RELEASE DEBUG - Detected invite event, processing...',
-        JSON.stringify(msg)
+        JSON.stringify(redactSensitiveFields(msg))
       );
 
       return this.handleCallInvite(msg);
@@ -1148,7 +1148,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       log.debug('[TelnyxRTC] Detected attach event, processing...');
       console.log(
         '[TelnyxRTC] RELEASE DEBUG - Detected attach event, processing...',
-        JSON.stringify(msg)
+        JSON.stringify(redactSensitiveFields(msg))
       );
       return this.handleCallAttach(msg);
     }
@@ -1157,7 +1157,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       log.debug('[TelnyxRTC] Detected media event, processing...');
       console.log(
         '[TelnyxRTC] RELEASE DEBUG - Detected media event, processing...',
-        JSON.stringify(msg)
+        JSON.stringify(redactSensitiveFields(msg))
       );
       return this.handleMediaEvent(msg);
     }
@@ -1166,7 +1166,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       log.debug('[TelnyxRTC] Detected answer event, processing...');
       console.log(
         '[TelnyxRTC] RELEASE DEBUG - Detected answer event, processing...',
-        JSON.stringify(msg)
+        JSON.stringify(redactSensitiveFields(msg))
       );
       return this.handleCallAnswer(msg);
     }
@@ -1261,7 +1261,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
   private handleCallInvite = async (msg: InviteEvent) => {
     log.debug('[TelnyxRTC] ====== HANDLING CALL INVITE ======');
-    log.debug('[TelnyxRTC] Invite message:', msg);
+    log.debug('[TelnyxRTC] Invite message:', redactSensitiveFields(msg));
 
     if (!this.connection) {
       log.error('[TelnyxRTC] No connection exists. Please connect first.');

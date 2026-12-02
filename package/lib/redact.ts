@@ -8,7 +8,10 @@ const SENSITIVE_FIELDS = new Set(['passwd', 'login_token', 'ice-pwd', 'ice-ufrag
 const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 // The closing quote is optional so a frame truncated mid-value (JSON parsing
 // fails, the raw text reaches a log line) still redacts through end of string.
-const RAW_JSON_CREDENTIAL_RE = /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")([^"]*)("?)/g;
+// Inside the value, a backslash escape (`\"`, `\\`, ...) is consumed as a unit
+// so a JSON-escaped quote inside a credential cannot terminate it early.
+const RAW_JSON_CREDENTIAL_RE =
+  /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")((?:\\.|[^"\\])*)("?)/g;
 
 /**
  * Returns a redacted copy of `value` suitable for logging: sensitive keys are
