@@ -5,10 +5,12 @@
  * live in plain AsyncStorage: on Android the app-private preferences file is
  * extractable via `adb backup` (SEC-263 / SEC-279), and on iOS plain storage
  * bypasses the hardware-backed Keychain. This module writes those values
- * through the SDK's own iOS Keychain bridge (which stores them with the After
- * First Unlock accessibility class, so a PushKit cold-start can read them while
- * the device is locked) or, on Android and where the bridge is not shipped,
- * through `react-native-encrypted-storage` (iOS Keychain / Android
+ * through the SDK's own native bridge (the iOS Keychain, which stores them
+ * with the After First Unlock accessibility class so a PushKit cold-start can
+ * read them while the device is locked; on Android, EncryptedSharedPreferences
+ * which rejects initialization failures instead of the fallback backend's
+ * silent plaintext mode), or — where the bridge is not shipped — through
+ * `react-native-encrypted-storage` (iOS Keychain / Android
  * EncryptedSharedPreferences backed by the Android Keystore), and migrates any
  * legacy AsyncStorage copies out of the plain store the first time the SDK
  * reads or writes credentials.
@@ -49,10 +51,14 @@ interface SecureStorageBackend {
 }
 
 /**
- * Shape of the SDK's own iOS Keychain bridge (SecureStorageBridge.swift), exposed
- * through react-native NativeModules. The bridge stores credential items with
- * `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so a PushKit cold-start can
- * read them while the device is locked.
+ * Shape of the SDK's own secure-storage bridge (SecureStorageBridge.swift on
+ * iOS, SecureStorageBridgeModule.kt on Android), exposed through react-native
+ * NativeModules. The iOS bridge stores credential items with
+ * `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so a PushKit cold-start
+ * can read them while the device is locked. The Android bridge stores them in
+ * EncryptedSharedPreferences and rejects when that store cannot be
+ * initialized, so a write never falls back to the fallback backend's silent
+ * plaintext mode.
  */
 interface SecureStorageNativeModule {
   getSecureItem(key: string): Promise<string | null>;

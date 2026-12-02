@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  fullBackupContent (API < 31): excludes the Telnyx voice prefs files from
+  Auto Backup. The demo app also sets android:allowBackup="false", so these
+  rules are defense-in-depth: if backup is ever re-enabled, the push token and
+  the pending push payload still stay out of backups.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+    <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+</full-backup-content>

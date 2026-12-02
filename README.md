@@ -256,7 +256,9 @@ The library automatically stores authentication data securely for seamless recon
 
 ### Internal Storage (Managed Automatically)
 
-The SIP username, SIP password, credential token and push token are stored in encrypted storage, never plain AsyncStorage: on iOS through the SDK's own Keychain bridge, which stores items with the After First Unlock accessibility class so a PushKit cold-start can read the stored login and answer an incoming call while the device is locked, and on Android through `react-native-encrypted-storage` (EncryptedSharedPreferences backed by the Android Keystore). Values stored by earlier versions are migrated to the encrypted store on the first read or write, and their plain AsyncStorage copies are deleted. If neither secure backend is available, credentials are not persisted at all and a warning is logged once — they are never written back to plain storage.
+The SIP username, SIP password, credential token and push token are stored in encrypted storage, never plain AsyncStorage: on iOS through the SDK's own Keychain bridge, which stores items with the After First Unlock accessibility class so a PushKit cold-start can read the stored login and answer an incoming call while the device is locked, and on Android through the SDK's own fail-closed `EncryptedSharedPreferences` bridge (over the same prefs file as `react-native-encrypted-storage`, so values written by it stay readable). When the bridge is not linked, the SDK falls back to `react-native-encrypted-storage` (EncryptedSharedPreferences backed by the Android Keystore). Values stored by earlier versions are migrated to the encrypted store on the first read or write, and their plain AsyncStorage copies are deleted. If no secure backend is available, credentials are not persisted at all and a warning is logged once — they are never written back to plain storage.
+
+Because `react-native-encrypted-storage` silently uses ordinary `SharedPreferences` when it cannot initialize `EncryptedSharedPreferences` — which happens, for example, when Auto Backup restores its prefs file without the Android Keystore key — keep `RN_ENCRYPTED_STORAGE_SHARED_PREF` out of Auto Backup and device transfer. The demo app does this by shipping with `android:allowBackup="false"`; host apps with backup enabled must exclude that file from their `fullBackupContent` and `dataExtractionRules` rules.
 
 The library keeps these non-secret keys in plain AsyncStorage:
 
@@ -427,6 +429,7 @@ public class AppDelegate: ExpoAppDelegate, PKPushRegistryDelegate {
    ```
 
 4. **Configure Firebase for Android**:
+
    - Download the `google-services.json` file from your Firebase project
    - Place it in the root directory of the project
 
