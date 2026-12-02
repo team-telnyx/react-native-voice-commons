@@ -23,9 +23,6 @@ const SECURE_STORAGE_CREDENTIAL_KEYS = [
   SECURE_STORAGE_PUSH_TOKEN_KEY,
 ];
 
-const ASYNC_STORAGE_MODULE = '@react-native-async-storage/async-storage';
-const ENCRYPTED_STORAGE_MODULE = 'react-native-encrypted-storage';
-
 interface SecureStorageBackend {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
@@ -46,7 +43,11 @@ let backendOverride: SecureStorageBackend | null | undefined;
 let missingBackendWarned = false;
 
 function getAsyncStorage(): SecureStorageBackend {
-  return require(ASYNC_STORAGE_MODULE).default;
+  // Metro statically analyzes requires only when the module name is a literal
+  // string. A variable-argument require is unresolvable at bundle time and is
+  // replaced by a runtime throw, which would make every installed backend look
+  // missing. Keep the module names inline (same pattern as session-manager.ts).
+  return require('@react-native-async-storage/async-storage').default;
 }
 
 /**
@@ -63,7 +64,7 @@ export function resolveSecureBackend(): SecureStorageBackend | null {
   if (!backendResolved) {
     backendResolved = true;
     try {
-      const mod = require(ENCRYPTED_STORAGE_MODULE);
+      const mod = require('react-native-encrypted-storage');
       const impl = mod && (mod.default ?? mod);
       if (
         impl &&
