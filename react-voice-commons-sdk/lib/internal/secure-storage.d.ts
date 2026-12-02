@@ -1,0 +1,60 @@
+/**
+ * Secure credential storage for the Telnyx Voice Commons SDK.
+ *
+ * The SIP username, SIP password, credential token and push token must never
+ * live in plain AsyncStorage: on Android the app-private preferences file is
+ * extractable via `adb backup` (SEC-263 / SEC-279), and on iOS plain storage
+ * bypasses the hardware-backed Keychain. This module writes those values
+ * through `react-native-encrypted-storage`, which stores them in the iOS
+ * Keychain and in Android EncryptedSharedPreferences (Keystore-backed), and
+ * migrates any legacy AsyncStorage copies out of the plain store the first
+ * time the SDK reads or writes credentials.
+ */
+export declare const SECURE_STORAGE_USERNAME_KEY = '@telnyx_username';
+export declare const SECURE_STORAGE_PASSWORD_KEY = '@telnyx_password';
+export declare const SECURE_STORAGE_CREDENTIAL_TOKEN_KEY = '@credential_token';
+export declare const SECURE_STORAGE_PUSH_TOKEN_KEY = '@push_token';
+interface SecureStorageBackend {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
+  removeItem(key: string): Promise<void>;
+}
+/** Credential values needed to rebuild a stored login, as read from secure storage. */
+export interface StoredCredentialSnapshot {
+  username: string | null;
+  password: string | null;
+  credentialToken: string | null;
+  pushToken: string | null;
+}
+/**
+ * Resolve the encrypted-storage backend (`react-native-encrypted-storage`).
+ * Returns null when the module is not installed in the host app; in that case
+ * credentials are not persisted at all — they are never written to plain
+ * AsyncStorage as a fallback.
+ */
+export declare function resolveSecureBackend(): SecureStorageBackend | null;
+/** @internal Test hook: pin the backend used by resolveSecureBackend(). */
+export declare function overrideSecureBackendForTesting(backend: SecureStorageBackend | null): void;
+/** @internal Test hook: clear a backend override and re-enable module resolution. */
+export declare function resetSecureBackendForTesting(): void;
+export declare function getSecureItem(key: string): Promise<string | null>;
+/**
+ * Store a credential value in secure storage. Throws when the encrypted-storage
+ * backend is not installed so callers never fall back to plain AsyncStorage.
+ */
+export declare function setSecureItem(key: string, value: string): Promise<void>;
+export declare function removeSecureItem(key: string): Promise<void>;
+/**
+ * One-time migration: move legacy plain-AsyncStorage credential values into
+ * secure storage and delete the plain copies. A plain value is deleted only
+ * after it was written to the secure backend, and never over a newer secure
+ * value, so a failed migration keeps the legacy value in place instead of
+ * losing it.
+ */
+export declare function migrateLegacyCredentialStorage(): Promise<void>;
+/**
+ * Read the SIP username/password, credential token and push token from secure
+ * storage, migrating legacy plain-AsyncStorage copies first.
+ */
+export declare function loadStoredCredentials(): Promise<StoredCredentialSnapshot>;
+export {};

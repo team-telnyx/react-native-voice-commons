@@ -1,5 +1,11 @@
 # CHANGELOG.md
 
+## Unreleased
+
+### Security
+
+- Store the SIP username, SIP password, credential token and push token in encrypted storage instead of plain AsyncStorage. Values are written to the iOS Keychain and to Android EncryptedSharedPreferences (backed by the Android Keystore) through the new `react-native-encrypted-storage` peer dependency — install it alongside the SDK so credentials keep persisting. Values already stored by earlier versions are migrated to the encrypted store the first time the SDK reads or writes credentials, and their plain AsyncStorage copies are deleted. If `react-native-encrypted-storage` is not installed, credentials are no longer persisted at all (automatic reconnection then needs a fresh login) and a warning is logged once — they are never written back to plain storage.
+
 ## [1.2.2] (2026-11-10)
 
 ### Enhancement

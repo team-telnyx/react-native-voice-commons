@@ -7,6 +7,7 @@ import {
   SIGNALING_ENVIRONMENT_STORAGE_KEY,
   resolveStoredEnvironment,
 } from '../signaling-environment';
+import { loadStoredCredentials } from '../secure-storage';
 import { TelnyxConnectionState } from '../../models/connection-state';
 import {
   Config,
@@ -245,13 +246,16 @@ export class SessionManager {
       );
 
       try {
-        // Try to retrieve stored credentials and token from AsyncStorage
+        // Retrieve stored credentials and token from secure storage, migrating
+        // any legacy plain-AsyncStorage copies out of the plain store
         const AsyncStorage = require('@react-native-async-storage/async-storage').default;
 
-        const storedUsername = await AsyncStorage.getItem('@telnyx_username');
-        const storedPassword = await AsyncStorage.getItem('@telnyx_password');
-        const storedCredentialToken = await AsyncStorage.getItem('@credential_token');
-        const storedPushToken = await AsyncStorage.getItem('@push_token');
+        const {
+          username: storedUsername,
+          password: storedPassword,
+          credentialToken: storedCredentialToken,
+          pushToken: storedPushToken,
+        } = await loadStoredCredentials();
         const storedUseTrickleIce = await AsyncStorage.getItem(USE_TRICKLE_ICE_STORAGE_KEY);
         const storedPushWhenActive = await AsyncStorage.getItem(PUSH_WHEN_ACTIVE_STORAGE_KEY);
         const storedMissedCallNotifications = await AsyncStorage.getItem(

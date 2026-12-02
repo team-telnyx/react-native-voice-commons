@@ -18,6 +18,15 @@ import {
 import { CallStateController, type CustomHeaders } from './internal/calls/call-state-controller';
 import { VoicePnBridge } from './internal/voice-pn-bridge';
 import { ICE_SERVERS_STORAGE_KEY, parseStoredIceServers } from './internal/ice-servers-storage';
+import {
+  SECURE_STORAGE_CREDENTIAL_TOKEN_KEY,
+  SECURE_STORAGE_PASSWORD_KEY,
+  SECURE_STORAGE_PUSH_TOKEN_KEY,
+  SECURE_STORAGE_USERNAME_KEY,
+  loadStoredCredentials,
+  removeSecureItem,
+  setSecureItem,
+} from './internal/secure-storage';
 
 const USE_TRICKLE_ICE_STORAGE_KEY = '@use_trickle_ice';
 const PUSH_WHEN_ACTIVE_STORAGE_KEY = '@push_when_active';
@@ -400,13 +409,16 @@ export class TelnyxVoipClient {
     }
 
     try {
-      // Try to retrieve stored credentials and token from AsyncStorage
+      // Retrieve stored credentials and token from secure storage, migrating
+      // any legacy plain-AsyncStorage copies out of the plain store
       const AsyncStorage = require('@react-native-async-storage/async-storage').default;
 
-      const storedUsername = await AsyncStorage.getItem('@telnyx_username');
-      const storedPassword = await AsyncStorage.getItem('@telnyx_password');
-      const storedCredentialToken = await AsyncStorage.getItem('@credential_token');
-      const storedPushToken = await AsyncStorage.getItem('@push_token');
+      const {
+        username: storedUsername,
+        password: storedPassword,
+        credentialToken: storedCredentialToken,
+        pushToken: storedPushToken,
+      } = await loadStoredCredentials();
       const storedUseTrickleIce = await AsyncStorage.getItem(USE_TRICKLE_ICE_STORAGE_KEY);
       const storedPushWhenActive = await AsyncStorage.getItem(PUSH_WHEN_ACTIVE_STORAGE_KEY);
       const storedMissedCallNotifications = await AsyncStorage.getItem(
@@ -426,7 +438,8 @@ export class TelnyxVoipClient {
       const pushNotificationDeviceToken = nativePushToken || storedPushToken;
 
       if (nativePushToken && nativePushToken !== storedPushToken) {
-        await AsyncStorage.setItem('@push_token', nativePushToken);
+        await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, nativePushToken);
+        await AsyncStorage.removeItem(SECURE_STORAGE_PUSH_TOKEN_KEY);
       }
 
       // Check if we have credential-based authentication data
@@ -765,8 +778,7 @@ export class TelnyxVoipClient {
     try {
       const AsyncStorage = require('@react-native-async-storage/async-storage').default;
 
-      await AsyncStorage.setItem('@telnyx_username', config.sipUser);
-      await AsyncStorage.setItem('@telnyx_password', config.sipPassword);
+      // Non-secret preferences stay in AsyncStorage.
       await AsyncStorage.setItem(
         USE_TRICKLE_ICE_STORAGE_KEY,
         String(config.useTrickleIce ?? false)
@@ -794,12 +806,24 @@ export class TelnyxVoipClient {
         await AsyncStorage.removeItem(ICE_SERVERS_STORAGE_KEY);
       }
 
+      // SIP credentials are secrets: store them in secure storage (iOS
+      // Keychain / Android EncryptedSharedPreferences), never in plain
+      // AsyncStorage.
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, config.sipUser);
+      await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, config.sipPassword);
+
       if (config.pushNotificationDeviceToken) {
-        await AsyncStorage.setItem('@push_token', config.pushNotificationDeviceToken);
+        await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, config.pushNotificationDeviceToken);
+        await AsyncStorage.removeItem(SECURE_STORAGE_PUSH_TOKEN_KEY);
       }
 
       // Clear any existing token since we're using credentials
-      await AsyncStorage.removeItem('@credential_token');
+      await removeSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY);
+      await AsyncStorage.removeItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY);
+
+      // Remove any remaining plain-AsyncStorage copies of the secrets
+      await AsyncStorage.removeItem(SECURE_STORAGE_USERNAME_KEY);
+      await AsyncStorage.removeItem(SECURE_STORAGE_PASSWORD_KEY);
 
       if (this._options.debug) {
         console.log('TelnyxVoipClient: Stored credentials for user:', config.sipUser);
@@ -819,7 +843,7 @@ export class TelnyxVoipClient {
     try {
       const AsyncStorage = require('@react-native-async-storage/async-storage').default;
 
-      await AsyncStorage.setItem('@credential_token', config.token);
+      // Non-secret preferences stay in AsyncStorage.
       await AsyncStorage.setItem(
         USE_TRICKLE_ICE_STORAGE_KEY,
         String(config.useTrickleIce ?? false)
@@ -847,13 +871,22 @@ export class TelnyxVoipClient {
         await AsyncStorage.removeItem(ICE_SERVERS_STORAGE_KEY);
       }
 
+      // The credential token is a secret: store it in secure storage (iOS
+      // Keychain / Android EncryptedSharedPreferences), never in plain
+      // AsyncStorage.
+      await setSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY, config.token);
+
       if (config.pushNotificationDeviceToken) {
-        await AsyncStorage.setItem('@push_token', config.pushNotificationDeviceToken);
+        await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, config.pushNotificationDeviceToken);
+        await AsyncStorage.removeItem(SECURE_STORAGE_PUSH_TOKEN_KEY);
       }
 
       // Clear any existing credentials since we're using token
-      await AsyncStorage.removeItem('@telnyx_username');
-      await AsyncStorage.removeItem('@telnyx_password');
+      await removeSecureItem(SECURE_STORAGE_USERNAME_KEY);
+      await removeSecureItem(SECURE_STORAGE_PASSWORD_KEY);
+      await AsyncStorage.removeItem(SECURE_STORAGE_USERNAME_KEY);
+      await AsyncStorage.removeItem(SECURE_STORAGE_PASSWORD_KEY);
+      await AsyncStorage.removeItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY);
 
       if (this._options.debug) {
         console.log('TelnyxVoipClient: Stored authentication token');

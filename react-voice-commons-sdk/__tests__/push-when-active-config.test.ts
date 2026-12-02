@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import EncryptedStorage, { __resetSecureStorageForTests } from 'react-native-encrypted-storage';
 import * as TelnyxSDK from '@telnyx/react-native-voice-sdk';
 import { TelnyxVoipClient } from '../src/telnyx-voip-client';
 import { createCredentialConfig, createTokenConfig } from '../src/models/config';
@@ -16,6 +17,7 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
 describe('push-when-active configuration persistence', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    __resetSecureStorageForTests();
     jest.spyOn(VoicePnBridge, 'getVoipToken').mockResolvedValue(null);
   });
 
@@ -272,7 +274,8 @@ describe('push-when-active configuration persistence', () => {
         pushWhenActive: true,
       })
     );
-    expect(AsyncStorage.setItem).toHaveBeenCalledWith('@push_token', 'native-push-token');
+    expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@push_token', 'native-push-token');
+    expect(AsyncStorage.setItem).not.toHaveBeenCalledWith('@push_token', 'native-push-token');
   });
 
   it('hydrates a missing token-login token from native PushKit storage', async () => {
@@ -294,7 +297,8 @@ describe('push-when-active configuration persistence', () => {
         pushWhenActive: true,
       })
     );
-    expect(AsyncStorage.setItem).toHaveBeenCalledWith('@push_token', 'native-push-token');
+    expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@push_token', 'native-push-token');
+    expect(AsyncStorage.setItem).not.toHaveBeenCalledWith('@push_token', 'native-push-token');
   });
 
   it('refreshes a stale stored push token before reconnecting', async () => {
@@ -320,6 +324,7 @@ describe('push-when-active configuration persistence', () => {
         pushNotificationDeviceToken: 'current-native-token',
       })
     );
-    expect(AsyncStorage.setItem).toHaveBeenCalledWith('@push_token', 'current-native-token');
+    expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@push_token', 'current-native-token');
+    expect(AsyncStorage.setItem).not.toHaveBeenCalledWith('@push_token', 'current-native-token');
   });
 });
