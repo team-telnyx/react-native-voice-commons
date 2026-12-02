@@ -159,17 +159,23 @@ export function createAttachCallMessage(
     // Add any other relevant push metadata
     if (metadata.call_id) {
       message.params.callID = metadata.call_id;
-      console.log('[AttachMessage] Added callID:', metadata.call_id);
+      if (__DEV__) {
+        console.log('[AttachMessage] Added callID:', metadata.call_id);
+      }
     }
 
     if (metadata.telnyx_session_id) {
       message.params.telnyx_session_id = metadata.telnyx_session_id;
-      console.log('[AttachMessage] Added telnyx_session_id:', metadata.telnyx_session_id);
+      if (__DEV__) {
+        console.log('[AttachMessage] Added telnyx_session_id:', metadata.telnyx_session_id);
+      }
     }
 
     if (metadata.telnyx_leg_id) {
       message.params.telnyx_leg_id = metadata.telnyx_leg_id;
-      console.log('[AttachMessage] Added telnyx_leg_id:', metadata.telnyx_leg_id);
+      if (__DEV__) {
+        console.log('[AttachMessage] Added telnyx_leg_id:', metadata.telnyx_leg_id);
+      }
     }
 
     // Add push notification provider info
