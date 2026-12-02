@@ -29,13 +29,19 @@ const RAW_JSON_CREDENTIAL_RE =
 // but only when the frame parses. A JavaScript caller can supply a numeric
 // SIP password despite the TypeScript annotation, and a frame truncated
 // mid-value never parses, so its raw text reaches the log line unchanged —
-// the raw matcher must therefore redact bare primitive literals too. A
-// number matches its well-formed run: it stops at the next delimiter (`,`,
-// `}`, `]`) or end of string; the keyword forms match as prefixes, which
-// fails safe by over-redacting rather than leaking. Runs after the quoted
+// the raw matcher must therefore redact bare primitive literals too. The
+// value token runs from the first character that can begin a primitive
+// (digit, minus sign, or the t/f/n that start true/false/null) through the
+// next structural delimiter (`,`, `}`, `]`) or end of string: a well-formed
+// primitive (`123`, `true`) stops at the delimiter as before, while a
+// malformed token (`123abc`, `falseSecret`) consumes its non-JSON suffix
+// too, so no credential fragment survives the parse-failure log. The run
+// never crosses a structural delimiter, so the rest of the frame stays
+// intact, and the leading-character set (no quote, brace, or bracket) keeps
+// it disjoint from quoted and object/array values. Runs after the quoted
 // matcher so an already-redacted string value never re-matches.
 const RAW_JSON_PRIMITIVE_CREDENTIAL_RE =
-  /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/gi;
+  /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*)([-\dtfn][^,}\]]*)/gi;
 // A raw frame may also carry a sensitive key written with legal JSON
 // escapes (`pass\u0077d` decodes to `passwd`). When such a frame is
 // malformed elsewhere — or its raw text reaches a log line before parsing —
@@ -53,13 +59,16 @@ const RAW_JSON_ESCAPED_KEY_RE =
 // JSON-escaped sensitive key with a bare primitive
 // (`{"pass\u0077d":987654321,"x":`) slipped both passes — the plain
 // primitive matcher only knows literal key spellings. This pass decodes the
-// key and redacts the same well-formed primitive run as the plain matcher:
-// a number stops at the next delimiter (`,`, `}`, `]`) or end of string,
-// the keyword forms match as prefixes (failing safe by over-redaction). It
+// key and redacts the same token the plain primitive matcher redacts: the
+// value runs from the first character that can begin a primitive (digit,
+// minus sign, or the t/f/n that start true/false/null) through the next
+// structural delimiter (`,`, `}`, `]`) or end of string, so a malformed
+// suffix (`123abc`, `falseSecret`) is consumed with the credential instead
+// of surviving the parse-failure log. It
 // never matches a quoted value, so it stays disjoint from the quoted
 // escaped-key pass and from every plain matcher above.
 const RAW_JSON_ESCAPED_KEY_PRIMITIVE_RE =
-  /"((?:\\.|[^"\\])*)"(\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/gi;
+  /"((?:\\.|[^"\\])*)"(\s*:\s*)([-\dtfn][^,}\]]*)/gi;
 // A key token decodes to a sensitive name only if it is at most six source
 // characters per decoded character (`\uXXXX`); the longest sensitive name is
 // `usernamefragment` (16 chars), so a token longer than 6 * 16 can never

@@ -458,6 +458,54 @@ describe('Connection credential redaction', () => {
     expect(redactedInvalid).toBe(invalidEscape);
   });
 
+  it('consumes malformed primitive credentials in full through the next delimiter', () => {
+    // A primitive credential with a non-JSON suffix used to stop redaction
+    // at the well-formed primitive prefix: a frame like
+    // `{"pass\\u0077d":123abc,"x":` masked only `123`, leaving `abc` in the
+    // parse-failure log, and keyword prefixes behaved the same
+    // (`falseSecret` left `Secret`). The primitive pass now consumes the
+    // full token through the next structural delimiter or end of string,
+    // for both literal and JSON-escaped sensitive keys.
+    const escapedSuffix = `{"params":{"pass\\u0077d":123abc,"x":`;
+    const keywordSuffix = `{"params":{"passwd":falseSecret,"x":`;
+    const plainNumericSuffix = `{"params":{"passwd":123abc}}`;
+    const truncatedKeyword = `{"params":{"passwd":tru`; // cut mid-keyword
+    const wellFormedNeighbor = `{"params":{"passwd":123,"id":"keep-me"}}`;
+
+    const redactedEscaped = redactSensitiveFields(escapedSuffix);
+    const redactedKeyword = redactSensitiveFields(keywordSuffix);
+    const redactedPlain = redactSensitiveFields(plainNumericSuffix);
+    const redactedTruncatedKeyword = redactSensitiveFields(truncatedKeyword);
+    const redactedWellFormed = redactSensitiveFields(wellFormedNeighbor);
+
+    // Escaped key + malformed numeric credential: the whole token goes.
+    expect(redactedEscaped).toBe(`{"params":{"pass\\u0077d":${REDACTED},"x":`);
+    // Keyword prefix (`falseSecret`) no longer leaves its suffix.
+    expect(redactedKeyword).toBe(`{"params":{"passwd":${REDACTED},"x":`);
+    // Literal key with a malformed numeric suffix redacts in full.
+    expect(redactedPlain).toBe(`{"params":{"passwd":${REDACTED}}}`);
+    // A keyword cut mid-spelling is consumed too (fail-safe over-redaction).
+    expect(redactedTruncatedKeyword).toBe(`{"params":{"passwd":${REDACTED}`);
+    // Well-formed primitives still stop at the structural delimiter.
+    expect(redactedWellFormed).toBe(`{"params":{"passwd":${REDACTED},"id":"keep-me"}}`);
+  });
+
+  it('keeps malformed primitive credential suffixes out of the parse-failure log', () => {
+    openSocket();
+    // The frame is malformed (123abc is not a JSON value) so JSON.parse
+    // fails and the raw text — escaped sensitive key + malformed primitive
+    // credential — reaches the error log through safeParseMessage. The
+    // suffix used to survive redaction next to the masked prefix.
+    const rawFrame = `{"method":"login","params":{"pass\\u0077d":123abc,"x":`;
+
+    messageCallbacks.forEach((callback) => callback(rawFrame));
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain('123abc');
+    expect(text).not.toContain('abc');
+  });
+
   it('redacts escaped-key primitive credentials from the parse-failure log', () => {
     openSocket();
     // Truncated frame: JSON.parse fails, so the raw text — escaped sensitive
