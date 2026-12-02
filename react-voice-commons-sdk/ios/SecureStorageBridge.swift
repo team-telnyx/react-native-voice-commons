@@ -23,6 +23,15 @@ import Security
  */
 @objc(SecureStorageBridge)
 class SecureStorageBridge: NSObject {
+    /// Fixed service name qualifying every Keychain query this bridge issues.
+    ///
+    /// Generic-password identity on iOS includes the service attribute. Without it a
+    /// query that matches only on `kSecAttrAccount` can return (and, on delete, remove)
+    /// items belonging to other services whose account string happens to collide with an
+    /// SDK key (e.g. an unrelated `@push_token` stored by the host app). Scoping reads,
+    /// writes and deletes to this SDK-owned service keeps the bridge from touching the
+    /// host app's own Keychain items.
+    private static let service = "com.telnyx.rn-voice-commons.secure-storage"
 
     @objc
     static func requiresMainQueueSetup() -> Bool {
@@ -32,6 +41,7 @@ class SecureStorageBridge: NSObject {
     private static func baseQuery(key: String) -> [String: Any] {
         return [
             kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: key,
         ]
     }
