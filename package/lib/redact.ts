@@ -53,6 +53,14 @@ export const redactSensitiveFields = (value: unknown): unknown => {
       const redacted: Record<string, unknown> = {};
       seen.set(source, redacted);
       for (const key of Object.keys(source)) {
+        if (key === 'toJSON') {
+          // JSON.stringify invokes an object's toJSON hook while serializing
+          // it. A copied hook (e.g. an own arrow-function class field) closes
+          // over the ORIGINAL object, so stringifying the redacted copy would
+          // re-run the hook and emit the unredacted secret. Omit the hook: the
+          // copy's remaining enumerable fields are already redacted.
+          continue;
+        }
         redacted[key] = SENSITIVE_FIELDS.has(key.toLowerCase())
           ? REDACTED_VALUE
           : walk(source[key]);

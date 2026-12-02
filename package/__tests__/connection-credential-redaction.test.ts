@@ -266,6 +266,52 @@ describe('Connection credential redaction', () => {
     expect(session.sdp).toContain(ICE_PWD);
   });
 
+  // Post-handoff re-review (cycle 6): an own enumerable toJSON hook — e.g. an
+  // arrow-function class field — is copied through the walk unchanged because
+  // functions fall through, so JSON.stringify on the redacted copy re-execs
+  // the hook and emits the original secret.
+  it('strips a toJSON serialization hook from the redacted copy', () => {
+    class OutboundPayload {
+      method: string;
+      params: Record<string, unknown>;
+      // Class fields are own enumerable properties; this hook closes over the
+      // original instance, so the JSON transport would re-expose params.passwd.
+      toJSON = () => ({ method: this.method, params: this.params });
+      constructor(method: string, params: Record<string, unknown>) {
+        this.method = method;
+        this.params = params;
+      }
+    }
+
+    const payload = new OutboundPayload('login', { passwd: PASSWORD });
+    const redacted = redactSensitiveFields(payload) as Record<string, unknown>;
+
+    // The hook is omitted from the copy: the remaining enumerable fields are
+    // already redacted, so stringify emits only safe data.
+    expect(redacted.toJSON).toBeUndefined();
+    const rendered = JSON.stringify(redacted);
+    expect(rendered).not.toContain(PASSWORD);
+    expect(rendered).toContain(REDACTED);
+    // The original instance keeps its hook and still serializes verbatim.
+    expect(JSON.stringify(payload)).toContain(PASSWORD);
+    expect(payload.toJSON()).toEqual({ method: 'login', params: { passwd: PASSWORD } });
+  });
+
+  // Fail-closed companion case: a hook that is the only enumerable own field
+  // leaves nothing serializable on the copy at all.
+  it('omits a toJSON hook that is the only enumerable field, leaving no secret', () => {
+    class HookOnlyPayload {
+      toJSON = () => ({ passwd: PASSWORD });
+    }
+
+    const payload = new HookOnlyPayload();
+    const redacted = redactSensitiveFields(payload);
+
+    expect(JSON.stringify(redacted)).toBe('{}');
+    // The original hook still serializes the real secret — untouched.
+    expect(JSON.stringify(payload)).toContain(PASSWORD);
+  });
+
   it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {
     const redacted = redactSensitiveFields({
       id: '1',
