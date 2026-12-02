@@ -160,6 +160,11 @@ describe('secure credential storage', () => {
 
   describe('clearSecureCredentialStorage', () => {
     it('removes every credential key from the encrypted store and AsyncStorage', async () => {
+      // Same installation while seeding: writes only purge retained values on
+      // a fresh install, so the marker must read as present here.
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+      );
       await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
       await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, 'sip-password');
       await setSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY, 'credential-token');
@@ -245,6 +250,9 @@ describe('secure credential storage', () => {
 
   describe('fresh-install purge (retained iOS Keychain values)', () => {
     it('purges retained encrypted credentials when the install marker is gone', async () => {
+      // Same installation while seeding: writes only purge retained values on
+      // a fresh install, so the marker must read as present here.
+      (AsyncStorage.getItem as jest.Mock).mockResolvedValue('1');
       await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'old-user');
       await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'old-push');
 
@@ -269,11 +277,14 @@ describe('secure credential storage', () => {
     });
 
     it('keeps credentials when the install marker is present', async () => {
-      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
-      await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'push-token');
+      // The marker must read as present from the first write on: writes only
+      // purge retained values on a fresh install, and this installation has
+      // its own credentials throughout.
       (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
         key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
       );
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'push-token');
 
       await expect(loadStoredCredentials()).resolves.toMatchObject({
         username: 'sip-user',
@@ -288,6 +299,108 @@ describe('secure credential storage', () => {
 
       await expect(loadStoredCredentials()).rejects.toThrow('async storage unavailable');
       expect(EncryptedStorage.removeItem).not.toHaveBeenCalled();
+    });
+
+    it('rejects loadStoredCredentials when the purge cannot remove a retained key', async () => {
+      const retained: Record<string, string> = {
+        [SECURE_STORAGE_USERNAME_KEY]: 'old-user',
+        [SECURE_STORAGE_PASSWORD_KEY]: 'old-password',
+      };
+      // Fresh install (plain store wiped), the Keychain kept two values, and
+      // removing the password fails: the load must fail closed instead of
+      // reconnecting the previous installation's account.
+      const failingBackend = {
+        getItem: jest.fn(async (key: string) => retained[key] ?? null),
+        setItem: jest.fn().mockResolvedValue(undefined),
+        removeItem: jest.fn(async (key: string) => {
+          if (key === SECURE_STORAGE_PASSWORD_KEY) {
+            throw new Error('keychain unavailable');
+          }
+        }),
+      };
+      overrideSecureBackendForTesting(failingBackend);
+      (AsyncStorage.getItem as jest.Mock).mockResolvedValue(null);
+
+      await expect(loadStoredCredentials()).rejects.toThrow('keychain unavailable');
+
+      // Every key is still attempted once (best effort), and the value that
+      // could not be removed survives for the next launch's purge to retry.
+      expect(failingBackend.removeItem).toHaveBeenCalledTimes(4);
+      expect(failingBackend.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_USERNAME_KEY);
+      expect(failingBackend.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_PASSWORD_KEY);
+      expect(AsyncStorage.removeItem).toHaveBeenCalledTimes(4);
+      await expect(getSecureItem(SECURE_STORAGE_PASSWORD_KEY)).resolves.toBe('old-password');
+    });
+
+    it('purges retained credentials before writing the marker on a fresh-install write', async () => {
+      // Same installation while seeding: writes only purge retained values on
+      // a fresh install, so the marker must read as present here.
+      (AsyncStorage.getItem as jest.Mock).mockResolvedValue('1');
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'old-user');
+      await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'old-push');
+
+      // Fresh install: plain storage was wiped while the Keychain kept both
+      // values. A direct loginWithToken() then writes a NEW credential.
+      (AsyncStorage.getItem as jest.Mock).mockResolvedValue(null);
+
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'new-user');
+
+      // The retained values are gone from the secure store — the re-used key
+      // was purged and re-written with the new value...
+      await expect(getSecureItem(SECURE_STORAGE_USERNAME_KEY)).resolves.toBe('new-user');
+      await expect(getSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY)).resolves.toBeNull();
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledTimes(4);
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_PUSH_TOKEN_KEY);
+      // ...and their plain copies are gone too...
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_USERNAME_KEY);
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_PUSH_TOKEN_KEY);
+      // ...while the marker is only written after the purge has finished: a
+      // marker written while retained credentials are still present would make
+      // the next load trust them and reconnect the previous account.
+      let lastMarkerWriteOrder = 0;
+      (AsyncStorage.setItem as jest.Mock).mock.calls.forEach((call: unknown[], index: number) => {
+        if (call[0] === SECURE_STORAGE_INSTALL_MARKER_KEY) {
+          lastMarkerWriteOrder = (AsyncStorage.setItem as jest.Mock).mock.invocationCallOrder[
+            index
+          ];
+        }
+      });
+      expect(lastMarkerWriteOrder).toBeGreaterThan(0);
+      for (const removalOrder of (AsyncStorage.removeItem as jest.Mock).mock.invocationCallOrder) {
+        expect(removalOrder).toBeLessThan(lastMarkerWriteOrder);
+      }
+      for (const removalOrder of EncryptedStorage.removeItem.mock.invocationCallOrder) {
+        expect(removalOrder).toBeLessThan(lastMarkerWriteOrder);
+      }
+    });
+
+    it('fails the write without a marker when the fresh-install purge cannot finish', async () => {
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'old-user');
+      const retainedBackend = {
+        getItem: jest.fn(async (key: string) =>
+          key === SECURE_STORAGE_USERNAME_KEY ? 'old-user' : null
+        ),
+        setItem: jest.fn().mockResolvedValue(undefined),
+        removeItem: jest.fn(async (key: string) => {
+          if (key === SECURE_STORAGE_USERNAME_KEY) {
+            throw new Error('keychain unavailable');
+          }
+        }),
+      };
+      overrideSecureBackendForTesting(retainedBackend);
+      // Reset the marker-write record from the seeding call above, then
+      // simulate a fresh install (no marker in plain storage).
+      (AsyncStorage.setItem as jest.Mock).mockClear();
+      (AsyncStorage.getItem as jest.Mock).mockResolvedValue(null);
+
+      await expect(setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'new-user')).rejects.toThrow(
+        'keychain unavailable'
+      );
+
+      // No marker is established and no value is written while retained
+      // credentials from a previous installation could not be purged.
+      expect(AsyncStorage.setItem).not.toHaveBeenCalledWith(SECURE_STORAGE_INSTALL_MARKER_KEY, '1');
+      expect(retainedBackend.setItem).not.toHaveBeenCalled();
     });
   });
 });

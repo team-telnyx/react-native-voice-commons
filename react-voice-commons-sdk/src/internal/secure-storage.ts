@@ -137,10 +137,14 @@ export async function setSecureItem(key: string, value: string): Promise<void> {
       'react-native-encrypted-storage is not installed; refusing to store credentials in plain AsyncStorage'
     );
   }
-  // Write the fresh-install marker BEFORE the encrypted value: plain storage
-  // is wiped on uninstall (unlike the iOS Keychain), so a credential must
-  // never be persisted without its marker, or the next load would treat this
-  // installation as fresh and purge the value.
+  // A credential must never be persisted without its marker, and the marker
+  // must never be established while retained credentials from a previous
+  // installation are still present: otherwise a failed first write after a
+  // reinstall would leave marker + retained keys, and the next load would
+  // trust the marker and reconnect the previous account. The fresh-install
+  // purge therefore runs before the marker is (re)written, and it throws
+  // when the retained keys cannot be fully removed.
+  await purgeRetainedCredentialsOnFreshInstall();
   await getAsyncStorage().setItem(SECURE_STORAGE_INSTALL_MARKER_KEY, '1');
   await backend.setItem(key, value);
 }
@@ -202,7 +206,11 @@ export async function migrateLegacyCredentialStorage(): Promise<void> {
  * with the retained values would silently resume the previous
  * installation's account — so the SDK-owned keys are removed instead and
  * callers see no credentials. Errors while reading the marker or the secure
- * values are re-thrown so a broken storage backend never silently reconnects.
+ * values are re-thrown so a broken storage backend never silently reconnects,
+ * and so does the first removal failure after every key has been attempted:
+ * a partially purged installation keeps enough retained state that the load
+ * must fail closed instead of reconnecting. `setSecureItem` runs this check
+ * before writing its fresh-install marker for the same reason.
  */
 async function purgeRetainedCredentialsOnFreshInstall(): Promise<void> {
   const AsyncStorage = getAsyncStorage();
@@ -254,6 +262,7 @@ async function purgeRetainedCredentialsOnFreshInstall(): Promise<void> {
       'TelnyxVoipClient: failed to fully remove retained credentials after fresh-install detection:',
       firstError
     );
+    throw firstError;
   }
 }
 
