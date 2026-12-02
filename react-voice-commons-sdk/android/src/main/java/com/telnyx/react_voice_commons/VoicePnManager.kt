@@ -44,13 +44,15 @@ object VoicePnManager {
      * and migration is retried on the next access.
      *
      * A store that can no longer be decrypted is recreated instead of failing
-     * forever. Android backups and device transfers never include the
-     * non-exportable Keystore master key, so restoring
+     * forever. On API 23+ Android backups and device transfers never include
+     * the non-exportable Keystore master key, so restoring
      * `telnyx_voice_secure_prefs.xml` on a device without it would otherwise
      * make every later access throw and — because callers fail closed —
-     * silently drop all future writes until app data was cleared. Only values
-     * the SDK can re-issue (push token) or drop (pending push payload) are lost
-     * in that case.
+     * silently drop all future writes until app data was cleared. On API 21–22
+     * the master key is not Keystore-backed (see the project README); the same
+     * recreation covers any undecryptable store. Only values the SDK can
+     * re-issue (push token) or drop (pending push payload) are lost in that
+     * case.
      */
     private fun getSecureSharedPreferences(context: Context): SharedPreferences {
         try {

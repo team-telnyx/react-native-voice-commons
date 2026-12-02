@@ -369,7 +369,7 @@ On Android the library's pending push payload and its native `voip_token` / `pen
 
 Note that the FCM push notification device token used by the JavaScript login flow is a different storage surface: it is written as `@push_token` in AsyncStorage (`telnyx-voip-client.ts`) and is not covered by this library's native encrypted store. Encrypting that value is tracked as separate work; this section covers the library's native keys only.
 
-Because the Keystore master key is never included in Android backups or device transfers, also exclude the two Telnyx prefs files from backups so secrets never leave the device in the first place:
+On API 23+ the Keystore master key is never included in Android backups or device transfers. On API 21–22 the master key is not Keystore-backed (see above), so that premise does not hold there — the backup exclusions below are what keeps the (still-encrypted) values from leaving the device:
 
 ```xml
 <!-- res/xml/telnyx_voice_backup_rules.xml (API < 31) -->
