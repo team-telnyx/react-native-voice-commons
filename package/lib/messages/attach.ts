@@ -139,7 +139,11 @@ export function createAttachCallMessage(
 
   // Add push notification metadata if available
   if (pushNotificationPayload) {
-    console.log('[AttachMessage] Creating attach message with payload:', pushNotificationPayload);
+    // Release debug console log: dev builds only so release builds log
+    // nothing sensitive (VSDK-1316)
+    if (__DEV__) {
+      console.log('[AttachMessage] Creating attach message with payload:', pushNotificationPayload);
+    }
 
     // The payload structure might be nested - check both levels
     const metadata = pushNotificationPayload.metadata || pushNotificationPayload;
@@ -147,7 +151,9 @@ export function createAttachCallMessage(
     // If payload has voice_sdk_id, include it (this should match the WebSocket connection voice_sdk_id)
     if (metadata.voice_sdk_id) {
       message.params.voice_sdk_id = metadata.voice_sdk_id;
-      console.log('[AttachMessage] Added voice_sdk_id:', metadata.voice_sdk_id);
+      if (__DEV__) {
+        console.log('[AttachMessage] Added voice_sdk_id:', metadata.voice_sdk_id);
+      }
     }
 
     // Add any other relevant push metadata
@@ -170,7 +176,9 @@ export function createAttachCallMessage(
     message.params.push_notification_provider = Platform.OS;
     message.params.push_notification_environment = __DEV__ ? 'debug' : 'production';
 
-    console.log('[AttachMessage] Final attach message:', message);
+    if (__DEV__) {
+      console.log('[AttachMessage] Final attach message:', message);
+    }
   }
 
   return message;
