@@ -30,4 +30,7 @@ module.exports = {
   // what the SDK persisted without going through per-test jest.mock wiring.
   __resetSecureStorageForTests: () => store.clear(),
   __peekSecureStorageForTests: (key) => (store.has(key) ? store.get(key) : null),
+  __deleteSecureStorageForTests: (key) => {
+    store.delete(key);
+  },
 };

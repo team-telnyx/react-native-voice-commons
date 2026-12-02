@@ -124,6 +124,53 @@ function resolveNativeSecureStorageBackend(): SecureStorageBackend | null {
 }
 
 /**
+ * errSecItemNotFound, as surfaced by the iOS Keychain through the fallback
+ * backend's promise rejection: `react-native-encrypted-storage` rejects every
+ * non-success `SecItemDelete` status, including "item already absent".
+ */
+const SEC_KEYCHAIN_ITEM_NOT_FOUND = '-25300';
+
+function isKeychainItemNotFound(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string') {
+    return code === SEC_KEYCHAIN_ITEM_NOT_FOUND;
+  }
+  if (typeof code === 'number') {
+    return code === -25300;
+  }
+  return false;
+}
+
+/**
+ * Wrap an encrypted-storage backend so that deleting an item that is already
+ * absent resolves instead of rejecting. Clearing and purging remove all four
+ * SDK-owned keys even though credential vs token authentication are mutually
+ * exclusive and the push token is optional, so at least one deletion normally
+ * targets an absent item; treating its not-found rejection as a real failure
+ * made `clearStoredCredentials()` report failure after the values were gone,
+ * and aborted a direct login's first persistence attempt after a reinstall.
+ * Genuine Keychain failures still reject.
+ */
+function normalizeEncryptedStorageRemoval(backend: SecureStorageBackend): SecureStorageBackend {
+  return {
+    getItem: (key: string) => backend.getItem(key),
+    setItem: (key: string, value: string) => backend.setItem(key, value),
+    removeItem: async (key: string) => {
+      try {
+        await backend.removeItem(key);
+      } catch (error) {
+        if (!isKeychainItemNotFound(error)) {
+          throw error;
+        }
+      }
+    },
+  };
+}
+
+/**
  * Resolve the encrypted-storage backend (`react-native-encrypted-storage`).
  * Returns null when the module is not installed in the host app; in that case
  * credentials are not persisted at all — they are never written to plain
@@ -139,7 +186,7 @@ function resolveEncryptedStorageBackend(): SecureStorageBackend | null {
       typeof impl.getItem === 'function' &&
       typeof impl.removeItem === 'function'
     ) {
-      return impl as SecureStorageBackend;
+      return normalizeEncryptedStorageRemoval(impl as SecureStorageBackend);
     }
     return null;
   } catch {
@@ -180,6 +227,22 @@ export function resolveSecureBackend(): SecureStorageBackend | null {
   }
 
   return cachedBackend;
+}
+
+/**
+ * Every encrypted backend the SDK could have written credentials to: the
+ * native bridge when present, plus the encrypted-storage fallback. The
+ * cross-store removal, migration and purge paths use this so no copy survives
+ * in a store the resolved backend does not cover.
+ * @internal Test overrides pin this list to the overridden backend so suites
+ * keep their single-store behavior; in production both stores are considered.
+ */
+function resolveAllEncryptedBackends(): SecureStorageBackend[] {
+  if (backendOverride !== undefined) {
+    return backendOverride ? [backendOverride] : [];
+  }
+  const backends = [resolveNativeSecureStorageBackend(), resolveEncryptedStorageBackend()];
+  return backends.filter((backend): backend is SecureStorageBackend => backend !== null);
 }
 
 /** @internal Test hook: pin the backend used by resolveSecureBackend(). */
@@ -226,11 +289,59 @@ export async function setSecureItem(key: string, value: string): Promise<void> {
 }
 
 export async function removeSecureItem(key: string): Promise<void> {
-  const backend = resolveSecureBackend();
-  if (!backend) {
+  let firstError: unknown;
+  for (const backend of resolveAllEncryptedBackends()) {
+    try {
+      await backend.removeItem(key);
+    } catch (error) {
+      if (firstError === undefined) {
+        firstError = error;
+      }
+    }
+  }
+  if (firstError !== undefined) {
+    throw firstError;
+  }
+}
+
+/**
+ * Cross-store migration: credentials written through the encrypted-storage
+ * fallback (a native build that did not ship — or had not yet linked —
+ * SecureStorageBridge) must follow the app into the native bridge once it
+ * becomes available. The two stores are different Keychain services, so a
+ * bridge-only read would otherwise never see the fallback values and the
+ * previously persisted login would vanish until the user signs in again.
+ * Runs best-effort per key on every load: the bridge copy is written before
+ * the fallback copy is deleted, a newer bridge value is never overwritten,
+ * and a failed migration keeps the fallback copy in place for the next load
+ * to retry. After the first successful pass the fallback store is empty, so
+ * subsequent loads only pay for the four reads.
+ */
+async function migrateFallbackCredentialsToNativeBridge(): Promise<void> {
+  const bridge = resolveNativeSecureStorageBackend();
+  const fallback = resolveEncryptedStorageBackend();
+  if (!bridge || !fallback) {
     return;
   }
-  await backend.removeItem(key);
+
+  for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+    try {
+      const fallbackValue = await fallback.getItem(key);
+      if (fallbackValue === null || fallbackValue === undefined) {
+        continue;
+      }
+      const bridgeValue = await bridge.getItem(key);
+      if (bridgeValue === null || bridgeValue === undefined) {
+        await bridge.setItem(key, fallbackValue);
+      }
+      await fallback.removeItem(key);
+    } catch (error) {
+      console.warn(
+        `TelnyxVoipClient: failed to migrate stored credential '${key}' from the encrypted-storage fallback into the native bridge:`,
+        error
+      );
+    }
+  }
 }
 
 /**
@@ -295,19 +406,22 @@ async function purgeRetainedCredentialsOnFreshInstall(): Promise<void> {
     return; // same installation — the encrypted credentials are its own
   }
 
-  const backend = resolveSecureBackend();
-  if (!backend) {
+  const backends = resolveAllEncryptedBackends();
+  if (backends.length === 0) {
     return; // credentials are never persisted without a backend
   }
 
-  const retained = await Promise.all([
-    getSecureItem(SECURE_STORAGE_USERNAME_KEY),
-    getSecureItem(SECURE_STORAGE_PASSWORD_KEY),
-    getSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY),
-    getSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY),
-  ]);
-  if (!retained.some((value) => value !== null && value !== undefined)) {
-    return; // nothing retained in the secure store either
+  let retained = false;
+  for (const backend of backends) {
+    for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+      const value = await backend.getItem(key);
+      if (value !== null && value !== undefined) {
+        retained = true;
+      }
+    }
+  }
+  if (!retained) {
+    return; // nothing retained in any encrypted store
   }
 
   console.warn(
@@ -315,12 +429,14 @@ async function purgeRetainedCredentialsOnFreshInstall(): Promise<void> {
       'previous installation cannot reconnect automatically'
   );
   let firstError: unknown;
-  for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
-    try {
-      await backend.removeItem(key);
-    } catch (error) {
-      if (firstError === undefined) {
-        firstError = error;
+  for (const backend of backends) {
+    for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+      try {
+        await backend.removeItem(key);
+      } catch (error) {
+        if (firstError === undefined) {
+          firstError = error;
+        }
       }
     }
   }
@@ -349,6 +465,7 @@ async function purgeRetainedCredentialsOnFreshInstall(): Promise<void> {
  */
 export async function loadStoredCredentials(): Promise<StoredCredentialSnapshot> {
   await purgeRetainedCredentialsOnFreshInstall();
+  await migrateFallbackCredentialsToNativeBridge();
   await migrateLegacyCredentialStorage();
 
   const [username, password, credentialToken, pushToken] = await Promise.all([
@@ -379,8 +496,7 @@ export async function clearSecureCredentialStorage(): Promise<void> {
     console.warn(`TelnyxVoipClient: failed to clear stored credential '${key}':`, error);
   };
 
-  const backend = resolveSecureBackend();
-  if (backend) {
+  for (const backend of resolveAllEncryptedBackends()) {
     for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
       try {
         await backend.removeItem(key);

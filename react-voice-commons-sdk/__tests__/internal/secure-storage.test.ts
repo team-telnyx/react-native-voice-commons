@@ -1,6 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeModules } from 'react-native';
-import EncryptedStorage, { __resetSecureStorageForTests } from 'react-native-encrypted-storage';
+import EncryptedStorage, {
+  __deleteSecureStorageForTests,
+  __peekSecureStorageForTests,
+  __resetSecureStorageForTests,
+} from 'react-native-encrypted-storage';
 import {
   SECURE_STORAGE_CREDENTIAL_TOKEN_KEY,
   SECURE_STORAGE_PASSWORD_KEY,
@@ -490,7 +494,12 @@ describe('secure credential storage', () => {
       expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@telnyx_password');
       expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@credential_token');
       expect(nativeBridge.removeSecureItem).toHaveBeenCalledWith('@push_token');
-      expect(EncryptedStorage.removeItem).not.toHaveBeenCalled();
+      // The clear also reaches the encrypted-storage fallback store, so a
+      // later fallback-to-bridge migration cannot resurrect the credentials.
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@credential_token');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@push_token');
       await expect(loadStoredCredentials()).resolves.toEqual({
         username: null,
         password: null,
@@ -520,6 +529,149 @@ describe('secure credential storage', () => {
       await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
 
       expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@telnyx_username', 'sip-user');
+    });
+
+    it('migrates encrypted fallback credentials into the native bridge on first load', async () => {
+      // Same installation: the plain marker was written by the fallback-era
+      // binary, so the fresh-install purge must not fire.
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+      );
+      // Era 1: the binary had not linked the bridge; the fallback backend
+      // holds the persisted login.
+      await EncryptedStorage.setItem(SECURE_STORAGE_USERNAME_KEY, 'fallback-user');
+      await EncryptedStorage.setItem(SECURE_STORAGE_PASSWORD_KEY, 'fallback-password');
+
+      // Era 2: the app updates and the bridge becomes available.
+      const nativeBridge = makeNativeBridge();
+      setNativeBridge(nativeBridge);
+      resetSecureBackendForTesting();
+
+      await expect(loadStoredCredentials()).resolves.toMatchObject({
+        username: 'fallback-user',
+        password: 'fallback-password',
+      });
+
+      // The values now live in the bridge (its own Keychain service)…
+      expect(nativeBridge.setSecureItem).toHaveBeenCalledWith('@telnyx_username', 'fallback-user');
+      expect(nativeBridge.setSecureItem).toHaveBeenCalledWith(
+        '@telnyx_password',
+        'fallback-password'
+      );
+      // …and the fallback copies are gone, so no later migration can resurrect
+      // or duplicate them.
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
+      expect(__peekSecureStorageForTests(SECURE_STORAGE_USERNAME_KEY)).toBeNull();
+      expect(__peekSecureStorageForTests(SECURE_STORAGE_PASSWORD_KEY)).toBeNull();
+
+      // A later load does not touch the (now empty) fallback store again.
+      const removeCallsAfterMigration = EncryptedStorage.removeItem.mock.calls.length;
+      await loadStoredCredentials();
+      expect(EncryptedStorage.removeItem.mock.calls.length).toBe(removeCallsAfterMigration);
+    });
+
+    it('keeps a newer bridge value over a stale fallback copy', async () => {
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+      );
+      const nativeBridge = makeNativeBridge();
+      setNativeBridge(nativeBridge);
+      resetSecureBackendForTesting();
+
+      // The bridge already holds the post-update credential; the fallback
+      // store still holds the pre-update copy.
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'bridge-user');
+      await EncryptedStorage.setItem(SECURE_STORAGE_USERNAME_KEY, 'stale-fallback-user');
+
+      await expect(loadStoredCredentials()).resolves.toMatchObject({ username: 'bridge-user' });
+
+      expect(nativeBridge.setSecureItem).not.toHaveBeenCalledWith(
+        '@telnyx_username',
+        'stale-fallback-user'
+      );
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(__peekSecureStorageForTests(SECURE_STORAGE_USERNAME_KEY)).toBeNull();
+    });
+  });
+
+  describe('encrypted-storage fallback removal normalization', () => {
+    // The real backend's iOS removeItem rejects with errSecItemNotFound when
+    // the item is already absent; the adapter must treat that as a successful
+    // deletion so clearing/purging all four keys does not fail spuriously.
+    let notFoundSpy: ReturnType<typeof jest.spyOn>;
+
+    beforeEach(() => {
+      notFoundSpy = jest
+        .spyOn(EncryptedStorage, 'removeItem')
+        .mockImplementation(async (key: string) => {
+          if (__peekSecureStorageForTests(key) === null) {
+            throw Object.assign(
+              new Error('RNEncryptedStorageError: An error occured while removing value'),
+              { code: '-25300' }
+            );
+          }
+          __deleteSecureStorageForTests(key);
+        });
+    });
+
+    afterEach(() => {
+      notFoundSpy.mockRestore();
+    });
+
+    it('treats absent fallback items as successful deletions when clearing', async () => {
+      // Credential auth only ever writes username/password; the credential
+      // token and push token keys stay absent, so clearing hits not-found
+      // removals for both — and must still resolve.
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, 'sip-password');
+
+      await expect(clearSecureCredentialStorage()).resolves.toBeUndefined();
+
+      for (const key of [
+        SECURE_STORAGE_USERNAME_KEY,
+        SECURE_STORAGE_PASSWORD_KEY,
+        SECURE_STORAGE_CREDENTIAL_TOKEN_KEY,
+        SECURE_STORAGE_PUSH_TOKEN_KEY,
+      ]) {
+        await expect(getSecureItem(key)).resolves.toBeNull();
+        expect(__peekSecureStorageForTests(key)).toBeNull();
+        expect(AsyncStorage.removeItem).toHaveBeenCalledWith(key);
+      }
+    });
+
+    it('treats an absent fallback item as a successful single-key removal', async () => {
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, 'sip-password');
+
+      // The credential token was never written, so removing it exercises the
+      // not-found path; the removal must succeed without touching the values
+      // that are still stored.
+      await expect(removeSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY)).resolves.toBeUndefined();
+
+      await expect(getSecureItem(SECURE_STORAGE_USERNAME_KEY)).resolves.toBe('sip-user');
+      await expect(getSecureItem(SECURE_STORAGE_PASSWORD_KEY)).resolves.toBe('sip-password');
+    });
+
+    it('completes the fresh-install purge when some keys are already absent', async () => {
+      // Fresh install: the plain store is gone while the fallback Keychain
+      // kept one value. The other three keys were never stored, so the purge
+      // hits not-found removals — and must still finish instead of failing
+      // closed on a cleanup that already succeeded.
+      (AsyncStorage.getItem as jest.Mock).mockResolvedValue(null);
+      await EncryptedStorage.setItem(SECURE_STORAGE_USERNAME_KEY, 'old-user');
+
+      await expect(loadStoredCredentials()).resolves.toEqual({
+        username: null,
+        password: null,
+        credentialToken: null,
+        pushToken: null,
+      });
+
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@push_token');
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      await expect(getSecureItem(SECURE_STORAGE_USERNAME_KEY)).resolves.toBeNull();
     });
   });
 });
