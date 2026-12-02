@@ -10,9 +10,17 @@
  * Keychain and in Android EncryptedSharedPreferences (Keystore-backed), and
  * migrates any legacy AsyncStorage copies out of the plain store the first
  * time the SDK reads or writes credentials.
+ *
+ * On iOS the Keychain survives app uninstalls while plain AsyncStorage does
+ * not, so this module also keeps a plain-AsyncStorage install marker: when
+ * encrypted credentials are found without their marker, the launch belongs to
+ * a fresh installation (or the plain store was cleared) and the retained
+ * SDK-owned credentials are purged instead of silently reconnecting the
+ * previous installation's account.
  */
 Object.defineProperty(exports, '__esModule', { value: true });
-exports.SECURE_STORAGE_PUSH_TOKEN_KEY =
+exports.SECURE_STORAGE_INSTALL_MARKER_KEY =
+  exports.SECURE_STORAGE_PUSH_TOKEN_KEY =
   exports.SECURE_STORAGE_CREDENTIAL_TOKEN_KEY =
   exports.SECURE_STORAGE_PASSWORD_KEY =
   exports.SECURE_STORAGE_USERNAME_KEY =
@@ -30,6 +38,14 @@ exports.SECURE_STORAGE_USERNAME_KEY = '@telnyx_username';
 exports.SECURE_STORAGE_PASSWORD_KEY = '@telnyx_password';
 exports.SECURE_STORAGE_CREDENTIAL_TOKEN_KEY = '@credential_token';
 exports.SECURE_STORAGE_PUSH_TOKEN_KEY = '@push_token';
+/**
+ * Plain-AsyncStorage marker that records "this installation has written (or
+ * migrated) at least one credential to the secure backend". Plain storage is
+ * removed on uninstall while the iOS Keychain is not, so the load path uses
+ * the marker's absence alongside encrypted credentials to detect a fresh
+ * installation and purge the retained values instead of reconnecting.
+ */
+exports.SECURE_STORAGE_INSTALL_MARKER_KEY = '@telnyx_secure_creds_installed';
 const SECURE_STORAGE_CREDENTIAL_KEYS = [
   exports.SECURE_STORAGE_USERNAME_KEY,
   exports.SECURE_STORAGE_PASSWORD_KEY,
@@ -111,6 +127,11 @@ async function setSecureItem(key, value) {
       'react-native-encrypted-storage is not installed; refusing to store credentials in plain AsyncStorage'
     );
   }
+  // Write the fresh-install marker BEFORE the encrypted value: plain storage
+  // is wiped on uninstall (unlike the iOS Keychain), so a credential must
+  // never be persisted without its marker, or the next load would treat this
+  // installation as fresh and purge the value.
+  await getAsyncStorage().setItem(exports.SECURE_STORAGE_INSTALL_MARKER_KEY, '1');
   await backend.setItem(key, value);
 }
 async function removeSecureItem(key) {
@@ -133,11 +154,19 @@ async function migrateLegacyCredentialStorage() {
     return;
   }
   const AsyncStorage = getAsyncStorage();
+  let markerWritten = false;
   for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
     try {
       const legacyValue = await AsyncStorage.getItem(key);
       if (legacyValue === null || legacyValue === undefined) {
         continue;
+      }
+      // Ensure the fresh-install marker exists before the first encrypted
+      // copy: an upgrade that lands legacy values in the secure store must
+      // not look like a fresh install on the next read.
+      if (!markerWritten) {
+        await AsyncStorage.setItem(exports.SECURE_STORAGE_INSTALL_MARKER_KEY, '1');
+        markerWritten = true;
       }
       const secureValue = await backend.getItem(key);
       if (secureValue === null || secureValue === undefined) {
@@ -150,10 +179,73 @@ async function migrateLegacyCredentialStorage() {
   }
 }
 /**
+ * Detect a fresh installation and purge retained credentials.
+ *
+ * Plain AsyncStorage is removed on uninstall while the iOS Keychain is not,
+ * so encrypted credentials can outlive the plain store. When the install
+ * marker is gone while encrypted credentials remain, this launch belongs to
+ * a fresh installation (or the plain store was cleared) and reconnecting
+ * with the retained values would silently resume the previous
+ * installation's account — so the SDK-owned keys are removed instead and
+ * callers see no credentials. Errors while reading the marker or the secure
+ * values are re-thrown so a broken storage backend never silently reconnects.
+ */
+async function purgeRetainedCredentialsOnFreshInstall() {
+  const AsyncStorage = getAsyncStorage();
+  const marker = await AsyncStorage.getItem(exports.SECURE_STORAGE_INSTALL_MARKER_KEY);
+  if (marker !== null && marker !== undefined) {
+    return; // same installation — the encrypted credentials are its own
+  }
+  const backend = resolveSecureBackend();
+  if (!backend) {
+    return; // credentials are never persisted without a backend
+  }
+  const retained = await Promise.all([
+    getSecureItem(exports.SECURE_STORAGE_USERNAME_KEY),
+    getSecureItem(exports.SECURE_STORAGE_PASSWORD_KEY),
+    getSecureItem(exports.SECURE_STORAGE_CREDENTIAL_TOKEN_KEY),
+    getSecureItem(exports.SECURE_STORAGE_PUSH_TOKEN_KEY),
+  ]);
+  if (!retained.some((value) => value !== null && value !== undefined)) {
+    return; // nothing retained in the secure store either
+  }
+  console.warn(
+    'TelnyxVoipClient: fresh install detected; removing retained credentials so the ' +
+      'previous installation cannot reconnect automatically'
+  );
+  let firstError;
+  for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+    try {
+      await backend.removeItem(key);
+    } catch (error) {
+      if (firstError === undefined) {
+        firstError = error;
+      }
+    }
+  }
+  for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+    try {
+      await AsyncStorage.removeItem(key);
+    } catch (error) {
+      if (firstError === undefined) {
+        firstError = error;
+      }
+    }
+  }
+  if (firstError !== undefined) {
+    console.warn(
+      'TelnyxVoipClient: failed to fully remove retained credentials after fresh-install detection:',
+      firstError
+    );
+  }
+}
+/**
  * Read the SIP username/password, credential token and push token from secure
- * storage, migrating legacy plain-AsyncStorage copies first.
+ * storage, purging retained values after a fresh install and migrating legacy
+ * plain-AsyncStorage copies first.
  */
 async function loadStoredCredentials() {
+  await purgeRetainedCredentialsOnFreshInstall();
   await migrateLegacyCredentialStorage();
   const [username, password, credentialToken, pushToken] = await Promise.all([
     getSecureItem(exports.SECURE_STORAGE_USERNAME_KEY),

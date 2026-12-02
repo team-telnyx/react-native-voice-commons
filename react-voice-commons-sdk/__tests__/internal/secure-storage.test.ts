@@ -5,6 +5,7 @@ import {
   SECURE_STORAGE_PASSWORD_KEY,
   SECURE_STORAGE_PUSH_TOKEN_KEY,
   SECURE_STORAGE_USERNAME_KEY,
+  SECURE_STORAGE_INSTALL_MARKER_KEY,
   clearSecureCredentialStorage,
   getSecureItem,
   loadStoredCredentials,
@@ -41,7 +42,14 @@ describe('secure credential storage', () => {
 
     expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@telnyx_username', 'sip-user');
     expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@telnyx_password', 'sip-password');
-    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    // The only plain-AsyncStorage write is the fresh-install marker that lets
+    // the load path detect a fresh installation (see loadStoredCredentials).
+    expect(AsyncStorage.setItem).toHaveBeenCalledWith(SECURE_STORAGE_INSTALL_MARKER_KEY, '1');
+    expect(AsyncStorage.setItem).not.toHaveBeenCalledWith(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+    expect(AsyncStorage.setItem).not.toHaveBeenCalledWith(
+      SECURE_STORAGE_PASSWORD_KEY,
+      'sip-password'
+    );
   });
 
   it('fails closed when the encrypted-storage backend is missing', async () => {
@@ -109,7 +117,11 @@ describe('secure credential storage', () => {
     it('does not overwrite a newer secure value with a legacy one', async () => {
       await setSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY, 'fresh-token');
       (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
-        key === SECURE_STORAGE_CREDENTIAL_TOKEN_KEY ? 'stale-token' : null
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY
+          ? '1'
+          : key === SECURE_STORAGE_CREDENTIAL_TOKEN_KEY
+            ? 'stale-token'
+            : null
       );
 
       await expect(loadStoredCredentials()).resolves.toMatchObject({
@@ -228,6 +240,54 @@ describe('secure credential storage', () => {
       ]) {
         expect(AsyncStorage.removeItem).toHaveBeenCalledWith(key);
       }
+    });
+  });
+
+  describe('fresh-install purge (retained iOS Keychain values)', () => {
+    it('purges retained encrypted credentials when the install marker is gone', async () => {
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'old-user');
+      await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'old-push');
+
+      // Plain storage was wiped (fresh install / cleared app data) while the
+      // Keychain kept the encrypted copies.
+      (AsyncStorage.getItem as jest.Mock).mockResolvedValue(null);
+
+      await expect(loadStoredCredentials()).resolves.toEqual({
+        username: null,
+        password: null,
+        credentialToken: null,
+        pushToken: null,
+      });
+
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@credential_token');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@push_token');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledTimes(4);
+      await expect(getSecureItem(SECURE_STORAGE_USERNAME_KEY)).resolves.toBeNull();
+      await expect(getSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY)).resolves.toBeNull();
+    });
+
+    it('keeps credentials when the install marker is present', async () => {
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'push-token');
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_INSTALL_MARKER_KEY ? '1' : null
+      );
+
+      await expect(loadStoredCredentials()).resolves.toMatchObject({
+        username: 'sip-user',
+        pushToken: 'push-token',
+      });
+      expect(EncryptedStorage.removeItem).not.toHaveBeenCalled();
+    });
+
+    it('does not purge anything when the marker read fails', async () => {
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      (AsyncStorage.getItem as jest.Mock).mockRejectedValue(new Error('async storage unavailable'));
+
+      await expect(loadStoredCredentials()).rejects.toThrow('async storage unavailable');
+      expect(EncryptedStorage.removeItem).not.toHaveBeenCalled();
     });
   });
 });

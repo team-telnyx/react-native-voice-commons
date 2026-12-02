@@ -9,11 +9,26 @@
  * Keychain and in Android EncryptedSharedPreferences (Keystore-backed), and
  * migrates any legacy AsyncStorage copies out of the plain store the first
  * time the SDK reads or writes credentials.
+ *
+ * On iOS the Keychain survives app uninstalls while plain AsyncStorage does
+ * not, so this module also keeps a plain-AsyncStorage install marker: when
+ * encrypted credentials are found without their marker, the launch belongs to
+ * a fresh installation (or the plain store was cleared) and the retained
+ * SDK-owned credentials are purged instead of silently reconnecting the
+ * previous installation's account.
  */
 export declare const SECURE_STORAGE_USERNAME_KEY = '@telnyx_username';
 export declare const SECURE_STORAGE_PASSWORD_KEY = '@telnyx_password';
 export declare const SECURE_STORAGE_CREDENTIAL_TOKEN_KEY = '@credential_token';
 export declare const SECURE_STORAGE_PUSH_TOKEN_KEY = '@push_token';
+/**
+ * Plain-AsyncStorage marker that records "this installation has written (or
+ * migrated) at least one credential to the secure backend". Plain storage is
+ * removed on uninstall while the iOS Keychain is not, so the load path uses
+ * the marker's absence alongside encrypted credentials to detect a fresh
+ * installation and purge the retained values instead of reconnecting.
+ */
+export declare const SECURE_STORAGE_INSTALL_MARKER_KEY = '@telnyx_secure_creds_installed';
 interface SecureStorageBackend {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
@@ -54,7 +69,8 @@ export declare function removeSecureItem(key: string): Promise<void>;
 export declare function migrateLegacyCredentialStorage(): Promise<void>;
 /**
  * Read the SIP username/password, credential token and push token from secure
- * storage, migrating legacy plain-AsyncStorage copies first.
+ * storage, purging retained values after a fresh install and migrating legacy
+ * plain-AsyncStorage copies first.
  */
 export declare function loadStoredCredentials(): Promise<StoredCredentialSnapshot>;
 /**

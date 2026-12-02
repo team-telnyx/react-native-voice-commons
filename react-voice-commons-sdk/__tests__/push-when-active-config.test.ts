@@ -4,6 +4,7 @@ import * as TelnyxSDK from '@telnyx/react-native-voice-sdk';
 import { TelnyxVoipClient } from '../src/telnyx-voip-client';
 import { createCredentialConfig, createTokenConfig } from '../src/models/config';
 import { VoicePnBridge } from '../src/internal/voice-pn-bridge';
+import { SECURE_STORAGE_INSTALL_MARKER_KEY } from '../src/internal/secure-storage';
 
 jest.mock('@react-native-async-storage/async-storage', () => ({
   __esModule: true,
@@ -62,6 +63,10 @@ describe('push-when-active configuration persistence', () => {
       '@telnyx_username': 'sip-user',
       '@telnyx_password': 'sip-password',
       '@telnyx_signaling_environment': 'development',
+      // The login above wrote encrypted credentials; the marker tells the
+      // restore that this is still the same installation, so the load does
+      // not treat the retained values as a fresh install and purge them.
+      [SECURE_STORAGE_INSTALL_MARKER_KEY]: '1',
     };
     (AsyncStorage.getItem as jest.Mock).mockImplementation(
       async (key: string) => storedValues[key] ?? null
