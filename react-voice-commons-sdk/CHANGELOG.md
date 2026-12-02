@@ -5,7 +5,7 @@
 ### Security
 
 - Encrypt the Android push token and pending push payload at rest: `VoicePnManager` now stores `voip_token` and `pending_voip_push` in EncryptedSharedPreferences (master key in the Android Keystore on API 23+; AndroidX `security-crypto` does not use AndroidKeyStore on API 21–22) instead of plain SharedPreferences, and legacy plaintext copies are migrated and removed on the next read. The demo app now also sets `android:allowBackup="false"` with backup rules excluding both prefs files, so the values are never included in cloud backups or device transfers.
-- Persist the pending push action label only after its encrypted payload is stored (`setPendingPushAction` writes the metadata first and publishes the label when that write succeeds), so push-launched calls and notification actions are no longer ignored and an orphaned action label is never published when secure storage is unavailable.
+- Store the pending push action label and its encrypted payload in one atomic transaction (`setPendingPushAction` writes both values in a single secure-preferences `commit()`), so push-launched calls and notification actions are no longer ignored and a crash, storage failure, or process kill can never pair one action label with another call's metadata; when secure storage is unavailable neither value is persisted.
 - Self-heal an undecryptable Android secure store (for example a `telnyx_voice_secure_prefs.xml` restored from a backup without its Keystore master key): the library evicts the cached store — clearing the cached `SharedPreferences` instance and removing the file — and recreates it instead of dropping every later write, and documents backup-exclusion guidance for consuming apps in the README.
 
 ## [1.2.2] (2026-11-10)

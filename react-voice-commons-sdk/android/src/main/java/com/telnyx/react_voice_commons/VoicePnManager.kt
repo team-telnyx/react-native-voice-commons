@@ -16,6 +16,7 @@ object VoicePnManager {
     private const val VOIP_TOKEN_KEY = "voip_token"
     private const val PENDING_VOIP_PUSH_KEY = "pending_voip_push"
     private const val PENDING_PUSH_METADATA_KEY = "pending_push_metadata"
+    private const val PENDING_PUSH_ACTION_KEY = "pending_push_action"
     private const val MISSED_CALL_NOTIFICATIONS_ENABLED = "telnyx_enable_missed_call_notifications"
     private const val INCOMING_CALL_RINGTONE_RESOURCE = "telnyx_incoming_call_ringtone_resource"
 
@@ -265,27 +266,45 @@ object VoicePnManager {
     }
 
     // PnModule functions
-    fun setPendingPushAction(context: Context, action: String, metadata: String) {
+    fun setPendingPushAction(context: Context, action: String, metadata: String): Boolean {
         Log.d(TAG, "setPendingPushAction called with action: $action")
         synchronized(secureStoreLock) {
-            // The action label is not sensitive (it is one of "incoming_call",
-            // "answer", "reject") and stays in the plain prefs. The payload it
-            // belongs to — caller/call metadata from the FCM push — is stored
-            // encrypted: this is the key the Android incoming-call fallback
+            // The pending action label and its payload are persisted together in
+            // ONE encrypted transaction, so a crash, storage failure, or process
+            // kill between two writes can never pair one action with another
+            // call's metadata: either both values are durably stored or neither
+            // is. (Previously the metadata was committed to the encrypted file
+            // and the action label asynchronously applied to the plaintext file;
+            // a kill in between left the previous action attached to the new
+            // call metadata.) The label itself is not sensitive (it is one of
+            // "incoming_call", "answer", "reject"), but it rides in the
+            // encrypted file so both values share a single commit(): this is
+            // the pair the Android incoming-call fallback
             // (TelnyxNotificationHelper) and the notification action receiver
-            // actually write and read. The metadata is written FIRST and the
-            // action label is published only when that write succeeds: if the
-            // secure store stays unavailable (even after recovery) the label is
-            // never persisted, so no orphaned action — or action paired with
-            // stale metadata — can make the launch look like a push launch
-            // without a payload. Holding the lock across both writes (and
-            // across readers) keeps an overlapping update from pairing one
-            // caller's action label with another caller's payload.
-            if (setSecureValue(context, PENDING_PUSH_METADATA_KEY, metadata)) {
-                getSharedPreferences(context)
-                    .edit()
-                    .putString("pending_push_action", action)
-                    .apply()
+            // actually write and read. When the secure store stays unavailable
+            // (even after recovery) neither value is persisted, so no orphaned
+            // action can make the launch look like a push launch without a
+            // matching payload. Holding the lock across the write (and across
+            // readers) keeps an overlapping update from publishing a partial
+            // pair.
+            return try {
+                val editor = getSecureSharedPreferences(context).edit()
+                editor.putString(PENDING_PUSH_METADATA_KEY, metadata)
+                editor.putString(PENDING_PUSH_ACTION_KEY, action)
+                val persisted = editor.commit()
+                if (persisted) {
+                    // Confirmed; drop any legacy plaintext copies of the pair.
+                    getSharedPreferences(context).edit()
+                        .remove(PENDING_PUSH_ACTION_KEY)
+                        .remove(PENDING_PUSH_METADATA_KEY)
+                        .apply()
+                } else {
+                    Log.e(TAG, "Secure storage unavailable; not storing pending push action (commit failed)")
+                }
+                persisted
+            } catch (e: Exception) {
+                Log.e(TAG, "Secure storage unavailable; not storing pending push action", e)
+                false
             }
         }
     }
@@ -293,13 +312,56 @@ object VoicePnManager {
     fun getPendingPushAction(context: Context): Pair<String?, String?> {
         Log.d(TAG, "getPendingPushAction called")
         synchronized(secureStoreLock) {
-            val prefs = getSharedPreferences(context)
-            val action = prefs.getString("pending_push_action", null)
-            // getSecureValue migrates any legacy plaintext copy into the encrypted
-            // store and removes it only after the encrypted write succeeds, so an
-            // upgrade keeps the pending payload working.
-            val metadata = getSecureValue(context, PENDING_PUSH_METADATA_KEY)
-            return Pair(action, metadata)
+            val plainPrefs = getSharedPreferences(context)
+            return try {
+                val securePrefs = getSecureSharedPreferences(context)
+                val secureAction = securePrefs.getString(PENDING_PUSH_ACTION_KEY, null)
+                val secureMetadata = securePrefs.getString(PENDING_PUSH_METADATA_KEY, null)
+                if (secureAction != null && secureMetadata != null) {
+                    // The single-transaction pair is authoritative; drop any
+                    // legacy plaintext copies left by an earlier SDK version.
+                    plainPrefs.edit()
+                        .remove(PENDING_PUSH_ACTION_KEY)
+                        .remove(PENDING_PUSH_METADATA_KEY)
+                        .apply()
+                    Pair(secureAction, secureMetadata)
+                } else if (secureAction == null && secureMetadata == null) {
+                    // Nothing encrypted yet. Migrate a complete legacy plaintext
+                    // pair (the pre-encryption SDK wrote both keys in one
+                    // plaintext editor) into the encrypted store in one
+                    // transaction; the plaintext pair is removed only after that
+                    // write is confirmed, so a failed migration keeps the legacy
+                    // pair readable on the next access.
+                    val legacyAction = plainPrefs.getString(PENDING_PUSH_ACTION_KEY, null)
+                    val legacyMetadata = plainPrefs.getString(PENDING_PUSH_METADATA_KEY, null)
+                    if (legacyAction != null && legacyMetadata != null) {
+                        val migration = securePrefs.edit()
+                        migration.putString(PENDING_PUSH_METADATA_KEY, legacyMetadata)
+                        migration.putString(PENDING_PUSH_ACTION_KEY, legacyAction)
+                        if (migration.commit()) {
+                            plainPrefs.edit()
+                                .remove(PENDING_PUSH_ACTION_KEY)
+                                .remove(PENDING_PUSH_METADATA_KEY)
+                                .apply()
+                        }
+                    }
+                    Pair(legacyAction, legacyMetadata)
+                } else {
+                    // The encrypted store holds exactly one half of the pair:
+                    // the halves were persisted by different writes and must
+                    // never be combined with each other or with the plaintext
+                    // file's half. Report no pending action; the next
+                    // successful write replaces the stale half.
+                    Pair<String?, String?>(null, null)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Secure storage unavailable; reading legacy pending push action", e)
+                // Legacy fallback: the pre-encryption SDK wrote both keys in one
+                // plaintext editor, so a complete plaintext pair stays usable
+                // while the secure store is unavailable; a single stale half is
+                // never promoted to a pair (the reader requires both halves).
+                Pair(plainPrefs.getString(PENDING_PUSH_ACTION_KEY, null), plainPrefs.getString(PENDING_PUSH_METADATA_KEY, null))
+            }
         }
     }
 
@@ -307,14 +369,17 @@ object VoicePnManager {
         Log.d(TAG, "clearPendingPushAction called")
         synchronized(secureStoreLock) {
             try {
-                getSecureSharedPreferences(context).edit().remove(PENDING_PUSH_METADATA_KEY).apply()
+                getSecureSharedPreferences(context).edit()
+                    .remove(PENDING_PUSH_METADATA_KEY)
+                    .remove(PENDING_PUSH_ACTION_KEY)
+                    .apply()
             } catch (e: Exception) {
-                Log.e(TAG, "Secure storage unavailable; clearing legacy value for '$PENDING_PUSH_METADATA_KEY'", e)
+                Log.e(TAG, "Secure storage unavailable; clearing pending push action", e)
             }
-            val editor = getSharedPreferences(context).edit()
-            editor.remove("pending_push_action")
-            editor.remove(PENDING_PUSH_METADATA_KEY)
-            editor.apply()
+            getSharedPreferences(context).edit()
+                .remove(PENDING_PUSH_ACTION_KEY)
+                .remove(PENDING_PUSH_METADATA_KEY)
+                .apply()
         }
         return true
     }
