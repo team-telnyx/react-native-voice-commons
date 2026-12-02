@@ -32,16 +32,24 @@ export const redactSensitiveFields = (value: unknown): unknown => {
       return current.map(walk);
     }
     if (current !== null && typeof current === 'object') {
-      const proto = Object.getPrototypeOf(current);
-      const isPlainObjectOrArray = proto === Object.prototype || proto === null;
-      if (!isPlainObjectOrArray) {
-        return current;
-      }
       const cached = seen.get(current);
       if (cached) {
         return cached;
       }
       const source = current as Record<string, unknown>;
+      const proto = Object.getPrototypeOf(current);
+      const isPlainObjectOrArray = proto === Object.prototype || proto === null;
+      if (!isPlainObjectOrArray && Object.keys(source).length === 0) {
+        // Non-plain object with no enumerable own properties (Date, RegExp,
+        // Promise, Map, Set, ...): none of its data is enumerable, so the
+        // original is safe to log as-is.
+        return current;
+      }
+      // JSON-serializable non-plain objects (class instances such as an
+      // RTCSessionDescription, whose SDP can carry ICE credentials, or a
+      // gateway payload wrapper holding `params.passwd`) are walked exactly
+      // like plain objects: only enumerable own properties are copied, so
+      // prototype getters and private state are never surfaced.
       const redacted: Record<string, unknown> = {};
       seen.set(source, redacted);
       for (const key of Object.keys(source)) {

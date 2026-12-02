@@ -26,6 +26,13 @@ const PASSWORD = 'sup3r-s3cret-passwd!';
 const LOGIN_TOKEN = 'login-token-abc123def456';
 const ICE_PWD = 'asbdclpr0topsecreticepwd';
 const ICE_UFRAG = '8hhietopsecretufrag';
+const SDP = [
+  'v=0',
+  'o=- 1753331097 1753331099 IN IP4 185.246.41.194',
+  `a=ice-ufrag:${ICE_UFRAG}`,
+  `a=ice-pwd:${ICE_PWD}`,
+  'a=candidate:1 1 UDP 2130706431 185.246.41.194 16952 typ host',
+].join('\r\n');
 
 describe('Connection credential redaction', () => {
   const { Connection, redactSensitiveFields } =
@@ -199,6 +206,64 @@ describe('Connection credential redaction', () => {
       .flat()
       .find((arg) => typeof arg === 'object' && arg !== null) as Record<string, any>;
     expect(loggedArg.params.passwd).toBe(REDACTED);
+  });
+
+  // Post-handoff re-review #3: the redactor used to bypass non-plain objects.
+  // A JSON-serializable class instance reaching Connection.send kept its
+  // enumerable fields (params.passwd, login_token) in the log copy.
+  it('redacts credentials when a JSON-serializable class instance is sent', () => {
+    openSocket();
+
+    class OutboundPayload {
+      method: string;
+      params: Record<string, unknown>;
+      constructor(method: string, params: Record<string, unknown>) {
+        this.method = method;
+        this.params = params;
+      }
+    }
+
+    connection.send(new OutboundPayload('login', { passwd: PASSWORD }));
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(PASSWORD);
+    // Behavior is unchanged: the gateway still receives the real payload.
+    expect(mockSocket.send).toHaveBeenCalledWith(
+      JSON.stringify({ method: 'login', params: { passwd: PASSWORD } })
+    );
+  });
+
+  // Same non-plain-object gap for the RTCSessionDescription shape: an
+  // instance holds the SDP in enumerable own fields (react-native-webrtc keeps
+  // _sdp/_type own data properties behind prototype getters), so the walk must
+  // reach those fields and scrub the SDP text.
+  it('walks enumerable fields of non-plain objects like RTCSessionDescription instances', () => {
+    class FakeSessionDescription {
+      _sdp: string;
+      _type: string;
+      constructor(init: { type: string; sdp: string }) {
+        this._sdp = init.sdp;
+        this._type = init.type;
+      }
+      get sdp() {
+        return this._sdp;
+      }
+      get type() {
+        return this._type;
+      }
+      toJSON() {
+        return { sdp: this._sdp, type: this._type };
+      }
+    }
+
+    const session = new FakeSessionDescription({ type: 'answer', sdp: SDP });
+    const redacted = redactSensitiveFields(session) as Record<string, unknown>;
+    const rendered = JSON.stringify(redacted);
+    expect(rendered).not.toContain(ICE_PWD);
+    expect(rendered).not.toContain(ICE_UFRAG);
+    // Original instance untouched.
+    expect(session.sdp).toContain(ICE_PWD);
   });
 
   it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {

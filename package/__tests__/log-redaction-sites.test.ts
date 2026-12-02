@@ -179,6 +179,47 @@ describe('message log redaction beyond the connection boundary', () => {
     expect(session.sdp).toBe(SDP);
   });
 
+  // Post-handoff re-review #3: a class instance (non-plain object) reaching
+  // the remote-description site used to bypass the redactor entirely — its
+  // enumerable fields (react-native-webrtc keeps _sdp/_type as own data
+  // properties behind prototype getters) carried the ICE credentials through.
+  it('redacts the session SDP when the remote description is a class instance', async () => {
+    const peer = new Peer({ destinationNumber: '+1555****4567' } as any).createPeerConnection();
+
+    class FakeSessionDescription {
+      _sdp: string;
+      _type: string;
+      constructor(init: { type: string; sdp: string }) {
+        this._sdp = init.sdp;
+        this._type = init.type;
+      }
+      get sdp() {
+        return this._sdp;
+      }
+      get type() {
+        return this._type;
+      }
+      toJSON() {
+        return { sdp: this._sdp, type: this._type };
+      }
+    }
+
+    const session = new FakeSessionDescription({ type: 'answer', sdp: SDP });
+
+    await peer.setRemoteDescriptionStrict(session as any);
+
+    const matched = debugSpy.mock.calls.find((c) =>
+      c.some((a) => typeof a === 'string' && a.includes('Setting remote description'))
+    );
+    expect(matched).toBeDefined();
+    const rendered = JSON.stringify(matched);
+    expect(rendered).toContain('[REDACTED]');
+    expect(rendered).not.toContain(ICE_PWD);
+    expect(rendered).not.toContain(ICE_UFRAG);
+    // Original session object is untouched.
+    expect(session.sdp).toContain(ICE_PWD);
+  });
+
   // Post-handoff re-review of the PR branch: the RELEASE DEBUG console.log
   // copies in onSocketMessage and the raw invite log in handleCallInvite used
   // the original message — ICE credentials and login secrets reached production
