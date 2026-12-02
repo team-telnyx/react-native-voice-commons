@@ -23,7 +23,7 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 // with toLowerCase(), so a raw frame carrying a differently-cased key (e.g.
 // "PASSWD") gets the same protection.
 const RAW_JSON_CREDENTIAL_RE =
-  /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
+  /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
 // Trickle ICE candidates carry the same username fragment as a space-delimited
 // `ufrag <value>` attribute inside the candidate string (the SDP path renders
 // it as `a=ice-ufrag:`), so the scrubber masks the value wherever a

@@ -178,8 +178,20 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       return;
     }
 
+    // The log copy must never gate delivery: if redaction throws (e.g. an
+    // enumerable getter that throws), fall back to a fail-closed marker and
+    // let the send proceed — a redaction failure must not silently drop the
+    // signaling message, and the un-redactable original must never reach the
+    // log either.
+    let logCopy: unknown = '[REDACTED]';
     try {
-      log.debug('Sending message to gateway', redactSensitiveFields(msg));
+      logCopy = redactSensitiveFields(msg);
+    } catch (error) {
+      log.debug('Sending message to gateway (redaction failed)');
+    }
+
+    try {
+      log.debug('Sending message to gateway', logCopy);
       this.socket.send(JSON.stringify(msg));
       // Only stamp activity AFTER a successful send so a throwing/queued
       // send doesn't make a dead socket look fresh to isFresh() callers.

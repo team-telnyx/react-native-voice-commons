@@ -748,6 +748,51 @@ describe('Connection credential redaction', () => {
     expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify(payload));
   });
 
+  it('redacts usernameFragment in raw frames that fail to parse', () => {
+    // The structured-object path masks usernamefragment (SENSITIVE_FIELDS),
+    // so the raw fallback must recognize the key too: a frame truncated
+    // before the closing quotes reaches the parse-failure log as raw text.
+    const truncated = `{"params":{"usernameFragment":"${ICE_UFRAG}`;
+    const redacted = redactSensitiveFields(truncated);
+
+    expect(redacted).not.toContain(ICE_UFRAG);
+    expect(redacted).toContain(`"usernameFragment":"${REDACTED}`);
+
+    // End-to-end: the truncated frame reaches the parse-failure log line
+    // through safeParseMessage and must arrive redacted.
+    openSocket();
+    messageCallbacks.forEach((callback) => callback(truncated));
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(ICE_UFRAG);
+  });
+
+  it('delivers a payload whose log redaction fails instead of dropping it', () => {
+    openSocket();
+
+    // JSON.stringify succeeds (the toJSON hook avoids the getter), but the
+    // redaction walk touches the throwing enumerable getter.
+    const payload: any = {};
+    Object.defineProperty(payload, 'params', {
+      get() {
+        throw new Error('getter exploded');
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    payload.toJSON = () => ({ ok: true });
+
+    connection.send(payload);
+
+    // Delivery still happens: the original payload serializes through its
+    // own hook and reaches the socket.
+    expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify(payload));
+    // The log copy fails closed to the redacted marker — never the original,
+    // and the redaction failure never propagates to the caller.
+    expect(loggedText()).toContain(REDACTED);
+    expect(loggedText()).not.toContain('getter exploded');
+  });
+
   it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {
     const redacted = redactSensitiveFields({
       id: '1',
