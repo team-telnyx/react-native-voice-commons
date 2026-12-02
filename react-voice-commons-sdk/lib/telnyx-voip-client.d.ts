@@ -159,6 +159,19 @@ export declare class TelnyxVoipClient {
    */
   logout(): Promise<void>;
   /**
+   * Clears the SIP credentials and tokens the SDK persists for automatic
+   * reconnection: the encrypted copies (iOS Keychain / Android
+   * EncryptedSharedPreferences) and any legacy plain-AsyncStorage copies.
+   *
+   * `logout()` only disconnects, so call this when implementing a full
+   * logout — otherwise `loginFromStoredConfig()` and the cold-start push
+   * path can still silently reconnect with the stored account. Non-secret
+   * preferences (trickle ICE, push-when-active, missed-call notifications,
+   * quality metrics, signaling environment, ICE servers) are intentionally
+   * kept.
+   */
+  clearStoredCredentials(): Promise<void>;
+  /**
    * Attempts to reconnect using previously stored configuration.
    *
    * This method is used for auto-reconnection scenarios where the app

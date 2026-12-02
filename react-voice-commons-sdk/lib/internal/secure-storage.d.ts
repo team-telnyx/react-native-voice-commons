@@ -57,4 +57,14 @@ export declare function migrateLegacyCredentialStorage(): Promise<void>;
  * storage, migrating legacy plain-AsyncStorage copies first.
  */
 export declare function loadStoredCredentials(): Promise<StoredCredentialSnapshot>;
+/**
+ * Delete every stored credential copy: the encrypted values in the secure
+ * backend and any legacy plain-AsyncStorage copies a failed migration may
+ * have left behind. Every deletion is attempted (best-effort per key) and the
+ * first failure is rethrown at the end so callers can retry the call.
+ *
+ * Preference keys (trickle ICE, push-when-active, missed-call notifications,
+ * quality metrics, signaling environment, ICE servers) are never touched.
+ */
+export declare function clearSecureCredentialStorage(): Promise<void>;
 export {};

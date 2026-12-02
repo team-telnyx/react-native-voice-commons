@@ -179,3 +179,46 @@ export async function loadStoredCredentials(): Promise<StoredCredentialSnapshot>
 
   return { username, password, credentialToken, pushToken };
 }
+
+/**
+ * Delete every stored credential copy: the encrypted values in the secure
+ * backend and any legacy plain-AsyncStorage copies a failed migration may
+ * have left behind. Every deletion is attempted (best-effort per key) and the
+ * first failure is rethrown at the end so callers can retry the call.
+ *
+ * Preference keys (trickle ICE, push-when-active, missed-call notifications,
+ * quality metrics, signaling environment, ICE servers) are never touched.
+ */
+export async function clearSecureCredentialStorage(): Promise<void> {
+  let firstError: unknown;
+  const recordFailure = (key: string, error: unknown) => {
+    if (firstError === undefined) {
+      firstError = error;
+    }
+    console.warn(`TelnyxVoipClient: failed to clear stored credential '${key}':`, error);
+  };
+
+  const backend = resolveSecureBackend();
+  if (backend) {
+    for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+      try {
+        await backend.removeItem(key);
+      } catch (error) {
+        recordFailure(key, error);
+      }
+    }
+  }
+
+  const AsyncStorage = getAsyncStorage();
+  for (const key of SECURE_STORAGE_CREDENTIAL_KEYS) {
+    try {
+      await AsyncStorage.removeItem(key);
+    } catch (error) {
+      recordFailure(key, error);
+    }
+  }
+
+  if (firstError !== undefined) {
+    throw firstError;
+  }
+}

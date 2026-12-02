@@ -327,4 +327,37 @@ describe('push-when-active configuration persistence', () => {
     expect(EncryptedStorage.setItem).toHaveBeenCalledWith('@push_token', 'current-native-token');
     expect(AsyncStorage.setItem).not.toHaveBeenCalledWith('@push_token', 'current-native-token');
   });
+
+  it('clearStoredCredentials removes stored credentials so reconnection fails closed', async () => {
+    // Isolate from any mockImplementation a preceding test may have left on
+    // AsyncStorage.getItem (jest.clearAllMocks clears calls, not impls):
+    // with no plain legacy values left, migration has nothing to resurrect.
+    (AsyncStorage.getItem as jest.Mock).mockReset();
+
+    const client = new TelnyxVoipClient();
+    const connect = jest
+      .spyOn((client as any)._sessionManager, 'connectWithCredential')
+      .mockResolvedValue(undefined);
+
+    await client.login(
+      createCredentialConfig('sip-user', 'sip-password', {
+        pushNotificationDeviceToken: 'push-token',
+      })
+    );
+    expect(connect).toHaveBeenCalledTimes(1);
+
+    await expect(client.clearStoredCredentials()).resolves.toBeUndefined();
+
+    expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+    expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
+    expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@push_token');
+    // Non-secret preferences stay in AsyncStorage.
+    expect(AsyncStorage.removeItem).not.toHaveBeenCalledWith('@push_when_active');
+
+    // The documented advanced logout flow can no longer silently reconnect
+    // with a supposedly logged-out account: nothing is left to load.
+    jest.clearAllMocks();
+    await expect(client.loginFromStoredConfig()).resolves.toBe(false);
+    expect(connect).not.toHaveBeenCalled();
+  });
 });

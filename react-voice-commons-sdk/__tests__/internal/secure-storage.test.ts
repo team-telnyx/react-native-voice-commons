@@ -5,6 +5,7 @@ import {
   SECURE_STORAGE_PASSWORD_KEY,
   SECURE_STORAGE_PUSH_TOKEN_KEY,
   SECURE_STORAGE_USERNAME_KEY,
+  clearSecureCredentialStorage,
   getSecureItem,
   loadStoredCredentials,
   migrateLegacyCredentialStorage,
@@ -142,6 +143,91 @@ describe('secure credential storage', () => {
 
       expect(EncryptedStorage.setItem).not.toHaveBeenCalled();
       expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('clearSecureCredentialStorage', () => {
+    it('removes every credential key from the encrypted store and AsyncStorage', async () => {
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, 'sip-password');
+      await setSecureItem(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY, 'credential-token');
+      await setSecureItem(SECURE_STORAGE_PUSH_TOKEN_KEY, 'push-token');
+
+      await expect(clearSecureCredentialStorage()).resolves.toBeUndefined();
+
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@credential_token');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledWith('@push_token');
+      expect(EncryptedStorage.removeItem).toHaveBeenCalledTimes(4);
+
+      for (const key of [
+        SECURE_STORAGE_USERNAME_KEY,
+        SECURE_STORAGE_PASSWORD_KEY,
+        SECURE_STORAGE_CREDENTIAL_TOKEN_KEY,
+        SECURE_STORAGE_PUSH_TOKEN_KEY,
+      ]) {
+        await expect(getSecureItem(key)).resolves.toBeNull();
+        expect(AsyncStorage.removeItem).toHaveBeenCalledWith(key);
+      }
+
+      await expect(loadStoredCredentials()).resolves.toEqual({
+        username: null,
+        password: null,
+        credentialToken: null,
+        pushToken: null,
+      });
+    });
+
+    it('still removes legacy plain copies when the backend is missing', async () => {
+      overrideSecureBackendForTesting(null);
+      (AsyncStorage.getItem as jest.Mock).mockImplementation(async (key: string) =>
+        key === SECURE_STORAGE_USERNAME_KEY ? 'plain-user' : null
+      );
+
+      await expect(clearSecureCredentialStorage()).resolves.toBeUndefined();
+
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@telnyx_username');
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@telnyx_password');
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@credential_token');
+      expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@push_token');
+      expect(EncryptedStorage.removeItem).not.toHaveBeenCalled();
+      await expect(loadStoredCredentials()).resolves.toMatchObject({ username: null });
+    });
+
+    it('deletes a failed secure key only once and still clears the plain copies', async () => {
+      await setSecureItem(SECURE_STORAGE_USERNAME_KEY, 'sip-user');
+      await setSecureItem(SECURE_STORAGE_PASSWORD_KEY, 'sip-password');
+
+      const failingBackend = {
+        getItem: jest.fn().mockResolvedValue(null),
+        setItem: jest.fn().mockResolvedValue(undefined),
+        removeItem: jest.fn(async (key: string) => {
+          if (key === SECURE_STORAGE_PASSWORD_KEY) {
+            throw new Error('keychain unavailable');
+          }
+        }),
+      };
+      overrideSecureBackendForTesting(failingBackend);
+
+      await expect(clearSecureCredentialStorage()).rejects.toThrow('keychain unavailable');
+
+      // The failing key was attempted once; the remaining secure keys were still attempted.
+      expect(failingBackend.removeItem).toHaveBeenCalledTimes(4);
+      expect(failingBackend.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_USERNAME_KEY);
+      expect(failingBackend.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_PASSWORD_KEY);
+      expect(failingBackend.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_CREDENTIAL_TOKEN_KEY);
+      expect(failingBackend.removeItem).toHaveBeenCalledWith(SECURE_STORAGE_PUSH_TOKEN_KEY);
+      // Every plain copy is cleared too, so migration cannot resurrect the
+      // values that were successfully deleted.
+      for (const key of [
+        SECURE_STORAGE_USERNAME_KEY,
+        SECURE_STORAGE_PASSWORD_KEY,
+        SECURE_STORAGE_CREDENTIAL_TOKEN_KEY,
+        SECURE_STORAGE_PUSH_TOKEN_KEY,
+      ]) {
+        expect(AsyncStorage.removeItem).toHaveBeenCalledWith(key);
+      }
     });
   });
 });

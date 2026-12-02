@@ -24,6 +24,7 @@ import {
   SECURE_STORAGE_PUSH_TOKEN_KEY,
   SECURE_STORAGE_USERNAME_KEY,
   loadStoredCredentials,
+  clearSecureCredentialStorage,
   removeSecureItem,
   setSecureItem,
 } from './internal/secure-storage';
@@ -391,6 +392,23 @@ export class TelnyxVoipClient {
     }
 
     await this._sessionManager.disconnect();
+  }
+
+  /**
+   * Clears the SIP credentials and tokens the SDK persists for automatic
+   * reconnection: the encrypted copies (iOS Keychain / Android
+   * EncryptedSharedPreferences) and any legacy plain-AsyncStorage copies.
+   *
+   * `logout()` only disconnects, so call this when implementing a full
+   * logout — otherwise `loginFromStoredConfig()` and the cold-start push
+   * path can still silently reconnect with the stored account. Non-secret
+   * preferences (trickle ICE, push-when-active, missed-call notifications,
+   * quality metrics, signaling environment, ICE servers) are intentionally
+   * kept.
+   */
+  async clearStoredCredentials(): Promise<void> {
+    this._throwIfDisposed();
+    await clearSecureCredentialStorage();
   }
 
   /**

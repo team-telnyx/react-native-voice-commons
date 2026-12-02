@@ -347,21 +347,18 @@ if (!success) {
 
 ### Manual Storage Management (Advanced Use Only)
 
-If you need to clear stored authentication data manually:
+If you need to clear stored authentication data manually (for example when implementing a "logout" feature that clears all stored data), call the `clearStoredCredentials()` method on the `TelnyxVoipClient`:
 
 ```tsx
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
-// Clear all Telnyx authentication data
-await AsyncStorage.multiRemove([
-  '@telnyx_username',
-  '@telnyx_password',
-  '@credential_token',
-  '@push_token',
-]);
+// Deletes the encrypted credential copies (iOS Keychain / Android
+// EncryptedSharedPreferences) plus any legacy plain-AsyncStorage copies of
+// the SIP username, SIP password, credential token and push token.
+await client.clearStoredCredentials();
 ```
 
-**Important**: This is typically not needed. The library manages authentication storage automatically. Only use this for advanced scenarios like implementing a "logout" feature that clears all stored data.
+Credentials no longer live in plain AsyncStorage, so removing those keys alone is not enough — `loginFromStoredConfig()` and the push-notification flow read the encrypted copies and would still reconnect with the stored account. `logout()` disconnects without touching stored credentials; call `clearStoredCredentials()` as well when the account should be forgotten.
+
+**Important**: This is typically not needed. The library manages authentication storage automatically.
 
 ### Native Integration
 
