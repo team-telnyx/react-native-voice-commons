@@ -35,7 +35,9 @@ object VoicePnManager {
      * Encrypted store for push tokens and pending push payloads.
      *
      * Uses EncryptedSharedPreferences with an AES256_GCM master key kept in the
-     * Android Keystore. Secret values are never persisted as plaintext: if the
+     * Android Keystore on API 23+ (on API 21–22 the AndroidX security-crypto
+     * library does not use AndroidKeyStore, so the protection there is not
+     * hardware-backed). Secret values are never persisted as plaintext: if the
      * secure store cannot be initialized, writes fail closed (logged and dropped
      * — the value is re-issued by the next token refresh or push) and reads fall
      * back to the legacy plaintext file so an already-stored value keeps working
@@ -127,8 +129,10 @@ object VoicePnManager {
                 secureValue
             } else {
                 val legacyValue = plainPrefs.getString(key, null) ?: return null
-                securePrefs.edit().putString(key, legacyValue).apply()
-                plainPrefs.edit().remove(key).apply()
+                // Migrate the legacy value into the encrypted store; the plaintext
+                // copy is removed only when that write is confirmed (commit()), so a
+                // failed migration keeps the value readable on the next access.
+                setSecureValue(context, key, legacyValue)
                 legacyValue
             }
         } catch (e: Exception) {
@@ -145,6 +149,7 @@ object VoicePnManager {
      * plaintext copy is removed so the encrypted value stays authoritative.
      */
     private fun setSecureValue(context: Context, key: String, value: String?): Boolean {
+        val persisted: Boolean
         try {
             val editor = getSecureSharedPreferences(context).edit()
             if (value != null) {
@@ -152,11 +157,18 @@ object VoicePnManager {
             } else {
                 editor.remove(key)
             }
-            editor.apply()
+            // commit() (not apply()) so the result reports whether the write actually
+            // persisted; apply() is asynchronous and never surfaces write failures.
+            persisted = editor.commit()
         } catch (e: Exception) {
             Log.e(TAG, "Secure storage unavailable; not storing '$key'", e)
             return false
         }
+        if (!persisted) {
+            Log.e(TAG, "Secure storage unavailable; not storing '$key' (commit failed)")
+            return false
+        }
+        // The encrypted write is confirmed; drop any legacy plaintext copy.
         getSharedPreferences(context).edit().remove(key).apply()
         return true
     }
