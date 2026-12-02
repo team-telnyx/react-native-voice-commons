@@ -10,6 +10,7 @@ import type RTCIceCandidateEvent from 'react-native-webrtc/lib/typescript/RTCIce
 import type { RTCSessionDescriptionInit } from 'react-native-webrtc/lib/typescript/RTCSessionDescription';
 import type RTCTrackEvent from 'react-native-webrtc/lib/typescript/RTCTrackEvent';
 import type { CallOptions } from './call-options';
+import { redactSensitiveFields } from './redact';
 import type { DeferredPromise } from './promise';
 import { createDeferredPromise } from './promise';
 import type { WebRTCReporter } from './webrtc-reporter';
@@ -151,7 +152,7 @@ export class Peer {
     if (!this.instance) {
       throw new Error('[Peer] Peer connection not created');
     }
-    log.debug('[Peer] Setting remote description', session);
+    log.debug('[Peer] Setting remote description', redactSensitiveFields(session));
     await this.instance.setRemoteDescription(new RTCSessionDescription(session));
     await this.flushPendingRemoteCandidates();
     return this;

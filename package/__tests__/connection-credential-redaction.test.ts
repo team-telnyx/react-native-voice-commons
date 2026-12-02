@@ -134,13 +134,31 @@ describe('Connection credential redaction', () => {
 
   it('redacts credentials from a raw message that fails to parse', () => {
     openSocket();
-    const rawFrame = `{"method":"login","params":{"passwd":"${PASSWORD}"},"id":"x"}`;
+    // A frame truncated before the closing quotes is not valid JSON: JSON.parse
+    // fails and the raw string itself reaches the error log. The redaction must
+    // scrub the unterminated credential value (regex closes at end of string).
+    const rawFrame = `{"method":"login","params":{"passwd":"${PASSWORD}`;
 
     messageCallbacks.forEach((callback) => callback(rawFrame));
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
     expect(text).not.toContain(PASSWORD);
+  });
+
+  it('redacts unterminated credential values that appear before other content', () => {
+    const rawString = `{"params":{"passwd":"${PASSWORD}`; // truncated frame
+    const closedString = `{"params":{"passwd":"${PASSWORD}","id":"x"}`; // well-formed value
+
+    const redactedRaw = redactSensitiveFields(rawString);
+    const redactedClosed = redactSensitiveFields(closedString);
+
+    expect(redactedRaw).not.toContain(PASSWORD);
+    expect(redactedRaw).toContain(`"passwd":"${REDACTED}`);
+    expect(redactedClosed).not.toContain(PASSWORD);
+    expect(redactedClosed).toContain(`"passwd":"${REDACTED}"`);
+    // The non-credential remainder survives in the closed case.
+    expect(redactedClosed).toContain('"id":"x"');
   });
 
   it('does not mutate the original outbound payload when redacting', () => {

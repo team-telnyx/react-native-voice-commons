@@ -13,6 +13,7 @@ import type { ClientOptions } from './client-options';
 import type { CallReportConfig } from './call-report-models';
 import { DEFAULT_CALL_REPORT_CONFIG } from './call-report-models';
 import { Connection } from './connection';
+import { redactSensitiveFields } from './redact';
 import { DEFAULT_SDK_IDENTITY, type SDKIdentity } from './env';
 import { KeepAliveHandler } from './keep-alive-handler';
 import { eventBus } from './legacy-event-bus';
@@ -1115,7 +1116,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   }
 
   private onSocketMessage = (msg: unknown) => {
-    log.debug('[TelnyxRTC] Processing socket message:', msg);
+    log.debug('[TelnyxRTC] Processing socket message:', redactSensitiveFields(msg));
 
     if (isByeEvent(msg)) {
       const reason = this.getCallTerminationReason(msg);
@@ -1448,7 +1449,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
   private handleCallAttach = async (msg: AttachEvent) => {
     log.debug('[TelnyxRTC] ====== HANDLING CALL ATTACH ======');
-    log.debug('[TelnyxRTC] Attach message:', msg);
+    log.debug('[TelnyxRTC] Attach message:', redactSensitiveFields(msg));
 
     if (!this.connection) {
       log.error('[TelnyxRTC] No connection exists for attach.');
@@ -1532,7 +1533,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
   private handleMediaEvent = (msg: MediaEvent) => {
     log.debug('[TelnyxRTC] ====== HANDLING MEDIA EVENT ======');
-    log.debug('[TelnyxRTC] Media message:', msg);
+    log.debug('[TelnyxRTC] Media message:', redactSensitiveFields(msg));
 
     const callID = msg.params.callID;
     const sdp = msg.params.sdp;
@@ -1583,7 +1584,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
   private handleCallAnswer = (msg: AnswerEvent) => {
     log.debug('[TelnyxRTC] ====== HANDLING CALL ANSWER ======');
-    log.debug('[TelnyxRTC] Answer message:', msg);
+    log.debug('[TelnyxRTC] Answer message:', redactSensitiveFields(msg));
 
     const callID = msg.params.callID;
     const sdp = msg.params.sdp;
