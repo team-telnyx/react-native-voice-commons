@@ -15,6 +15,13 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 // "PASSWD") gets the same protection.
 const RAW_JSON_CREDENTIAL_RE =
   /("(?:passwd|login_token|ice-pwd|ice-ufrag)"\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
+// Trickle ICE candidates carry the same username fragment as a space-delimited
+// `ufrag <value>` attribute inside the candidate string (the SDP path renders
+// it as `a=ice-ufrag:`), so the scrubber masks the value wherever a
+// `ufrag <value>` pair appears; the value ends at whitespace or a closing
+// quote. The word boundary keeps `ice-ufrag:` (already redacted above) and
+// longer tokens like `myufragvalue` from matching.
+const CANDIDATE_UFRAG_RE = /\bufrag[ \t]+([^\s"]+)/gi;
 
 // Locates the prototype level whose own `toJSON` property is the hook that
 // JSON.stringify would resolve on `obj`: own properties at each level shadow
@@ -61,7 +68,8 @@ export const redactSensitiveFields = (value: unknown): unknown => {
     if (typeof current === 'string') {
       return current
         .replace(SDP_CREDENTIAL_RE, `$1${REDACTED_VALUE}`)
-        .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`);
+        .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`)
+        .replace(CANDIDATE_UFRAG_RE, `ufrag ${REDACTED_VALUE}`);
     }
     if (Array.isArray(current)) {
       return current.map(walk);

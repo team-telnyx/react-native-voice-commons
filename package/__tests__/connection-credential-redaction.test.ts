@@ -139,6 +139,65 @@ describe('Connection credential redaction', () => {
     expect(socketMessage.mock.calls[0][0].result.sdp).toBe(sdp);
   });
 
+  // Codex P2 4775069424: trickle ICE candidates carry the username fragment
+  // as a space-delimited `ufrag <value>` attribute rather than
+  // `a=ice-ufrag:<value>` (the trickle-candidate tests use this format), so
+  // the string scrubber must mask the attribute too — otherwise a candidate
+  // event reaches the debug logs with a live ICE username fragment.
+  it('redacts the ufrag attribute from trickle candidate strings', () => {
+    const hostCandidate =
+      'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host generation 0 ufrag 8hhietopsecretufrag network-id 3';
+    const srflxCandidate =
+      'candidate:2 1 UDP 1686052607 203.0.113.1 54000 typ srflx raddr 10.0.0.1 rport 54000 generation 0 ufrag xyz';
+
+    const redacted = redactSensitiveFields({
+      method: 'telnyx_rtc.candidate',
+      params: { candidate: hostCandidate, sdpMid: '0', sdpMLineIndex: 0 },
+      otherCandidates: [srflxCandidate],
+    }) as { params: { candidate: string }; otherCandidates: string[] };
+
+    expect(redacted.params.candidate).toContain(`ufrag ${REDACTED}`);
+    expect(redacted.params.candidate).not.toContain('8hhietopsecretufrag');
+    // The non-credential candidate fields survive.
+    expect(redacted.params.candidate).toContain(
+      'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host generation 0'
+    );
+    expect(redacted.otherCandidates[0]).toContain(`ufrag ${REDACTED}`);
+    expect(redacted.otherCandidates[0]).not.toContain('xyz');
+  });
+
+  it('leaves the SDP ice-ufrag form untouched by the candidate rule', () => {
+    const mixed = `a=ice-ufrag:${ICE_UFRAG}\r\na=candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host ufrag xyz`;
+    const redacted = redactSensitiveFields(mixed) as string;
+
+    // The SDP form is redacted by the SDP rule, preserving its shape.
+    expect(redacted).toContain(`a=ice-ufrag:${REDACTED}`);
+    // The candidate attribute on the candidate line is masked by the new rule.
+    expect(redacted).toContain(`ufrag ${REDACTED}`);
+    expect(redacted).not.toContain(ICE_UFRAG);
+    expect(redacted).not.toContain('xyz');
+  });
+
+  it('redacts the ufrag attribute from an inbound trickle candidate event', () => {
+    openSocket();
+
+    receive({
+      id: 'evt-1',
+      method: 'telnyx_rtc.candidate',
+      params: {
+        callID: 'candidate-call-1',
+        candidate:
+          'candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host generation 0 ufrag 8hhietopsecretufrag',
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+      },
+    });
+
+    const text = loggedText();
+    expect(text).toContain(`ufrag ${REDACTED}`);
+    expect(text).not.toContain('8hhietopsecretufrag');
+  });
+
   it('redacts credential keys regardless of case in raw frames', () => {
     // The structured-object path normalizes keys with toLowerCase(), so the
     // raw fallback must match case-insensitively too: a truncated frame whose
