@@ -485,6 +485,86 @@ describe('Connection credential redaction', () => {
     expect(redactedInvalid).toBe(invalidEscape);
   });
 
+  it('redacts object- and array-valued credentials in raw frames', () => {
+    // The structured-object path masks a sensitive key whatever the value
+    // type, but the raw bare fallback deliberately excluded object/array
+    // openers so a truncated container never broke its own structure — so a
+    // malformed frame pairing a sensitive key with a container
+    // (`{"passwd":{"value":"hunter2"` or `{"login_token":["secret"`) left
+    // the enclosed credential text in the parse-failure and received-message
+    // logs. The container pass consumes the whole container value — through
+    // the matching close delimiter, or end of string when it never closes.
+    const objectTruncated = `{"passwd":{"value":"${PASSWORD}`; // frame cut mid-container
+    const arrayTruncated = `{"login_token":["${LOGIN_TOKEN}"`; // frame cut mid-container
+    const objectClosed = `{"passwd":{"value":"${PASSWORD}"},"id":"x"}`; // container closes, rest intact
+    const arrayClosed = `{"login_token":["${LOGIN_TOKEN}"],"id":"x"}`;
+
+    const redactedObjectTruncated = redactSensitiveFields(objectTruncated);
+    const redactedArrayTruncated = redactSensitiveFields(arrayTruncated);
+    const redactedObjectClosed = redactSensitiveFields(objectClosed);
+    const redactedArrayClosed = redactSensitiveFields(arrayClosed);
+
+    expect(redactedObjectTruncated).not.toContain(PASSWORD);
+    expect(redactedObjectTruncated).toBe(`{"passwd":${REDACTED}`);
+    expect(redactedArrayTruncated).not.toContain(LOGIN_TOKEN);
+    expect(redactedArrayTruncated).toBe(`{"login_token":${REDACTED}`);
+    expect(redactedObjectClosed).not.toContain(PASSWORD);
+    expect(redactedObjectClosed).toBe(`{"passwd":${REDACTED},"id":"x"}`);
+    expect(redactedArrayClosed).not.toContain(LOGIN_TOKEN);
+    expect(redactedArrayClosed).toBe(`{"login_token":${REDACTED},"id":"x"}`);
+  });
+
+  it('redacts nested container credentials while preserving the remainder', () => {
+    // A container may nest further containers (and strings with escapes)
+    // before it closes: the scan follows nesting depth, so only the whole
+    // container behind the sensitive key is consumed and the
+    // non-credential remainder of the frame survives.
+    const nested = `{"passwd":{"inner":{"deep":"${PASSWORD}"}},"id":"x"}`;
+    const mixedArray = `{"passwd":["a",{"inner":"${PASSWORD}"}],"id":"x"}`;
+    const neighbor = `{"id":"x","passwd":{"a":1},"z":2}`;
+
+    expect(redactSensitiveFields(nested)).toBe(`{"passwd":${REDACTED},"id":"x"}`);
+    expect(redactSensitiveFields(mixedArray)).toBe(`{"passwd":${REDACTED},"id":"x"}`);
+    expect(redactSensitiveFields(neighbor)).toBe(`{"id":"x","passwd":${REDACTED},"z":2}`);
+  });
+
+  it('redacts container-valued credentials whose key is JSON-escaped', () => {
+    // The container pass covers escaped key spellings too: the key token is
+    // decoded like the escaped-key pass above, so `pass\u0077d` + an
+    // object value redacts the same way the literal spelling does.
+    const truncated = `{"params":{"pass\\u0077d":{"value":"${PASSWORD}`;
+    const closed = `{"pass\\u0077d":{"value":"${PASSWORD}"},"id":"x"}`;
+
+    const redactedTruncated = redactSensitiveFields(truncated);
+    const redactedClosed = redactSensitiveFields(closed);
+
+    expect(redactedTruncated).not.toContain(PASSWORD);
+    expect(redactedTruncated).toBe(`{"params":{"pass\\u0077d":${REDACTED}`);
+    expect(redactedClosed).not.toContain(PASSWORD);
+    expect(redactedClosed).toBe(`{"pass\\u0077d":${REDACTED},"id":"x"}`);
+  });
+
+  it('leaves containers behind non-sensitive keys untouched', () => {
+    // Only keys decoding to a sensitive name consume their container;
+    // anything else keeps its raw text (fail-closed, never corrupted).
+    const frame = `{"msg":{"value":"${PASSWORD}"}}`;
+    expect(redactSensitiveFields(frame)).toBe(frame);
+  });
+
+  it('redacts container-valued credentials from the parse-failure log', () => {
+    openSocket();
+    // The frame is truncated (malformed) so JSON.parse fails and the raw
+    // text — carrying the object-valued credential — reaches the error log
+    // through safeParseMessage, exactly like the primitive-valued frames.
+    const rawFrame = `{"method":"login","params":{"passwd":{"value":"${PASSWORD}`;
+
+    messageCallbacks.forEach((callback) => callback(rawFrame));
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(PASSWORD);
+  });
+
   it('consumes malformed primitive credentials in full through the next delimiter', () => {
     // A primitive credential with a non-JSON suffix used to stop redaction
     // at the well-formed primitive prefix: a frame like
@@ -576,11 +656,13 @@ describe('Connection credential redaction', () => {
     expect(redactedEscaped).toBe(`{"params":{"pass\\u0077d":${REDACTED},"x":`);
     // Quoted values stay on the quoted pass (already redacted there).
     expect(redactedQuoted).toBe(`{"params":{"passwd":"${REDACTED}","id":"x"}}`);
-    // Object and array values keep their structure (the structured path
-    // masks them when the frame parses; the raw matcher never touches
-    // their openers).
-    expect(redactedObject).toBe(objectValue);
-    expect(redactedArray).toBe(arrayValue);
+    // Object and array values behind a sensitive key are consumed in full
+    // by the container pass: the structured path masks them whatever the
+    // value type, so the raw fallback must fail closed the same way (the
+    // closed array consumes only through its matching close delimiter and
+    // the frame remainder survives).
+    expect(redactedObject).toBe(`{\"params\":{\"passwd\":${REDACTED}`);
+    expect(redactedArray).toBe(`{\"params\":{\"passwd\":${REDACTED},\"id\":2}}`);
   });
 
   it('keeps bare non-primitive credentials out of the parse-failure log', () => {

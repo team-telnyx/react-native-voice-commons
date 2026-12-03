@@ -31,8 +31,10 @@ const RAW_JSON_CREDENTIAL_RE =
 // text reaches the log line unchanged: the raw matcher must therefore
 // redact bare values too. The value token starts at any character except
 // a quote (quoted values belong to the quoted matcher above), an object or
-// array open (object and array values are not credentials and their
-// structure must survive), or a structural delimiter (`,`, `}`, `]` — a
+// array open (container values belong to the dedicated nesting-aware pass
+// below: a regex cannot count nesting, so the bare run must never
+// truncate a container mid-structure), or a structural delimiter (`,`,
+// `}`, `]` — a
 // bare value cannot start there), and runs through the next structural
 // delimiter (`,`, `}`, `]`) or end of string: a well-formed primitive
 // (`123`, `true`) stops at the delimiter as before, while any other bare
@@ -60,8 +62,9 @@ const RAW_JSON_ESCAPED_KEY_RE =
 // a JSON-escaped sensitive key with a bare value
 // (`{"pass\u0077d":secret,"x":`) slipped both passes — the plain bare
 // matcher only knows literal key spellings. This pass decodes the key and
-// redacts the same token the plain bare matcher redacts: the value starts
-// at any character except a quote, an object/array open, or a structural
+// the same token the plain bare matcher redacts: the value starts
+// at any character except a quote, an object/array open (container values
+// belong to the dedicated container pass below), or a structural
 // delimiter, and runs through the next structural delimiter (`,`, `}`, `]`)
 // or end of string, so a malformed bare token (`secret`, `123abc`,
 // `falseSecret`) is consumed with the credential instead of surviving the
@@ -124,6 +127,94 @@ const replaceEscapedCredentialBare = (
     return match;
   }
   return `"${keyToken}"${keyWithSeparator}${REDACTED_VALUE}`;
+};
+// Container values behind a sensitive key: the structured-object path masks
+// a sensitive key whatever the value type, so a malformed frame pairing a
+// sensitive key with an object or array (`{"passwd":{"value":"hunter2"` or
+// `{"login_token":["secret"`) must not leave the enclosed credential text
+// in the raw fallback either. A regex cannot count nesting, so this pass
+// runs as a scan: it locates quoted keys whose value opens a container and
+// replaces the whole container value — through the matching close
+// delimiter, or end of string when it never closes — with the redaction
+// marker. Both literal and JSON-escaped key spellings are covered: the key
+// token is decoded when it carries an escape, mirroring the escaped-key
+// pass above.
+const findContainerEnd = (text: string, start: number): number => {
+  const stack: string[] = [text[start] === '{' ? '}' : ']'];
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '{') {
+      stack.push('}');
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      stack.push(']');
+      i += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      if (stack.length > 0 && ch === stack[stack.length - 1]) {
+        stack.pop();
+        if (stack.length === 0) {
+          return i + 1;
+        }
+      }
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return text.length;
+};
+
+// Consumes container-valued credentials: every quoted sensitive key whose
+// value opens a container has the whole container replaced with the
+// redaction marker. Key tokens are matched case-insensitively (the
+// structured-object path normalizes with toLowerCase()); a token carrying
+// an escape is decoded first, and an invalid escape decodes to nothing —
+// the container is left intact (fail-closed, never corrupted). Matches
+// inside an already-consumed container are skipped: their region is gone.
+const scrubRawContainerCredentials = (text: string): string => {
+  const containerKeyRe = /"((?:\\.|[^"\\])*)"\s*:\s*(?=[{[])/g;
+  let result = '';
+  let last = 0;
+  let match = containerKeyRe.exec(text);
+  while (match !== null) {
+    const decoded = match[1].includes('\\')
+      ? decodeJsonKeyToken(match[1])
+      : match[1];
+    if (
+      match.index >= last &&
+      decoded !== null &&
+      SENSITIVE_FIELDS.has(decoded.toLowerCase())
+    ) {
+      const containerEnd = findContainerEnd(
+        text,
+        match.index + match[0].length
+      );
+      result += text.slice(last, match.index) + match[0] + REDACTED_VALUE;
+      last = containerEnd;
+    }
+    match = containerKeyRe.exec(text);
+  }
+  return last === 0 ? text : result + text.slice(last);
 };
 // Trickle ICE candidates carry the same username fragment as a space-delimited
 // `ufrag <value>` attribute inside the candidate string (the SDP path renders
@@ -190,6 +281,10 @@ export const redactSensitiveFields = (value: unknown): unknown => {
         .replace(SDP_CREDENTIAL_RE, `$1${REDACTED_VALUE}`)
         .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`)
         .replace(RAW_JSON_BARE_CREDENTIAL_RE, `$1${REDACTED_VALUE}`);
+      // Container values behind sensitive keys are consumed by the
+      // nesting-aware scan below: a regex cannot count nesting, so the
+      // pass runs after the regex matchers rather than inside them.
+      scrubbed = scrubRawContainerCredentials(scrubbed);
       // Escape sequences can only exist where a backslash exists; strings
       // without one are fully covered by the plain matchers above.
       if (current.includes('\\')) {
