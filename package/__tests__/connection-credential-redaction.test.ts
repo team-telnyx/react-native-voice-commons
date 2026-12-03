@@ -27,6 +27,7 @@ const LOGIN_TOKEN = 'login-token-abc123def456';
 const ICE_PWD = 'asbdclpr0topsecreticepwd';
 const ICE_UFRAG = '8hhietopsecretufrag';
 const NUMERIC_PASSWORD = '987654321';
+const BARE_PASSWORD = 'secret';
 const SDP = [
   'v=0',
   'o=- 1753331097 1753331099 IN IP4 185.246.41.194',
@@ -544,6 +545,56 @@ describe('Connection credential redaction', () => {
     const text = loggedText();
     expect(text).toContain(REDACTED);
     expect(text).not.toContain(NUMERIC_PASSWORD);
+  });
+
+  it('redacts bare credentials that do not begin like a primitive', () => {
+    // A bare credential value whose first character is outside the primitive
+    // set (`secret` does not begin with a digit, `-`, or the t/f/n that
+    // start true/false/null) used to slip the bare-value pass: the malformed
+    // frame never parses, so the raw text — carrying the credential —
+    // reached the parse-failure log. The pass now consumes any non-quoted,
+    // non-structural value through the next structural delimiter or end of
+    // string, for both literal and JSON-escaped sensitive keys.
+    const truncated = `{"params":{"passwd":${BARE_PASSWORD},"x":`;
+    const closed = `{"params":{"passwd":${BARE_PASSWORD},"id":"keep-me"}}`;
+    const escapedKey = `{"params":{"pass\\u0077d":${BARE_PASSWORD},"x":`;
+    const quotedValue = `{"params":{"passwd":"${PASSWORD}","id":"x"}}`;
+    const objectValue = `{"params":{"passwd":{"a":1,"x":`;
+    const arrayValue = `{"params":{"passwd":[1,2],"id":2}}`;
+
+    const redactedTruncated = redactSensitiveFields(truncated);
+    const redactedClosed = redactSensitiveFields(closed);
+    const redactedEscaped = redactSensitiveFields(escapedKey);
+    const redactedQuoted = redactSensitiveFields(quotedValue);
+    const redactedObject = redactSensitiveFields(objectValue);
+    const redactedArray = redactSensitiveFields(arrayValue);
+
+    // Bare tokens are consumed in full; the frame remainder survives.
+    expect(redactedTruncated).toBe(`{"params":{"passwd":${REDACTED},"x":`);
+    expect(redactedClosed).toBe(`{"params":{"passwd":${REDACTED},"id":"keep-me"}}`);
+    // The escaped-key sibling masks the same way.
+    expect(redactedEscaped).toBe(`{"params":{"pass\\u0077d":${REDACTED},"x":`);
+    // Quoted values stay on the quoted pass (already redacted there).
+    expect(redactedQuoted).toBe(`{"params":{"passwd":"${REDACTED}","id":"x"}}`);
+    // Object and array values keep their structure (the structured path
+    // masks them when the frame parses; the raw matcher never touches
+    // their openers).
+    expect(redactedObject).toBe(objectValue);
+    expect(redactedArray).toBe(arrayValue);
+  });
+
+  it('keeps bare non-primitive credentials out of the parse-failure log', () => {
+    openSocket();
+    // The frame is malformed (`secret` is not a JSON token) so JSON.parse
+    // fails and the raw text — bare sensitive key + non-primitive bare
+    // credential — reaches the error log through safeParseMessage.
+    const rawFrame = `{"method":"login","params":{"passwd":${BARE_PASSWORD},"x":`;
+
+    messageCallbacks.forEach((callback) => callback(rawFrame));
+
+    const text = loggedText();
+    expect(text).toContain(REDACTED);
+    expect(text).not.toContain(BARE_PASSWORD);
   });
 
   it('does not mutate the original outbound payload when redacting', () => {

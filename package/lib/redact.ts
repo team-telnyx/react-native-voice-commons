@@ -24,24 +24,25 @@ const SDP_CREDENTIAL_RE = /(ice-(?:pwd|ufrag):)[^\r\n"]+/gi;
 // "PASSWD") gets the same protection.
 const RAW_JSON_CREDENTIAL_RE =
   /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
-// Bare JSON primitive literals (number / bool / null) after a sensitive key:
-// the structured-object path masks a sensitive key whatever the value type,
-// but only when the frame parses. A JavaScript caller can supply a numeric
-// SIP password despite the TypeScript annotation, and a frame truncated
-// mid-value never parses, so its raw text reaches the log line unchanged —
-// the raw matcher must therefore redact bare primitive literals too. The
-// value token runs from the first character that can begin a primitive
-// (digit, minus sign, or the t/f/n that start true/false/null) through the
-// next structural delimiter (`,`, `}`, `]`) or end of string: a well-formed
-// primitive (`123`, `true`) stops at the delimiter as before, while a
-// malformed token (`123abc`, `falseSecret`) consumes its non-JSON suffix
-// too, so no credential fragment survives the parse-failure log. The run
-// never crosses a structural delimiter, so the rest of the frame stays
-// intact, and the leading-character set (no quote, brace, or bracket) keeps
-// it disjoint from quoted and object/array values. Runs after the quoted
-// matcher so an already-redacted string value never re-matches.
-const RAW_JSON_PRIMITIVE_CREDENTIAL_RE =
-  /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*)([-\dtfn][^,}\]]*)/gi;
+// Bare (unquoted) values after a sensitive key: the structured-object path
+// masks a sensitive key whatever the value type, but only when the frame
+// parses. A frame whose value is truncated — or whose bare value is not a
+// valid JSON token (`{"passwd":secret,"x":`) — never parses, so its raw
+// text reaches the log line unchanged: the raw matcher must therefore
+// redact bare values too. The value token starts at any character except
+// a quote (quoted values belong to the quoted matcher above), an object or
+// array open (object and array values are not credentials and their
+// structure must survive), or a structural delimiter (`,`, `}`, `]` — a
+// bare value cannot start there), and runs through the next structural
+// delimiter (`,`, `}`, `]`) or end of string: a well-formed primitive
+// (`123`, `true`) stops at the delimiter as before, while any other bare
+// token (`secret`, `123abc`, `falseSecret`) is consumed in full, so no
+// credential fragment survives the parse-failure log. The run never
+// crosses a structural delimiter, so the rest of the frame stays intact.
+// Runs after the quoted matcher so an already-redacted string value never
+// re-matches.
+const RAW_JSON_BARE_CREDENTIAL_RE =
+  /("(?:passwd|login_token|ice-pwd|ice-ufrag|usernameFragment)"\s*:\s*)([^",{}\[\]][^,}\]]*)/gi;
 // A raw frame may also carry a sensitive key written with legal JSON
 // escapes (`pass\u0077d` decodes to `passwd`). When such a frame is
 // malformed elsewhere — or its raw text reaches a log line before parsing —
@@ -54,21 +55,20 @@ const RAW_JSON_PRIMITIVE_CREDENTIAL_RE =
 // one, so every escape-free spelling stays on the plain matcher.
 const RAW_JSON_ESCAPED_KEY_RE =
   /"((?:\\.|[^"\\])*)"(\s*:\s*")((?:\\.|[^"\\])*)("?)/gi;
-// Primitive values behind escaped keys: the escaped-key fallback above
-// requires the value to open with a quote, so a malformed frame pairing a
-// JSON-escaped sensitive key with a bare primitive
-// (`{"pass\u0077d":987654321,"x":`) slipped both passes — the plain
-// primitive matcher only knows literal key spellings. This pass decodes the
-// key and redacts the same token the plain primitive matcher redacts: the
-// value runs from the first character that can begin a primitive (digit,
-// minus sign, or the t/f/n that start true/false/null) through the next
-// structural delimiter (`,`, `}`, `]`) or end of string, so a malformed
-// suffix (`123abc`, `falseSecret`) is consumed with the credential instead
-// of surviving the parse-failure log. It
-// never matches a quoted value, so it stays disjoint from the quoted
-// escaped-key pass and from every plain matcher above.
-const RAW_JSON_ESCAPED_KEY_PRIMITIVE_RE =
-  /"((?:\\.|[^"\\])*)"(\s*:\s*)([-\dtfn][^,}\]]*)/gi;
+// Bare values behind escaped keys: the escaped-key fallback above
+// requires the value to open with a quote, so a malformed frame pairing
+// a JSON-escaped sensitive key with a bare value
+// (`{"pass\u0077d":secret,"x":`) slipped both passes — the plain bare
+// matcher only knows literal key spellings. This pass decodes the key and
+// redacts the same token the plain bare matcher redacts: the value starts
+// at any character except a quote, an object/array open, or a structural
+// delimiter, and runs through the next structural delimiter (`,`, `}`, `]`)
+// or end of string, so a malformed bare token (`secret`, `123abc`,
+// `falseSecret`) is consumed with the credential instead of surviving the
+// parse-failure log. It never matches a quoted value, so it stays disjoint
+// from the quoted escaped-key pass and from every plain matcher above.
+const RAW_JSON_ESCAPED_KEY_BARE_RE =
+  /"((?:\\.|[^"\\])*)"(\s*:\s*)([^",{}\[\]][^,}\]]*)/gi;
 // A key token decodes to a sensitive name only if it is at most six source
 // characters per decoded character (`\uXXXX`); the longest sensitive name is
 // `usernamefragment` (16 chars), so a token longer than 6 * 16 can never
@@ -111,10 +111,10 @@ const replaceEscapedCredentialPair = (
   }
   return `"${keyToken}"${keyWithSeparator}${REDACTED_VALUE}${closingQuote}`;
 };
-// Replacer for the escaped-key primitive pass: decode the key and redact
-// the primitive only when the decoded name is sensitive; otherwise hand the
-// matched text back unchanged (fail-closed, never corrupted).
-const replaceEscapedCredentialPrimitive = (
+// Replacer for the escaped-key bare pass: decode the key and redact
+// the bare value only when the decoded name is sensitive; otherwise hand
+// the matched text back unchanged (fail-closed, never corrupted).
+const replaceEscapedCredentialBare = (
   match: string,
   keyToken: string,
   keyWithSeparator: string
@@ -189,14 +189,14 @@ export const redactSensitiveFields = (value: unknown): unknown => {
       let scrubbed = current
         .replace(SDP_CREDENTIAL_RE, `$1${REDACTED_VALUE}`)
         .replace(RAW_JSON_CREDENTIAL_RE, `$1${REDACTED_VALUE}$3`)
-        .replace(RAW_JSON_PRIMITIVE_CREDENTIAL_RE, `$1${REDACTED_VALUE}`);
+        .replace(RAW_JSON_BARE_CREDENTIAL_RE, `$1${REDACTED_VALUE}`);
       // Escape sequences can only exist where a backslash exists; strings
       // without one are fully covered by the plain matchers above.
       if (current.includes('\\')) {
         scrubbed = scrubbed.replace(RAW_JSON_ESCAPED_KEY_RE, replaceEscapedCredentialPair);
         scrubbed = scrubbed.replace(
-          RAW_JSON_ESCAPED_KEY_PRIMITIVE_RE,
-          replaceEscapedCredentialPrimitive
+          RAW_JSON_ESCAPED_KEY_BARE_RE,
+          replaceEscapedCredentialBare
         );
       }
       return scrubbed.replace(CANDIDATE_UFRAG_RE, `ufrag ${REDACTED_VALUE}`);
