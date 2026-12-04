@@ -6,6 +6,11 @@ import type { DeferredPromise } from './promise';
 import log from 'loglevel';
 import { updateVoiceSDKId, VOICE_SDK_ID } from './global';
 import { createSignalingSocket, type SignalingSocket } from './signaling-socket';
+import { redactSensitiveFields } from './redact';
+
+// Re-exported for backwards compatibility with in-package importers that
+// reference the redaction helper off the connection module.
+export { redactSensitiveFields };
 
 type ConnectionEvents = {
   'telnyx.socket.open': () => void;
@@ -125,7 +130,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       }
 
       const parsedMessage = this.safeParseMessage(message);
-      log.debug('Received message:', parsedMessage);
+      log.debug('Received message:', redactSensitiveFields(parsedMessage));
       const now = Date.now();
       this._lastActivityAt = now;
       // Inbound leg only: client-initiated sends never refresh this.
@@ -176,9 +181,28 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       return;
     }
 
+    // The log copy must never gate delivery, and it must never read the
+    // original's accessors: redactSensitiveFields walks enumerable own
+    // properties, so redacting `msg` directly would evaluate every stateful
+    // getter BEFORE `JSON.stringify` reads it — a second read can throw
+    // inside `JSON.stringify` (dropping a previously successful send) or
+    // return an incrementing value (changing the transmitted payload), even
+    // when debug logging is disabled. Serialize the original exactly once
+    // and derive the redacted copy from the parsed wire: plain data with no
+    // getters or hooks left to run. A redaction failure still fails closed
+    // to the marker and never silently drops the message, and the
+    // un-redactable original must never reach the log either.
     try {
-      log.debug('Sending message to gateway', msg);
-      this.socket.send(JSON.stringify(msg));
+      const wire = JSON.stringify(msg);
+      let logCopy: unknown = '[REDACTED]';
+      try {
+        logCopy = redactSensitiveFields(JSON.parse(wire));
+      } catch (error) {
+        log.debug('Sending message to gateway (redaction failed)');
+      }
+
+      log.debug('Sending message to gateway', logCopy);
+      this.socket.send(wire);
       // Only stamp activity AFTER a successful send so a throwing/queued
       // send doesn't make a dead socket look fresh to isFresh() callers.
       this._lastActivityAt = Date.now();
@@ -327,7 +351,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     try {
       return JSON.parse(msg);
     } catch (error) {
-      log.error('Failed to parse message:', msg, error);
+      // The parser error's own message can embed a slice of the original
+      // input (V8 formats it as `Unexpected token 'u', "..." is not valid
+      // JSON`), so the raw error object must never reach the logger: even
+      // though `msg` is redacted here, the error's message would carry the
+      // credential. The error name is safe metadata and is enough to
+      // classify the failure.
+      log.error(
+        'Failed to parse message:',
+        redactSensitiveFields(msg),
+        error instanceof Error ? error.name : 'non-error thrown'
+      );
       return msg;
     }
   };
