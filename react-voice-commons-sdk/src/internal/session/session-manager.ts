@@ -7,6 +7,7 @@ import {
   SIGNALING_ENVIRONMENT_STORAGE_KEY,
   resolveStoredEnvironment,
 } from '../signaling-environment';
+import { loadStoredCredentials } from '../secure-storage';
 import { TelnyxConnectionState } from '../../models/connection-state';
 import {
   Config,
@@ -21,6 +22,16 @@ const USE_TRICKLE_ICE_STORAGE_KEY = '@use_trickle_ice';
 const PUSH_WHEN_ACTIVE_STORAGE_KEY = '@push_when_active';
 const MISSED_CALL_NOTIFICATIONS_STORAGE_KEY = '@enable_missed_call_notifications';
 const QUALITY_METRICS_STORAGE_KEY = '@enable_quality_metrics';
+
+// Release debug console logging: dev builds only, so release builds log nothing
+// sensitive (VSDK-1316). `__DEV__` is a React Native global that is absent in
+// plain Node (tests), hence the typeof guard.
+const RELEASE_DEBUG_ENABLED = typeof __DEV__ !== 'undefined' && __DEV__;
+const debugLog = (...args: unknown[]): void => {
+  if (RELEASE_DEBUG_ENABLED) {
+    console.log(...args);
+  }
+};
 
 export interface SessionManagerOptions {
   /** Environment used when a config or stored restore does not specify one */
@@ -193,7 +204,7 @@ export class SessionManager {
       return;
     }
 
-    console.log(
+    debugLog(
       'SessionManager: RELEASE DEBUG - Processing push notification, payload:',
       JSON.stringify(payload)
     );
@@ -240,18 +251,21 @@ export class SessionManager {
     // If we don't have a config yet but we're processing a push notification,
     // attempt to load stored config first (for terminated app startup)
     if (!this._currentConfig && !this._telnyxClient) {
-      console.log(
+      debugLog(
         'SessionManager: RELEASE DEBUG - No config available, attempting to load from stored config for push notification'
       );
 
       try {
-        // Try to retrieve stored credentials and token from AsyncStorage
+        // Retrieve stored credentials and token from secure storage, migrating
+        // any legacy plain-AsyncStorage copies out of the plain store
         const AsyncStorage = require('@react-native-async-storage/async-storage').default;
 
-        const storedUsername = await AsyncStorage.getItem('@telnyx_username');
-        const storedPassword = await AsyncStorage.getItem('@telnyx_password');
-        const storedCredentialToken = await AsyncStorage.getItem('@credential_token');
-        const storedPushToken = await AsyncStorage.getItem('@push_token');
+        const {
+          username: storedUsername,
+          password: storedPassword,
+          credentialToken: storedCredentialToken,
+          pushToken: storedPushToken,
+        } = await loadStoredCredentials();
         const storedUseTrickleIce = await AsyncStorage.getItem(USE_TRICKLE_ICE_STORAGE_KEY);
         const storedPushWhenActive = await AsyncStorage.getItem(PUSH_WHEN_ACTIVE_STORAGE_KEY);
         const storedMissedCallNotifications = await AsyncStorage.getItem(
@@ -273,7 +287,7 @@ export class SessionManager {
 
         // Check if we have credential-based authentication data
         if (storedUsername && storedPassword) {
-          console.log('SessionManager: RELEASE DEBUG - Found stored credentials, creating config');
+          debugLog('SessionManager: RELEASE DEBUG - Found stored credentials, creating config');
           const { createCredentialConfig } = require('../../models/config');
           this._currentConfig = createCredentialConfig(storedUsername, storedPassword, {
             pushNotificationDeviceToken: storedPushToken,
@@ -287,7 +301,7 @@ export class SessionManager {
         }
         // Check if we have token-based authentication data
         else if (storedCredentialToken) {
-          console.log('SessionManager: RELEASE DEBUG - Found stored token, creating config');
+          debugLog('SessionManager: RELEASE DEBUG - Found stored token, creating config');
           const { createTokenConfig } = require('../../models/config');
           this._currentConfig = createTokenConfig(storedCredentialToken, {
             pushNotificationDeviceToken: storedPushToken,
@@ -301,11 +315,11 @@ export class SessionManager {
         }
 
         if (this._currentConfig) {
-          console.log(
+          debugLog(
             'SessionManager: RELEASE DEBUG - Successfully loaded stored config for push notification'
           );
         } else {
-          console.log('SessionManager: RELEASE DEBUG - No stored authentication data found');
+          debugLog('SessionManager: RELEASE DEBUG - No stored authentication data found');
         }
       } catch (error) {
         console.warn('SessionManager: Failed to load stored config for push notification:', error);
@@ -318,14 +332,14 @@ export class SessionManager {
 
     // If we already have a client, process the push notification immediately
     if (this._telnyxClient) {
-      console.log(
+      debugLog(
         'SessionManager: RELEASE DEBUG - Client available, processing push notification immediately'
       );
 
       // Use type assertion to access the processVoIPNotification method
       // This method sets the isCallFromPush flag which is needed for proper push handling
       if (typeof (this._telnyxClient as any).processVoIPNotification === 'function') {
-        console.log(
+        debugLog(
           'SessionManager: RELEASE DEBUG - Calling processVoIPNotification with payload:',
           JSON.stringify(payload)
         );
@@ -334,7 +348,7 @@ export class SessionManager {
         const actualPayload = this._extractPushPayload(payload);
 
         (this._telnyxClient as any).processVoIPNotification(actualPayload);
-        console.log('SessionManager: RELEASE DEBUG - Called processVoIPNotification successfully');
+        debugLog('SessionManager: RELEASE DEBUG - Called processVoIPNotification successfully');
       } else {
         console.warn(
           'SessionManager: processVoIPNotification method not available on TelnyxRTC client'
@@ -344,7 +358,7 @@ export class SessionManager {
       // Clear the pending payload since it was processed
       (this as any)._pendingPushPayload = null;
     } else {
-      console.log(
+      debugLog(
         'SessionManager: RELEASE DEBUG - No client available, checking if we can trigger immediate connection'
       );
 
@@ -359,7 +373,7 @@ export class SessionManager {
         (this.currentState === TelnyxConnectionState.DISCONNECTED ||
           this.currentState === TelnyxConnectionState.ERROR)
       ) {
-        console.log(
+        debugLog(
           'SessionManager: RELEASE DEBUG - Triggering immediate connection for push notification with config type:',
           (this._currentConfig as any).type || 'credential'
         );
@@ -368,7 +382,7 @@ export class SessionManager {
           if (this._isTeardownActive()) {
             return;
           }
-          console.log(
+          debugLog(
             'SessionManager: RELEASE DEBUG - Successfully connected after push notification trigger'
           );
         } catch (error) {
@@ -381,19 +395,19 @@ export class SessionManager {
           );
         }
       } else {
-        console.log(
+        debugLog(
           'SessionManager: RELEASE DEBUG - Cannot trigger connection, config available:',
           !!this._currentConfig,
           'current state:',
           this.currentState
         );
-        console.log(
+        debugLog(
           'SessionManager: RELEASE DEBUG - Push payload stored for later processing when client becomes available'
         );
       }
     }
 
-    console.log('SessionManager: RELEASE DEBUG - Push notification handling complete');
+    debugLog('SessionManager: RELEASE DEBUG - Push notification handling complete');
   }
 
   private _hasActiveOrHeldCall(client: TelnyxSDK.TelnyxRTC): boolean {
@@ -563,13 +577,13 @@ export class SessionManager {
       // This ensures voice_sdk_id and other payload variables are set before connect() is called
       const pendingPushPayload = (this as any)._pendingPushPayload;
       if (pendingPushPayload) {
-        console.log(
+        debugLog(
           'SessionManager: RELEASE DEBUG - Processing pending push notification BEFORE connect:',
           JSON.stringify(pendingPushPayload)
         );
 
         if (typeof (this._telnyxClient as any).processVoIPNotification === 'function') {
-          console.log(
+          debugLog(
             'SessionManager: RELEASE DEBUG - Calling processVoIPNotification BEFORE connect to set voice_sdk_id'
           );
 
@@ -577,7 +591,7 @@ export class SessionManager {
           const actualPayload = this._extractPushPayload(pendingPushPayload);
 
           (this._telnyxClient as any).processVoIPNotification(actualPayload);
-          console.log(
+          debugLog(
             'SessionManager: RELEASE DEBUG - Successfully processed pending push notification before connect'
           );
         } else {
@@ -609,7 +623,7 @@ export class SessionManager {
       this._throwIfConnectCanceled(connectionGeneration);
 
       // Connect to the platform AFTER processing push notification
-      console.log(
+      debugLog(
         'SessionManager: RELEASE DEBUG - About to call connect() after processing push notification'
       );
       await client.connect();
@@ -707,7 +721,7 @@ export class SessionManager {
         actualPayload.action = payload.action;
       }
 
-      console.log(
+      debugLog(
         'SessionManager: RELEASE DEBUG - Using metadata portion of payload with preserved flags:',
         JSON.stringify(actualPayload)
       );
@@ -726,7 +740,7 @@ export class SessionManager {
           actualPayload.action = payload.action;
         }
 
-        console.log(
+        debugLog(
           'SessionManager: RELEASE DEBUG - Using parsed metadata with preserved flags:',
           JSON.stringify(actualPayload)
         );

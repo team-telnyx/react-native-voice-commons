@@ -40,7 +40,12 @@ dependencies {
     implementation "com.google.firebase:firebase-messaging:23.1.2"
     implementation "androidx.core:core-ktx:1.8.0"
     implementation "org.jetbrains.kotlin:kotlin-stdlib:1.8.21"
-    
+    // EncryptedSharedPreferences for the SDK's own fail-closed Android secure
+    // storage bridge. Pinned to 1.1.0-alpha03 to match the version the
+    // react-native-encrypted-storage fallback resolves internally (verified
+    // from its published build.gradle), so Gradle resolves a single version.
+    implementation "androidx.security:security-crypto:1.1.0-alpha03"
+
     // React Native dependencies
     implementation "com.facebook.react:react-native:+"
 }
