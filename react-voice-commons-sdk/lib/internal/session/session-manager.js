@@ -59,6 +59,7 @@ const TelnyxSDK = __importStar(require('@telnyx/react-native-voice-sdk'));
 const sdk_identity_1 = require('../sdk-identity');
 const ice_servers_storage_1 = require('../ice-servers-storage');
 const signaling_environment_1 = require('../signaling-environment');
+const secure_storage_1 = require('../secure-storage');
 const connection_state_1 = require('../../models/connection-state');
 const config_1 = require('../../models/config');
 const USE_TRICKLE_ICE_STORAGE_KEY = '@use_trickle_ice';
@@ -247,12 +248,15 @@ class SessionManager {
         'SessionManager: RELEASE DEBUG - No config available, attempting to load from stored config for push notification'
       );
       try {
-        // Try to retrieve stored credentials and token from AsyncStorage
+        // Retrieve stored credentials and token from secure storage, migrating
+        // any legacy plain-AsyncStorage copies out of the plain store
         const AsyncStorage = require('@react-native-async-storage/async-storage').default;
-        const storedUsername = await AsyncStorage.getItem('@telnyx_username');
-        const storedPassword = await AsyncStorage.getItem('@telnyx_password');
-        const storedCredentialToken = await AsyncStorage.getItem('@credential_token');
-        const storedPushToken = await AsyncStorage.getItem('@push_token');
+        const {
+          username: storedUsername,
+          password: storedPassword,
+          credentialToken: storedCredentialToken,
+          pushToken: storedPushToken,
+        } = await (0, secure_storage_1.loadStoredCredentials)();
         const storedUseTrickleIce = await AsyncStorage.getItem(USE_TRICKLE_ICE_STORAGE_KEY);
         const storedPushWhenActive = await AsyncStorage.getItem(PUSH_WHEN_ACTIVE_STORAGE_KEY);
         const storedMissedCallNotifications = await AsyncStorage.getItem(

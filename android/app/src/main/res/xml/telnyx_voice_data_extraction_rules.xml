@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  dataExtractionRules (API 31+): excludes the Telnyx voice prefs files from
+  cloud backup and device transfer. The encrypted stores' master keys live in
+  the Android Keystore and are never backed up or transferred, so restoring
+  their ciphertext on another device could never be decrypted; excluding them
+  keeps restored installs clean.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+        <exclude domain="sharedpref" path="RN_ENCRYPTED_STORAGE_SHARED_PREF.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+        <exclude domain="sharedpref" path="RN_ENCRYPTED_STORAGE_SHARED_PREF.xml" />
+    </device-transfer>
+</data-extraction-rules>

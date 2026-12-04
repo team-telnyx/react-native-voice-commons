@@ -314,13 +314,19 @@ The library automatically stores authentication data securely for seamless recon
 
 ### Internal Storage (Managed Automatically)
 
-The library uses these AsyncStorage keys internally:
+The SIP username, SIP password, credential token and push token are stored in encrypted storage, never plain AsyncStorage: on iOS through the SDK's own Keychain bridge, which stores items with the After First Unlock accessibility class so a PushKit cold-start can read the stored login and answer an incoming call while the device is locked, and on Android through the SDK's own fail-closed `EncryptedSharedPreferences` bridge (over the same prefs file as `react-native-encrypted-storage`, so values written by it stay readable). When the bridge is not linked, the SDK falls back to `react-native-encrypted-storage` (EncryptedSharedPreferences backed by the Android Keystore). Values stored by earlier versions are migrated to the encrypted store on the first read or write, and their plain AsyncStorage copies are deleted. If no secure backend is available, credentials are not persisted at all and a warning is logged once — they are never written back to plain storage.
 
-- `@telnyx_username` - SIP username (credential auth)
-- `@telnyx_password` - SIP password (credential auth)
-- `@credential_token` - JWT authentication token (token auth)
-- `@push_token` - Push notification device token
+Because `react-native-encrypted-storage` silently uses ordinary `SharedPreferences` when it cannot initialize `EncryptedSharedPreferences` — which happens, for example, when Auto Backup restores its prefs file without the Android Keystore key — keep `RN_ENCRYPTED_STORAGE_SHARED_PREF` out of Auto Backup and device transfer. The demo app does this by shipping with `android:allowBackup="false"`; host apps with backup enabled must exclude that file from their `fullBackupContent` and `dataExtractionRules` rules.
+
+The library keeps these non-secret keys in plain AsyncStorage:
+
+- `@telnyx_secure_creds_installed` - install marker that lets the load path tell a same-installation read from a reinstall (a reinstall's retained Keychain credentials are purged, not silently reconnected)
+- `@use_trickle_ice` - whether ICE candidates are sent trickle-style
 - `@push_when_active` - Whether the device remains eligible for PushKit calls while connected
+- `@enable_missed_call_notifications` - missed call notification preference
+- `@enable_quality_metrics` - call quality metrics preference
+- `@ice_servers` - custom ICE server configuration
+- `@telnyx_signaling_environment` - selected signaling environment
 
 **Note**: These are managed automatically by the library. You only need to call `login()` once, and the library will handle storage and future reconnections.
 
@@ -347,21 +353,18 @@ if (!success) {
 
 ### Manual Storage Management (Advanced Use Only)
 
-If you need to clear stored authentication data manually:
+If you need to clear stored authentication data manually (for example when implementing a "logout" feature that clears all stored data), call the `clearStoredCredentials()` method on the `TelnyxVoipClient`:
 
 ```tsx
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
-// Clear all Telnyx authentication data
-await AsyncStorage.multiRemove([
-  '@telnyx_username',
-  '@telnyx_password',
-  '@credential_token',
-  '@push_token',
-]);
+// Deletes the encrypted credential copies (iOS Keychain / Android
+// EncryptedSharedPreferences) plus any legacy plain-AsyncStorage copies of
+// the SIP username, SIP password, credential token and push token.
+await client.clearStoredCredentials();
 ```
 
-**Important**: This is typically not needed. The library manages authentication storage automatically. Only use this for advanced scenarios like implementing a "logout" feature that clears all stored data.
+Credentials no longer live in plain AsyncStorage, so removing those keys alone is not enough — `loginFromStoredConfig()` and the push-notification flow read the encrypted copies and would still reconnect with the stored account. `logout()` disconnects without touching stored credentials; call `clearStoredCredentials()` as well when the account should be forgotten.
+
+**Important**: This is typically not needed. The library manages authentication storage automatically.
 
 ### Native Integration
 
@@ -486,6 +489,7 @@ public class AppDelegate: ExpoAppDelegate, PKPushRegistryDelegate {
    ```
 
 4. **Configure Firebase for Android**:
+
    - Download the `google-services.json` file from your Firebase project
    - Place it in the root directory of the project
 
