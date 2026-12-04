@@ -366,6 +366,45 @@ Credentials no longer live in plain AsyncStorage, so removing those keys alone i
 
 **Important**: This is typically not needed. The library manages authentication storage automatically.
 
+### Android Native Storage & Backups
+
+On Android the library's pending push payload, its pending push action label, and the native `voip_token` / `pending_voip_push` entries are stored in an encrypted `SharedPreferences` file (`telnyx_voice_secure_prefs.xml`) rather than as plaintext in `SharedPreferences`; the pending action label and its payload are written together in a single transaction so a crash can never pair one action with another call's metadata. On Android 6.0 (API 23) and above the file is protected by a non-exportable Android Keystore master key. On API 21–22 the AndroidX `security-crypto` library does not use AndroidKeyStore, so the at-rest protection there is not hardware-backed. If the secure store cannot be decrypted, the library recreates it automatically — a push token is simply re-issued by the next refresh, so encrypted storage keeps working after a restore.
+
+Note that the FCM push notification device token used by the JavaScript login flow is a different storage surface: it is written as `@push_token` in AsyncStorage (`telnyx-voip-client.ts`) and is not covered by this library's native encrypted store. Encrypting that value is tracked as separate work; this section covers the library's native keys only.
+
+On API 23+ the Keystore master key is never included in Android backups or device transfers, and the XML exclusions below cover Android's Auto Backup (cloud backup and device transfer), which is available from API 23 (`full-backup-content` for API 23–30, the `dataExtractionRules` shown for API 31+). On API 21–22 Auto Backup does not exist and those XML rules do not apply — `allowBackup` also permits full-system/ADB backup there that the rules cannot restrict, so set `android:allowBackup="false"` on API 21–22 (as the demo app does) or configure a custom backup-agent policy for those versions. Either way, keep the two Telnyx prefs files excluded from backups so secrets never leave the device in the first place:
+
+```xml
+<!-- res/xml/telnyx_voice_backup_rules.xml (API < 31) -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+    <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+</full-backup-content>
+```
+
+```xml
+<!-- res/xml/telnyx_voice_data_extraction_rules.xml (API 31+) -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>
+```
+
+Then reference both rules on the `<application>` element of `AndroidManifest.xml`:
+
+```xml
+<application
+    android:fullBackupContent="@xml/telnyx_voice_backup_rules"
+    android:dataExtractionRules="@xml/telnyx_voice_data_extraction_rules"
+    ... >
+```
+
 ### Native Integration
 
 The library provides complete native integration for both platforms. These integrations are required for production apps using the library.
