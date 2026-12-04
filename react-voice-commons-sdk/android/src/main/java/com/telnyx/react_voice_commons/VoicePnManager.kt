@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import java.io.File
+import org.json.JSONObject
 
 object VoicePnManager {
     
@@ -20,16 +21,149 @@ object VoicePnManager {
     private const val MISSED_CALL_NOTIFICATIONS_ENABLED = "telnyx_enable_missed_call_notifications"
     private const val INCOMING_CALL_RINGTONE_RESOURCE = "telnyx_incoming_call_ringtone_resource"
 
-    // Serializes secure-store recovery (evict + recreate) and the pending push
-    // action/metadata pair. Concurrent callers (the FCM/notification paths and
+    private const val PENDING_PUSH_CALL_ID_KEY = "pending_push_call_id"
+    private const val PENDING_PUSH_TIMESTAMP_KEY = "pending_push_timestamp"
+    // Per-call flows. The "current" keys above remain for the JavaScript bridge,
+    // but a push's metadata must also stay reachable by its own call id so a
+    // later push cannot replace or clear it before that flow consumes it. All of
+    // these live in the encrypted store alongside the action/metadata pair.
+    private const val PENDING_PUSH_FLOWS_KEY = "pending_push_flows"
+    private const val PENDING_PUSH_MAX_AGE_MS = 10 * 60 * 1000L
+
+    // Serializes secure-store recovery (evict + recreate) and every read and
+    // write of the pending push state (current pair, owning call id, timestamp
+    // and per-call flows). Concurrent callers (the FCM/notification paths and
     // the React Native bridge share one process) must not interleave the delete
     // and recreate of the secure store — a second recovery could evict a freshly
     // recreated store — or split an action from its payload across overlapping
     // updates.
     private val secureStoreLock = Any()
+
+    private data class PendingPushFlow(
+        val action: String,
+        val metadata: String,
+        val timestamp: Long
+    )
     
     private fun getSharedPreferences(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private fun normalizeCallId(callId: String?): String? =
+        callId?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun isExpired(timestamp: Long, now: Long = System.currentTimeMillis()): Boolean =
+        timestamp > 0L && now - timestamp > PENDING_PUSH_MAX_AGE_MS
+
+    /**
+     * Recovers the owning call id from push metadata for callers that only pass
+     * the legacy (action, metadata) pair. Without this, the base service and
+     * activity could only ever write to the single "current" slot.
+     */
+    private fun extractCallIdFromMetadata(metadata: String?): String? {
+        if (metadata.isNullOrBlank()) return null
+
+        try {
+            val json = JSONObject(metadata)
+            val directCallId = normalizeCallId(json.optString("call_id", ""))
+            if (directCallId != null && directCallId != "unknown") {
+                return directCallId
+            }
+
+            val nested = json.optString("metadata", "")
+            if (nested.isNotEmpty()) {
+                val nestedCallId = normalizeCallId(JSONObject(nested).optString("call_id", ""))
+                if (nestedCallId != null && nestedCallId != "unknown") {
+                    return nestedCallId
+                }
+            }
+        } catch (e: Exception) {
+            // Fall through to the tolerant patterns below.
+        }
+
+        val jsonCallId = Regex("\"call_id\"\\s*:\\s*\"([^\"]+)\"")
+            .find(metadata)
+            ?.groupValues
+            ?.getOrNull(1)
+        if (jsonCallId != null && jsonCallId != "unknown") {
+            return normalizeCallId(jsonCallId)
+        }
+
+        val mapCallId = Regex("call_id=([^,}\\s]+)")
+            .find(metadata)
+            ?.groupValues
+            ?.getOrNull(1)
+        return normalizeCallId(mapCallId)?.takeIf { it != "unknown" }
+    }
+
+    private fun readPushFlows(prefs: SharedPreferences): MutableMap<String, PendingPushFlow> {
+        val flows = mutableMapOf<String, PendingPushFlow>()
+        val encoded = prefs.getString(PENDING_PUSH_FLOWS_KEY, null) ?: return flows
+
+        try {
+            val json = JSONObject(encoded)
+            for (callId in json.keys()) {
+                val flow = json.optJSONObject(callId) ?: continue
+                val action = flow.optString("action", "")
+                val metadata = flow.optString("metadata", "")
+                if (action.isEmpty() || metadata.isEmpty()) continue
+                flows[callId] = PendingPushFlow(
+                    action = action,
+                    metadata = metadata,
+                    timestamp = flow.optLong("timestamp", 0L)
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Discarding unreadable pending push flows", e)
+        }
+
+        return flows
+    }
+
+    private fun writePushFlows(
+        editor: SharedPreferences.Editor,
+        flows: Map<String, PendingPushFlow>
+    ) {
+        val json = JSONObject()
+        for ((callId, flow) in flows) {
+            json.put(
+                callId,
+                JSONObject()
+                    .put("action", flow.action)
+                    .put("metadata", flow.metadata)
+                    .put("timestamp", flow.timestamp)
+            )
+        }
+        editor.putString(PENDING_PUSH_FLOWS_KEY, json.toString())
+    }
+
+    private fun pruneExpiredFlows(
+        flows: MutableMap<String, PendingPushFlow>,
+        now: Long
+    ) {
+        flows.entries.removeAll { isExpired(it.value.timestamp, now) }
+    }
+
+    private fun clearCurrentPushFlow(editor: SharedPreferences.Editor) {
+        editor.remove(PENDING_PUSH_ACTION_KEY)
+        editor.remove(PENDING_PUSH_METADATA_KEY)
+        editor.remove(PENDING_PUSH_CALL_ID_KEY)
+        editor.remove(PENDING_PUSH_TIMESTAMP_KEY)
+    }
+
+    /**
+     * Removes every plaintext copy of the pending push state. Push payloads are
+     * only ever written to the encrypted store; plaintext copies can only be
+     * left over from an earlier SDK version.
+     */
+    private fun removeLegacyPushState(context: Context) {
+        getSharedPreferences(context).edit()
+            .remove(PENDING_PUSH_ACTION_KEY)
+            .remove(PENDING_PUSH_METADATA_KEY)
+            .remove(PENDING_PUSH_CALL_ID_KEY)
+            .remove(PENDING_PUSH_TIMESTAMP_KEY)
+            .remove(PENDING_PUSH_FLOWS_KEY)
+            .apply()
     }
     
     /**
@@ -266,38 +400,57 @@ object VoicePnManager {
     }
 
     // PnModule functions
-    fun setPendingPushAction(context: Context, action: String, metadata: String): Boolean {
-        Log.d(TAG, "setPendingPushAction called with action: $action")
+    // PnModule functions
+    /**
+     * Records the push action for the flow handling it. When [callId] is present
+     * (or can be recovered from [metadata]) the pair is also retained under that
+     * call id, so a later push for another call can neither overwrite nor clear it.
+     *
+     * The current action/metadata pair, its owning call id and timestamp, and the
+     * per-call flows are all persisted in the encrypted store in ONE commit()
+     * under [secureStoreLock]: either the whole update is durably stored or none
+     * of it is, so a crash, storage failure, or process kill can never pair one
+     * action with another call's metadata, and overlapping updates cannot publish
+     * a partial pair. The action label itself is not sensitive (one of
+     * "incoming_call", "answer", "reject"), but it rides in the encrypted file so
+     * it shares the payload's commit. When the secure store stays unavailable
+     * (even after recovery) nothing is persisted and false is returned; push
+     * payloads are never written to plaintext.
+     */
+    fun setPendingPushAction(
+        context: Context,
+        action: String,
+        metadata: String,
+        callId: String? = null
+    ): Boolean {
+        val normalizedCallId = normalizeCallId(callId) ?: extractCallIdFromMetadata(metadata)
+        Log.d(TAG, "setPendingPushAction called with action: $action, callId: $normalizedCallId")
+
         synchronized(secureStoreLock) {
-            // The pending action label and its payload are persisted together in
-            // ONE encrypted transaction, so a crash, storage failure, or process
-            // kill between two writes can never pair one action with another
-            // call's metadata: either both values are durably stored or neither
-            // is. (Previously the metadata was committed to the encrypted file
-            // and the action label asynchronously applied to the plaintext file;
-            // a kill in between left the previous action attached to the new
-            // call metadata.) The label itself is not sensitive (it is one of
-            // "incoming_call", "answer", "reject"), but it rides in the
-            // encrypted file so both values share a single commit(): this is
-            // the pair the Android incoming-call fallback
-            // (TelnyxNotificationHelper) and the notification action receiver
-            // actually write and read. When the secure store stays unavailable
-            // (even after recovery) neither value is persisted, so no orphaned
-            // action can make the launch look like a push launch without a
-            // matching payload. Holding the lock across the write (and across
-            // readers) keeps an overlapping update from publishing a partial
-            // pair.
             return try {
-                val editor = getSecureSharedPreferences(context).edit()
+                val securePrefs = getSecureSharedPreferences(context)
+                val now = System.currentTimeMillis()
+                val editor = securePrefs.edit()
+
+                if (normalizedCallId != null) {
+                    val flows = readPushFlows(securePrefs)
+                    pruneExpiredFlows(flows, now)
+                    flows[normalizedCallId] = PendingPushFlow(action, metadata, now)
+                    writePushFlows(editor, flows)
+                    editor.putString(PENDING_PUSH_CALL_ID_KEY, normalizedCallId)
+                } else {
+                    // No call id could be resolved; keep the entry only in the
+                    // current slot so it cannot be mistaken for a per-call flow.
+                    editor.remove(PENDING_PUSH_CALL_ID_KEY)
+                }
+
                 editor.putString(PENDING_PUSH_METADATA_KEY, metadata)
                 editor.putString(PENDING_PUSH_ACTION_KEY, action)
+                editor.putLong(PENDING_PUSH_TIMESTAMP_KEY, now)
                 val persisted = editor.commit()
                 if (persisted) {
-                    // Confirmed; drop any legacy plaintext copies of the pair.
-                    getSharedPreferences(context).edit()
-                        .remove(PENDING_PUSH_ACTION_KEY)
-                        .remove(PENDING_PUSH_METADATA_KEY)
-                        .apply()
+                    // Confirmed; drop any legacy plaintext copies.
+                    removeLegacyPushState(context)
                 } else {
                     Log.e(TAG, "Secure storage unavailable; not storing pending push action (commit failed)")
                 }
@@ -309,89 +462,239 @@ object VoicePnManager {
         }
     }
 
-    fun getPendingPushAction(context: Context): Pair<String?, String?> {
-        Log.d(TAG, "getPendingPushAction called")
+    /**
+     * Returns the push flow for [callId] when one is provided, otherwise the most
+     * recent flow. A call id that does not own the stored flow never receives it,
+     * which keeps a fresh login from inheriting another call's voice_sdk_id.
+     */
+    fun getPendingPushAction(
+        context: Context,
+        callId: String? = null
+    ): Pair<String?, String?> {
+        val normalizedCallId = normalizeCallId(callId)
+        Log.d(TAG, "getPendingPushAction called for callId: $normalizedCallId")
+
         synchronized(secureStoreLock) {
-            val plainPrefs = getSharedPreferences(context)
+            if (normalizedCallId != null) {
+                return getPendingPushActionForCallLocked(context, normalizedCallId)
+            }
+
+            val (action, metadata, timestamp) = readCurrentPushFlowLocked(context)
+            if (action == null || metadata == null) {
+                return Pair(null, null)
+            }
+
+            if (isExpired(timestamp)) {
+                Log.d(TAG, "Discarding expired pending push action")
+                clearPendingPushAction(context)
+                return Pair(null, null)
+            }
+
+            return Pair(action, metadata)
+        }
+    }
+
+    /**
+     * Reads the current (most recent) action/metadata pair and its timestamp.
+     * Must be called with [secureStoreLock] held.
+     */
+    private fun readCurrentPushFlowLocked(context: Context): Triple<String?, String?, Long> {
+        val plainPrefs = getSharedPreferences(context)
+        return try {
+            val securePrefs = getSecureSharedPreferences(context)
+            val secureAction = securePrefs.getString(PENDING_PUSH_ACTION_KEY, null)
+            val secureMetadata = securePrefs.getString(PENDING_PUSH_METADATA_KEY, null)
+            if (secureAction != null && secureMetadata != null) {
+                // The single-transaction pair is authoritative; drop any
+                // legacy plaintext copies left by an earlier SDK version.
+                removeLegacyPushState(context)
+                Triple(secureAction, secureMetadata, securePrefs.getLong(PENDING_PUSH_TIMESTAMP_KEY, 0L))
+            } else if (secureAction == null && secureMetadata == null) {
+                // Nothing encrypted yet. Migrate a complete legacy plaintext
+                // pair (the pre-encryption SDK wrote both keys in one
+                // plaintext editor) into the encrypted store in one
+                // transaction; the plaintext pair is removed only after that
+                // write is confirmed, so a failed migration keeps the legacy
+                // pair readable on the next access.
+                val legacyAction = plainPrefs.getString(PENDING_PUSH_ACTION_KEY, null)
+                val legacyMetadata = plainPrefs.getString(PENDING_PUSH_METADATA_KEY, null)
+                val legacyTimestamp = plainPrefs.getLong(PENDING_PUSH_TIMESTAMP_KEY, 0L)
+                if (legacyAction != null && legacyMetadata != null) {
+                    val migration = securePrefs.edit()
+                    migration.putString(PENDING_PUSH_METADATA_KEY, legacyMetadata)
+                    migration.putString(PENDING_PUSH_ACTION_KEY, legacyAction)
+                    migration.putLong(PENDING_PUSH_TIMESTAMP_KEY, legacyTimestamp)
+                    if (migration.commit()) {
+                        removeLegacyPushState(context)
+                    }
+                }
+                Triple(legacyAction, legacyMetadata, legacyTimestamp)
+            } else {
+                // The encrypted store holds exactly one half of the pair:
+                // the halves were persisted by different writes and must
+                // never be combined with each other or with the plaintext
+                // file's half. Report no pending action; the next
+                // successful write replaces the stale half.
+                Triple(null, null, 0L)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Secure storage unavailable; reading legacy pending push action", e)
+            // Legacy fallback: the pre-encryption SDK wrote both keys in one
+            // plaintext editor, so a complete plaintext pair stays usable
+            // while the secure store is unavailable; a single stale half is
+            // never promoted to a pair (the caller requires both halves).
+            Triple(
+                plainPrefs.getString(PENDING_PUSH_ACTION_KEY, null),
+                plainPrefs.getString(PENDING_PUSH_METADATA_KEY, null),
+                plainPrefs.getLong(PENDING_PUSH_TIMESTAMP_KEY, 0L)
+            )
+        }
+    }
+
+    /**
+     * Returns the flow owned by [callId], or (null, null). Must be called with
+     * [secureStoreLock] held. Legacy plaintext pairs carry no owning call id, so
+     * they are never handed to a specific call.
+     */
+    private fun getPendingPushActionForCallLocked(
+        context: Context,
+        callId: String
+    ): Pair<String?, String?> {
+        return try {
+            val securePrefs = getSecureSharedPreferences(context)
+            val now = System.currentTimeMillis()
+
+            val flows = readPushFlows(securePrefs)
+            val flow = flows[callId]
+            if (flow != null && !isExpired(flow.timestamp, now)) {
+                return Pair(flow.action, flow.metadata)
+            }
+            if (flow != null) {
+                Log.d(TAG, "Discarding expired push flow for callId: $callId")
+                flows.remove(callId)
+                val editor = securePrefs.edit()
+                writePushFlows(editor, flows)
+                editor.apply()
+            }
+
+            val currentCallId = normalizeCallId(securePrefs.getString(PENDING_PUSH_CALL_ID_KEY, null))
+            val currentTimestamp = securePrefs.getLong(PENDING_PUSH_TIMESTAMP_KEY, 0L)
+            if (
+                currentCallId != null &&
+                currentCallId.equals(callId, ignoreCase = true) &&
+                !isExpired(currentTimestamp, now)
+            ) {
+                val action = securePrefs.getString(PENDING_PUSH_ACTION_KEY, null)
+                val metadata = securePrefs.getString(PENDING_PUSH_METADATA_KEY, null)
+                if (action != null && metadata != null) {
+                    return Pair(action, metadata)
+                }
+            }
+
+            Pair(null, null)
+        } catch (e: Exception) {
+            Log.e(TAG, "Secure storage unavailable; no pending push action for callId: $callId", e)
+            Pair(null, null)
+        }
+    }
+
+    /**
+     * Call id of the most recent push flow, or null when there is none.
+     */
+    fun getPendingPushActionCallId(context: Context): String? {
+        synchronized(secureStoreLock) {
             return try {
                 val securePrefs = getSecureSharedPreferences(context)
-                val secureAction = securePrefs.getString(PENDING_PUSH_ACTION_KEY, null)
-                val secureMetadata = securePrefs.getString(PENDING_PUSH_METADATA_KEY, null)
-                if (secureAction != null && secureMetadata != null) {
-                    // The single-transaction pair is authoritative; drop any
-                    // legacy plaintext copies left by an earlier SDK version.
-                    plainPrefs.edit()
-                        .remove(PENDING_PUSH_ACTION_KEY)
-                        .remove(PENDING_PUSH_METADATA_KEY)
-                        .apply()
-                    Pair(secureAction, secureMetadata)
-                } else if (secureAction == null && secureMetadata == null) {
-                    // Nothing encrypted yet. Migrate a complete legacy plaintext
-                    // pair (the pre-encryption SDK wrote both keys in one
-                    // plaintext editor) into the encrypted store in one
-                    // transaction; the plaintext pair is removed only after that
-                    // write is confirmed, so a failed migration keeps the legacy
-                    // pair readable on the next access.
-                    val legacyAction = plainPrefs.getString(PENDING_PUSH_ACTION_KEY, null)
-                    val legacyMetadata = plainPrefs.getString(PENDING_PUSH_METADATA_KEY, null)
-                    if (legacyAction != null && legacyMetadata != null) {
-                        val migration = securePrefs.edit()
-                        migration.putString(PENDING_PUSH_METADATA_KEY, legacyMetadata)
-                        migration.putString(PENDING_PUSH_ACTION_KEY, legacyAction)
-                        if (migration.commit()) {
-                            plainPrefs.edit()
-                                .remove(PENDING_PUSH_ACTION_KEY)
-                                .remove(PENDING_PUSH_METADATA_KEY)
-                                .apply()
-                        }
-                    }
-                    Pair(legacyAction, legacyMetadata)
-                } else {
-                    // The encrypted store holds exactly one half of the pair:
-                    // the halves were persisted by different writes and must
-                    // never be combined with each other or with the plaintext
-                    // file's half. Report no pending action; the next
-                    // successful write replaces the stale half.
-                    Pair<String?, String?>(null, null)
-                }
+                val callId = normalizeCallId(securePrefs.getString(PENDING_PUSH_CALL_ID_KEY, null))
+                val timestamp = securePrefs.getLong(PENDING_PUSH_TIMESTAMP_KEY, 0L)
+                if (callId == null || isExpired(timestamp)) null else callId
             } catch (e: Exception) {
-                Log.e(TAG, "Secure storage unavailable; reading legacy pending push action", e)
-                // Legacy fallback: the pre-encryption SDK wrote both keys in one
-                // plaintext editor, so a complete plaintext pair stays usable
-                // while the secure store is unavailable; a single stale half is
-                // never promoted to a pair (the reader requires both halves).
-                Pair(plainPrefs.getString(PENDING_PUSH_ACTION_KEY, null), plainPrefs.getString(PENDING_PUSH_METADATA_KEY, null))
+                Log.e(TAG, "Secure storage unavailable; no pending push call id", e)
+                null
             }
         }
     }
 
+    /**
+     * Clears the most recent flow only. Other calls' retained flows survive so
+     * answering one push cannot drop another push that is still pending.
+     */
     fun clearPendingPushAction(context: Context): Boolean {
         Log.d(TAG, "clearPendingPushAction called")
         synchronized(secureStoreLock) {
             try {
-                getSecureSharedPreferences(context).edit()
-                    .remove(PENDING_PUSH_METADATA_KEY)
-                    .remove(PENDING_PUSH_ACTION_KEY)
-                    .apply()
+                val securePrefs = getSecureSharedPreferences(context)
+                val currentCallId = normalizeCallId(securePrefs.getString(PENDING_PUSH_CALL_ID_KEY, null))
+                val editor = securePrefs.edit()
+
+                if (currentCallId != null) {
+                    val flows = readPushFlows(securePrefs)
+                    if (flows.remove(currentCallId) != null) {
+                        writePushFlows(editor, flows)
+                    }
+                }
+
+                clearCurrentPushFlow(editor)
+                editor.apply()
             } catch (e: Exception) {
                 Log.e(TAG, "Secure storage unavailable; clearing pending push action", e)
             }
-            getSharedPreferences(context).edit()
-                .remove(PENDING_PUSH_ACTION_KEY)
-                .remove(PENDING_PUSH_METADATA_KEY)
-                .apply()
+            removeLegacyPushState(context)
         }
         return true
     }
+
+    /**
+     * Clears only the flow owned by [callId]. Returns true when that call had a
+     * retained flow. No other call's pending flow is touched.
+     */
+    fun clearPendingPushActionForCall(context: Context, callId: String?): Boolean {
+        val normalizedCallId = normalizeCallId(callId)
+        if (normalizedCallId == null) {
+            Log.d(TAG, "clearPendingPushActionForCall ignored without a callId")
+            return false
+        }
+
+        Log.d(TAG, "clearPendingPushActionForCall called for callId: $normalizedCallId")
+
+        synchronized(secureStoreLock) {
+            return try {
+                val securePrefs = getSecureSharedPreferences(context)
+                val editor = securePrefs.edit()
+                var cleared = false
+
+                val flows = readPushFlows(securePrefs)
+                if (flows.remove(normalizedCallId) != null) {
+                    writePushFlows(editor, flows)
+                    cleared = true
+                }
+
+                val currentCallId = normalizeCallId(securePrefs.getString(PENDING_PUSH_CALL_ID_KEY, null))
+                if (currentCallId != null && currentCallId.equals(normalizedCallId, ignoreCase = true)) {
+                    clearCurrentPushFlow(editor)
+                    cleared = true
+                }
+
+                editor.apply()
+                cleared
+            } catch (e: Exception) {
+                Log.e(TAG, "Secure storage unavailable; clearing pending push action for callId: $normalizedCallId", e)
+                false
+            }
+        }
+    }
     
-    fun checkPendingPushAction(context: Context): Boolean {
-        Log.d(TAG, "checkPendingPushAction called")
-        val (pendingAction, pendingMetadata) = getPendingPushAction(context)
+    fun checkPendingPushAction(context: Context, callId: String? = null): Boolean {
+        Log.d(TAG, "checkPendingPushAction called for callId: $callId")
+        val (pendingAction, pendingMetadata) = getPendingPushAction(context, callId)
         
         if (pendingAction != null && pendingMetadata != null) {
             Log.d(TAG, "Found pending action: $pendingAction")
-            // Clear after checking
-            clearPendingPushAction(context)
+            if (normalizeCallId(callId) != null) {
+                clearPendingPushActionForCall(context, callId)
+            } else {
+                clearPendingPushAction(context)
+            }
             return true
         } else {
             Log.d(TAG, "No pending action found")
