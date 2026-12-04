@@ -188,7 +188,9 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       (this as any)._pushVoiceSDKId = pushState.voice_sdk_id || null;
 
       log.debug('[TelnyxRTC] Restored push state from AsyncStorage:', pushState);
-      console.log('[TelnyxRTC] RELEASE DEBUG - Restored push state from AsyncStorage:', pushState);
+      if (__DEV__) {
+        console.log('[TelnyxRTC] RELEASE DEBUG - Restored push state from AsyncStorage:', pushState);
+      }
     } catch (error) {
       log.error('[TelnyxRTC] Failed to load push state from AsyncStorage:', error);
     }
@@ -560,12 +562,15 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       log.debug('[TelnyxRTC] Extracted voice_sdk_id from push notification:', newVoiceSDKId);
       log.debug('[TelnyxRTC] Current stored voice_sdk_id:', currentVoiceSDKId);
 
-      // Console logs for release debugging
-      console.log(
-        '[TelnyxRTC] RELEASE DEBUG - Extracted voice_sdk_id from push notification:',
-        newVoiceSDKId
-      );
-      console.log('[TelnyxRTC] RELEASE DEBUG - Current stored voice_sdk_id:', currentVoiceSDKId);
+      // Release debug console logs: dev builds only so release builds log
+      // nothing sensitive (VSDK-1316)
+      if (__DEV__) {
+        console.log(
+          '[TelnyxRTC] RELEASE DEBUG - Extracted voice_sdk_id from push notification:',
+          newVoiceSDKId
+        );
+        console.log('[TelnyxRTC] RELEASE DEBUG - Current stored voice_sdk_id:', currentVoiceSDKId);
+      }
 
       if (newVoiceSDKId !== currentVoiceSDKId) {
         log.debug('[TelnyxRTC] Updating voice_sdk_id with fresh value from push notification');
@@ -836,19 +841,23 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         '[TelnyxRTC] Creating connection with push notification voice_sdk_id:',
         pushVoiceSDKId
       );
-      console.log(
-        '[TelnyxRTC] RELEASE DEBUG - Creating connection with push notification voice_sdk_id:',
-        pushVoiceSDKId
-      );
+      if (__DEV__) {
+        console.log(
+          '[TelnyxRTC] RELEASE DEBUG - Creating connection with push notification voice_sdk_id:',
+          pushVoiceSDKId
+        );
+      }
       this.connection = new Connection(pushVoiceSDKId, this.options.environment);
     } else {
       log.debug('[TelnyxRTC] Creating standard connection');
-      console.log(
-        '[TelnyxRTC] RELEASE DEBUG - Creating standard connection, isCallFromPush:',
-        this.isCallFromPush,
-        'pushVoiceSDKId:',
-        pushVoiceSDKId
-      );
+      if (__DEV__) {
+        console.log(
+          '[TelnyxRTC] RELEASE DEBUG - Creating standard connection, isCallFromPush:',
+          this.isCallFromPush,
+          'pushVoiceSDKId:',
+          pushVoiceSDKId
+        );
+      }
       this.connection = new Connection(undefined, this.options.environment);
     }
 
@@ -1135,39 +1144,49 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     if (isInviteEvent(msg)) {
       log.debug('[TelnyxRTC] Detected invite event, processing...');
 
-      // Console log for release debugging
-      console.log(
-        '[TelnyxRTC] RELEASE DEBUG - Detected invite event, processing...',
-        JSON.stringify(redactSensitiveFields(msg))
-      );
+      // Release debug console log: dev builds only so release builds log
+      // nothing sensitive (VSDK-1316); dev payloads pass through
+      // redactSensitiveFields (VSDK-1323).
+      if (__DEV__) {
+        console.log(
+          '[TelnyxRTC] RELEASE DEBUG - Detected invite event, processing...',
+          JSON.stringify(redactSensitiveFields(msg))
+        );
+      }
 
       return this.handleCallInvite(msg);
     }
 
     if (isAttachEvent(msg)) {
       log.debug('[TelnyxRTC] Detected attach event, processing...');
-      console.log(
-        '[TelnyxRTC] RELEASE DEBUG - Detected attach event, processing...',
-        JSON.stringify(redactSensitiveFields(msg))
-      );
+      if (__DEV__) {
+        console.log(
+          '[TelnyxRTC] RELEASE DEBUG - Detected attach event, processing...',
+          JSON.stringify(redactSensitiveFields(msg))
+        );
+      }
       return this.handleCallAttach(msg);
     }
 
     if (isMediaEvent(msg)) {
       log.debug('[TelnyxRTC] Detected media event, processing...');
-      console.log(
-        '[TelnyxRTC] RELEASE DEBUG - Detected media event, processing...',
-        JSON.stringify(redactSensitiveFields(msg))
-      );
+      if (__DEV__) {
+        console.log(
+          '[TelnyxRTC] RELEASE DEBUG - Detected media event, processing...',
+          JSON.stringify(redactSensitiveFields(msg))
+        );
+      }
       return this.handleMediaEvent(msg);
     }
 
     if (isAnswerEvent(msg)) {
       log.debug('[TelnyxRTC] Detected answer event, processing...');
-      console.log(
-        '[TelnyxRTC] RELEASE DEBUG - Detected answer event, processing...',
-        JSON.stringify(redactSensitiveFields(msg))
-      );
+      if (__DEV__) {
+        console.log(
+          '[TelnyxRTC] RELEASE DEBUG - Detected answer event, processing...',
+          JSON.stringify(redactSensitiveFields(msg))
+        );
+      }
       return this.handleCallAnswer(msg);
     }
 
@@ -1344,7 +1363,9 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       });
     } catch (error) {
       log.error('[TelnyxRTC] Failed to create inbound call:', error);
-      console.error('[TelnyxRTC] RELEASE DEBUG - createInboundCall error:', error);
+      if (__DEV__) {
+        console.error('[TelnyxRTC] RELEASE DEBUG - createInboundCall error:', error);
+      }
       return;
     }
 

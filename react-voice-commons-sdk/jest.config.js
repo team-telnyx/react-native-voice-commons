@@ -14,5 +14,6 @@ module.exports = {
   moduleNameMapper: {
     '^@telnyx/react-native-voice-sdk$': '<rootDir>/__mocks__/telnyx-sdk.js',
     '^react-native$': '<rootDir>/__mocks__/react-native.js',
+    '^react-native-encrypted-storage$': '<rootDir>/__mocks__/react-native-encrypted-storage.js',
   },
 };

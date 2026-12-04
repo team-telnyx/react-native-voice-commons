@@ -50,9 +50,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     log.debug('[Connection]: WebSocket URL:', wsUrl);
     log.debug('[Connection]: Attempting to connect to:', wsUrl);
 
-    // Console logs for release debugging
-    console.log('[Connection] RELEASE DEBUG - WebSocket URL:', wsUrl);
-    console.log('[Connection] RELEASE DEBUG - Attempting to connect to:', wsUrl);
+    // Release debug console logs: dev builds only so release builds log
+    // nothing sensitive (VSDK-1316)
+    if (__DEV__) {
+      console.log('[Connection] RELEASE DEBUG - WebSocket URL:', wsUrl);
+      console.log('[Connection] RELEASE DEBUG - Attempting to connect to:', wsUrl);
+    }
 
     // Use the platform's built-in WebSocket so TLS certificate and hostname
     // validation follow platform defaults (VSDK-909). The previous transport
@@ -299,8 +302,11 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     const result = url.toString();
     log.debug('[Connection]: Final WebSocket URL:', result);
 
-    // Console log for release debugging
-    console.log('[Connection] RELEASE DEBUG - Final WebSocket URL with params:', result);
+    // Release debug console log: dev builds only so release builds log
+    // nothing sensitive (VSDK-1316)
+    if (__DEV__) {
+      console.log('[Connection] RELEASE DEBUG - Final WebSocket URL with params:', result);
+    }
 
     return result;
   };
