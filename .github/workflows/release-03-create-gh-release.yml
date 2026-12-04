@@ -49,7 +49,7 @@ jobs:
 
     steps:
       - name: Checkout main with full history and tags
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: main
           fetch-depth: 0
@@ -129,7 +129,7 @@ jobs:
           fi
 
       - name: Sync Linear release
-        uses: linear/linear-release-action@v0
+        uses: linear/linear-release-action@cfd42077dccdc0c26a38589934e2aa11046f57b7 # v0
         with:
           access_key: ${{ secrets.LINEAR_ACCESS_KEY }}
           command: sync
@@ -167,7 +167,7 @@ jobs:
           create_release commons-sdk "$COMMONS_SDK_VERSION"
 
       - name: Complete Linear release
-        uses: linear/linear-release-action@v0
+        uses: linear/linear-release-action@cfd42077dccdc0c26a38589934e2aa11046f57b7 # v0
         with:
           access_key: ${{ secrets.LINEAR_ACCESS_KEY }}
           command: complete
