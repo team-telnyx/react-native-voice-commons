@@ -1130,9 +1130,6 @@ import React
                 payload,
                 messageKind: TelnyxVoipPushTelemetry.messageKind(forPayload: payload)
             )
-            // The cleanup delivery is handled natively, so its record cannot ride
-            // the incoming push handoff; keep it for the receipt recorder.
-            self.pendingCleanupDeliveryTelemetry = telemetry
 
             let callKitProvider = setupSynchronously()
 
@@ -1141,7 +1138,7 @@ import React
             let callUUID = TelnyxMissedCallPush.uuid(from: missedCallId)
             let callerName = TelnyxMissedCallPush.callerName(from: payload)
             let callerNumber = TelnyxMissedCallPush.callerNumber(from: payload)
-            let isAnsweredElsewhere = telemetry["message_kind"] == "answered_elsewhere"
+            let isAnsweredElsewhere = (telemetry["message_kind"] as? String) == "answered_elsewhere"
 
             if hasProcessedMissedCall(id: missedCallId) {
                 NSLog("TelnyxVoice: Suppressing duplicate missed call notification: \(missedCallId)")
@@ -1840,10 +1837,6 @@ import React
             // Call Report V2: correlation record captured at the genuine PushKit
             // callback and consumed once when the push is persisted.
             private var pendingDeliveryTelemetry: [String: Any] = [:]
-
-            // Call Report V2: correlation record for a cleanup (missed call /
-            // answered elsewhere) delivery, captured at its own PushKit callback.
-            private var pendingCleanupDeliveryTelemetry: [String: Any] = [:]
 
             private override init() {
                 super.init()

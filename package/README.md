@@ -20,6 +20,12 @@ npm install @telnyx/react-native-voice-sdk
 
 On iOS, run `pod install` and rebuild the native app after installing or upgrading the SDK.
 
+If your app links the Call Report V2 native adapter (`call-report-v2-native`, pod `TelnyxCallReportV2RN`), add the shared module's release podspec to your `ios/Podfile` target. CocoaPods Trunk is read-only, so `TelnyxSharedModule` 0.2.8 is not on Trunk:
+
+```ruby
+pod 'TelnyxSharedModule', :podspec => 'https://raw.githubusercontent.com/team-telnyx/telnyx-shared-module/0.2.8/TelnyxSharedModule.podspec'
+```
+
 ## Quick Start
 
 ```typescript
