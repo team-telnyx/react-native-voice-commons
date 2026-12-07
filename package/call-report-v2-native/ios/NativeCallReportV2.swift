@@ -110,7 +110,8 @@ final class NativeCallReportV2 {
             return try facts.callStarted(callHandle: string(record, "callHandle"), direction: string(record, "direction"),
                 trickleIce: boolean(record, "trickleIce"), forceRelay: boolean(record, "forceRelay"), isReattach: boolean(record, "isReattach"),
                 audioEnabled: boolean(record, "audioEnabled"), videoEnabled: boolean(record, "videoEnabled"),
-                iceServersCount: Int32(count), customIceServers: boolean(record, "customIceServers"), timestamp: timestamp)
+                iceServersCount: Int32(count), customIceServers: boolean(record, "customIceServers"), timestamp: timestamp,
+                callerNumber: nil, callerName: nil, destinationNumber: nil, preferredCodecs: nil, customHeaderNames: nil)
         case "peerCreated": return try facts.peerCreated(callHandle: string(record, "callHandle"), timestamp: timestamp)
         case "callState": return try facts.callState(callHandle: string(record, "callHandle"), state: string(record, "state"), timestamp: timestamp)
         case "stats":
@@ -131,7 +132,7 @@ final class NativeCallReportV2 {
         case "iceCandidate": return try facts.iceCandidate(callHandle: string(record, "call_handle"), candidateLine: string(record, "candidate_line"),
             side: string(record, "side"), relayProtocol: try textOrNull(record, "relay_protocol"), url: try textOrNull(record, "url"),
             signaled: boolOrNull(record, "signaled"), sinceGatheringStartedMs: try doubleOrNull(record, "since_gathering_started_ms"),
-            sdpMid: try textOrNull(record, "sdp_mid"), sdpMLineIndex: try intOrNull(record, "sdp_m_line_index").map({ Int32(truncating: $0) }),
+            sdpMid: try textOrNull(record, "sdp_mid"), sdpMLineIndex: try intOrNull(record, "sdp_m_line_index"),
             iceGatheringState: try textOrNull(record, "ice_gathering_state"), timestamp: timestamp)
         case "mediaSnapshot": return try facts.mediaSnapshot(callHandle: string(record, "call_handle"), json: string(record, "payload"), timestamp: timestamp)
         case "error": return try facts.error(callHandle: string(record, "call_handle"), name: try textOrNull(record, "name"),
