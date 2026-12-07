@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Image,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -24,6 +25,7 @@ import {
   useTelnyxVoice,
 } from '../react-voice-commons-sdk/src';
 import { demoColors, radii, sizes, spacing } from './demoTheme';
+import { ensureMicrophonePermission } from '../lib/mic-permission';
 import { InlineCallControls } from './InlineCallControls';
 import { DeveloperOptionsSheet } from './DeveloperOptionsSheet';
 import { VoipTokenFetcher } from './VoipTokenFetcher';
@@ -223,6 +225,8 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
     log('TelnyxLoginForm: Push token received:', nextToken);
     setPushToken(nextToken);
     AsyncStorage.setItem('@push_token', nextToken);
+    // Call Report V2: the platform push token was just observed by the host.
+    voipClient.notePushToken(Platform.OS === 'ios' ? 'apns' : 'fcm').catch(() => undefined);
   };
 
   const loadProfile = async () => {
@@ -486,6 +490,14 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
       return;
     }
 
+    if (!(await ensureMicrophonePermission())) {
+      Alert.alert(
+        'Microphone Required',
+        'Telnyx needs microphone access to make calls. Allow the permission and try again.'
+      );
+      return;
+    }
+
     try {
       setIsStartingCall(true);
       log('TelnyxLoginForm: Starting call to:', destinationNumber);
@@ -522,6 +534,14 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
 
   const handleAnswerCall = async () => {
     if (!activeCall) return;
+
+    if (!(await ensureMicrophonePermission())) {
+      Alert.alert(
+        'Microphone Required',
+        'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
+      );
+      return;
+    }
 
     try {
       await activeCall.answer();

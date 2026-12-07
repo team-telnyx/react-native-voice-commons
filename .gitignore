@@ -71,3 +71,18 @@ yarn.lock
 /react-voice-commons/voice-pn-module/android/.gradle
 /react-voice-commons/android/.idea
 /react-voice-commons/android/.gradle
+
+# Local V2 companion build/candidate artifacts and symlinked development modules
+node_modules
+package/call-report-v2-native/android/build/
+package/call-report-v2-native/android/.cxx/
+package/call-report-v2-native/LocalArtifacts/
+package/call-report-v2-native/tests/runtime/android/build/
+package/call-report-v2-native/tests/runtime/android/src/main/assets/*.bundle
+package/call-report-v2-native/tests/runtime/ios/Pods/
+package/call-report-v2-native/tests/runtime/ios/Podfile.lock
+package/call-report-v2-native/tests/runtime/ios/V2Probe.xcodeproj/
+package/call-report-v2-native/tests/runtime/ios/V2Probe.xcworkspace/
+package/call-report-v2-native/tests/runtime/ios/build/
+package/call-report-v2-native/tests/runtime/ios/*.bundle
+package/call-report-v2-native/tests/runtime/ios/.xcode.env*

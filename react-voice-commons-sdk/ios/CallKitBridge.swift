@@ -1114,11 +1114,26 @@ import React
             _ payload: [AnyHashable: Any],
             completion: (() -> Void)? = nil
         ) -> Bool {
-            guard TelnyxMissedCallPush.isMissedCallPayload(payload) else {
+            guard TelnyxMissedCallPush.isMissedCallPayload(payload)
+                || TelnyxVoipPushTelemetry.messageKind(forPayload: payload) == "answered_elsewhere"
+            else {
                 return false
             }
 
-            NSLog("TelnyxVoice: Missed call VoIP push received: \(payload)")
+            NSLog("TelnyxVoice: Cleanup VoIP push received: \(payload)")
+
+            // Call Report V2: this is the genuine PushKit delivery callback for a
+            // cleanup (missed call / answered elsewhere) push. It is a separate
+            // delivery, so it keeps its own correlation id; the id is minted here
+            // once, at the OS callback.
+            let telemetry = TelnyxVoipPushTelemetry.deliveryTelemetry(
+                payload,
+                messageKind: TelnyxVoipPushTelemetry.messageKind(forPayload: payload)
+            )
+            // The cleanup delivery is handled natively, so its record cannot ride
+            // the incoming push handoff; keep it for the receipt recorder.
+            self.pendingCleanupDeliveryTelemetry = telemetry
+
             let callKitProvider = setupSynchronously()
 
             let callId = TelnyxMissedCallPush.callId(from: payload)
@@ -1126,6 +1141,7 @@ import React
             let callUUID = TelnyxMissedCallPush.uuid(from: missedCallId)
             let callerName = TelnyxMissedCallPush.callerName(from: payload)
             let callerNumber = TelnyxMissedCallPush.callerNumber(from: payload)
+            let isAnsweredElsewhere = telemetry["message_kind"] == "answered_elsewhere"
 
             if hasProcessedMissedCall(id: missedCallId) {
                 NSLog("TelnyxVoice: Suppressing duplicate missed call notification: \(missedCallId)")
@@ -1141,6 +1157,22 @@ import React
                 return true
             }
 
+            // Durable receipt, recorded after the duplicate suppression so a
+            // redelivered cleanup push is not replayed twice: JS is not always
+            // running when the cleanup push lands, so the SDK replays this
+            // delivery from storage at its next start or call push handling —
+            // exactly once.
+            if let pushId = telemetry["push_id"] as? String {
+                TelnyxPushReceiptStore.recordReceipt(
+                    pushId: pushId,
+                    callId: callId,
+                    messageKind: telemetry["message_kind"] as? String,
+                    channel: telemetry["channel"] as? String ?? "apns_voip",
+                    provider: "apns",
+                    receivedAtMs: telemetry["callback_at_ms"] as? Double ?? 0
+                )
+            }
+
             let finishMissedCall = {
                 callKitProvider.reportCall(with: callUUID, endedAt: Date(), reason: .remoteEnded)
                 self.activeCalls.removeValue(forKey: callUUID)
@@ -1150,11 +1182,13 @@ import React
 
                 NSLog("TelnyxVoice: Ended stale CallKit call for missed call UUID: \(callUUID)")
                 self.clearPendingPushData(for: callId)
-                self.showMissedCallNotification(
-                    callerName: callerName,
-                    callerNumber: callerNumber,
-                    missedCallId: missedCallId
-                )
+                if !isAnsweredElsewhere {
+                    self.showMissedCallNotification(
+                        callerName: callerName,
+                        callerNumber: callerNumber,
+                        missedCallId: missedCallId
+                    )
+                }
                 self.markMissedCallProcessed(id: missedCallId)
                 completion?()
             }
@@ -1748,39 +1782,104 @@ import React
     // This class provides VoIP push notification handling for the main AppDelegate
     // It integrates with the react-voice-commons CallKit system
 
-    @objc public class TelnyxVoipPushHandler: NSObject {
-
-        @objc public static let shared = TelnyxVoipPushHandler()
-
-        private override init() {
-            super.init()
+    /// Call Report V2 helper: derives the correlation record for one PushKit
+    /// delivery at the genuine OS callback. Only observed fields are carried.
+    @objc public class TelnyxVoipPushTelemetry: NSObject {
+        /// What the push is about: the backend cleanup messages map to their own
+        /// message kinds; every other payload is an incoming call.
+        @objc public static func messageKind(forPayload payload: [AnyHashable: Any]) -> String {
+            let metadata = payload["metadata"] as? [AnyHashable: Any] ?? [:]
+            for container: [AnyHashable: Any] in [payload, metadata] {
+                guard let message = container["message"] as? String, !message.isEmpty else {
+                    continue
+                }
+                if message.caseInsensitiveCompare("Missed call!") == .orderedSame {
+                    return "missed_call"
+                }
+                if message.caseInsensitiveCompare("Answered Elsewhere") == .orderedSame {
+                    return "answered_elsewhere"
+                }
+            }
+            return "incoming_call"
         }
 
-        private func storePendingVoipPush(_ payload: [AnyHashable: Any]) {
-            do {
-                let jsonData = try JSONSerialization.data(withJSONObject: payload)
-                let jsonString = String(data: jsonData, encoding: .utf8) ?? ""
-
-                UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
-                UserDefaults.standard.set(jsonString, forKey: "pending_push_metadata")
-
-                let voipPushData = [
-                    "payload": payload
-                ]
-                let voipJsonData = try JSONSerialization.data(withJSONObject: voipPushData)
-                let voipJsonString = String(data: voipJsonData, encoding: .utf8) ?? ""
-                TelnyxCallKitManager.shared.writePendingVoipPush(voipJsonString)
-                UserDefaults.standard.synchronize()
-                NSLog(
-                    "[TelnyxVoipPushHandler] Stored VoIP push data after CallKit registration succeeded"
-                )
-            } catch {
-                NSLog("[TelnyxVoipPushHandler] Error converting VoIP payload to JSON: \(error)")
-                UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
-                UserDefaults.standard.set("{}", forKey: "pending_push_metadata")
-                TelnyxCallKitManager.shared.writePendingVoipPush("{\"payload\":{}}")
-                UserDefaults.standard.synchronize()
+        @objc public static func deliveryTelemetry(
+            _ payload: [AnyHashable: Any],
+            messageKind: String
+        ) -> [String: Any] {
+            let metadata = payload["metadata"] as? [String: Any] ?? [:]
+            let supplied = metadata["telnyx_telemetry_push_id"] as? String
+                ?? metadata["telnyx_push_id"] as? String
+            var telemetry: [String: Any] = [
+                "push_id": supplied ?? newPushId(),
+                "provider": "apns",
+                "channel": "apns_voip",
+                "callback_at_ms": Date().timeIntervalSince1970 * 1000,
+            ]
+            if !messageKind.isEmpty {
+                telemetry["message_kind"] = messageKind
             }
+            if let callId = (metadata["call_id"] as? String) ?? (payload["call_id"] as? String),
+               !callId.isEmpty {
+                telemetry["call_id"] = callId
+            }
+            return telemetry
+        }
+
+        private static func newPushId() -> String {
+            let time = UInt64(Date().timeIntervalSince1970 * 1000)
+            let random = UInt64.random(in: 0...UInt64.max)
+            return String(format: "push-%016llx-%016llx", time, random)
+        }
+    }
+
+        @objc public class TelnyxVoipPushHandler: NSObject {
+
+            @objc public static let shared = TelnyxVoipPushHandler()
+
+            // Call Report V2: correlation record captured at the genuine PushKit
+            // callback and consumed once when the push is persisted.
+            private var pendingDeliveryTelemetry: [String: Any] = [:]
+
+            // Call Report V2: correlation record for a cleanup (missed call /
+            // answered elsewhere) delivery, captured at its own PushKit callback.
+            private var pendingCleanupDeliveryTelemetry: [String: Any] = [:]
+
+            private override init() {
+                super.init()
+            }
+
+            private func storePendingVoipPush(_ payload: [AnyHashable: Any]) {
+                do {
+                    let jsonData = try JSONSerialization.data(withJSONObject: payload)
+                    let jsonString = String(data: jsonData, encoding: .utf8) ?? ""
+
+                    UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
+                    UserDefaults.standard.set(jsonString, forKey: "pending_push_metadata")
+
+                    var voipPushData: [String: Any] = [
+                        "payload": payload
+                    ]
+                    // Consume the delivery record captured at the PushKit callback.
+                    let telemetry = self.pendingDeliveryTelemetry
+                    self.pendingDeliveryTelemetry = [:]
+                    if !telemetry.isEmpty {
+                        voipPushData["telnyx_telemetry"] = telemetry
+                    }
+                    let voipJsonData = try JSONSerialization.data(withJSONObject: voipPushData)
+                    let voipJsonString = String(data: voipJsonData, encoding: .utf8) ?? ""
+                    TelnyxCallKitManager.shared.writePendingVoipPush(voipJsonString)
+                    UserDefaults.standard.synchronize()
+                    NSLog(
+                        "[TelnyxVoipPushHandler] Stored VoIP push data after CallKit registration succeeded"
+                    )
+                } catch {
+                    NSLog("[TelnyxVoipPushHandler] Error converting VoIP payload to JSON: \(error)")
+                    UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
+                    UserDefaults.standard.set("{}", forKey: "pending_push_metadata")
+                    TelnyxCallKitManager.shared.writePendingVoipPush("{\"payload\":{}}")
+                    UserDefaults.standard.synchronize()
+                }
         }
 
         /**
@@ -1821,6 +1920,36 @@ import React
                 completion: completion
             ) {
                 return
+            }
+
+            // Call Report V2: this is the genuine PushKit delivery callback. The
+            // correlation id and callback time travel with the stored push so a
+            // cold start can report the delivery exactly once per push message.
+            self.pendingDeliveryTelemetry = TelnyxVoipPushTelemetry.deliveryTelemetry(
+                payload.dictionaryPayload,
+                messageKind: "incoming_call"
+            )
+
+            // Durable receipt: when JS is not running the stored handoff may
+            // never be consumed, so the SDK replays this delivery from storage
+            // at its next start or call push handling — exactly once.
+            let incomingTelemetry = self.pendingDeliveryTelemetry
+            if let pushId = incomingTelemetry["push_id"] as? String {
+                TelnyxPushReceiptStore.recordReceipt(
+                    pushId: pushId,
+                    callId: incomingTelemetry["call_id"] as? String,
+                    messageKind: incomingTelemetry["message_kind"] as? String,
+                    channel: incomingTelemetry["channel"] as? String ?? "apns_voip",
+                    provider: "apns",
+                    receivedAtMs: incomingTelemetry["callback_at_ms"] as? Double ?? 0
+                )
+                // The incoming delivery's push id is the correlation target for
+                // any later missed_call / answered_elsewhere push of this call.
+                TelnyxPushReceiptStore.rememberIncomingPushId(
+                    callId: incomingTelemetry["call_id"] as? String,
+                    pushId: pushId,
+                    recordedAtMs: incomingTelemetry["callback_at_ms"] as? Double ?? 0
+                )
             }
 
             // Configure audio session early for VoIP call

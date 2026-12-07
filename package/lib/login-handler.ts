@@ -115,6 +115,8 @@ export class LoginHandler {
       return null;
     }
 
+    this.connection.observeV2?.({ kind: 'gateway', state: gatewayResponse.result.params.state, timestamp: new Date().toISOString() });
+
     // Capture call_report_id from REGED params for call report authentication
     const callReportId = gatewayResponse.result?.params?.call_report_id;
     if (callReportId) {
@@ -180,6 +182,7 @@ export class LoginHandler {
 
   private onSocketMessage = (msg: unknown) => {
     if (isClientReadyEvent(msg)) {
+      if (this.clientIsReady) this.connection.observeV2?.({ kind: 'clientReady', timestamp: new Date().toISOString() });
       this.clientIsReady?.resolve(true);
     }
   };

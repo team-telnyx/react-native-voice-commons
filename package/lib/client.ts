@@ -1,9 +1,10 @@
+import { v2ObservationNow } from './call-report-v2';
 import NetInfo, { NetInfoState, NetInfoSubscription } from '@react-native-community/netinfo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { EventEmitter } from 'eventemitter3';
 import log from 'loglevel';
 import uuid from 'uuid-random';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { Call } from './call';
 import type { CallRecoveryHooks } from './call';
 import { DEFAULT_SIGNALING_HEALTH_MONITOR_CONFIG } from './signaling-health-monitor';
@@ -104,6 +105,37 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private reconnectionTimeoutHandle: any = null;
   private reconnectionSessionId: string | null = null; // Store sessionId during reconnection
   private connectionGeneration: number = 0;
+  private v2AppStateSubscription?: { remove(): void };
+
+  /**
+   * Call Report V2: the answer/decline requested at the SDK boundary for a
+   * push-notification action. The push correlation comes from the host's
+   * delivery registry when it knows the call; otherwise it stays absent.
+   */
+  private observeV2CallAction(callId: string | null | undefined, action: 'answer' | 'decline'): void {
+    const owner = this.options.callReportV2;
+    if (!owner) return;
+    void owner
+      .reportCallAction({
+        action,
+        observationSource: 'sdk_entry',
+        interactionSource: 'host_ui',
+        callId: callId ?? undefined,
+      })
+      .catch(() => log.warn('[CallReportV2] Call action fact rejected'));
+  }
+
+  private observeV2AppLifecycle(): void {
+    const owner = this.options.callReportV2;
+    if (!owner || this.v2AppStateSubscription) return;
+    const observe = (state: string) => {
+      if (state !== 'active' && state !== 'background' && state !== 'inactive') return;
+      void owner.submit([{ kind: 'appState', state: state === 'active' ? 'foreground' : 'background',
+        timestamp: new Date().toISOString() }]).catch(() => log.warn('[CallReportV2] Application fact rejected'));
+    };
+    observe(AppState.currentState);
+    this.v2AppStateSubscription = AppState.addEventListener('change', observe);
+  }
 
   // Active-call ICE restart recovery (VSDK-679)
   // True while a recovery fallback owns the reconnect flow.
@@ -209,6 +241,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
   constructor(opts: ClientOptions) {
     super();
+    const v2ConstructionStart = opts.callReportV2 ? v2ObservationNow() : 0;
     this.options = opts;
 
     if (Boolean(opts.sdkName) !== Boolean(opts.sdkVersion)) {
@@ -242,6 +275,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         .then((state) => {
           this.lastNetworkType = state.type;
           log.debug('[TelnyxRTC] Initial network type set to:', state.type);
+          this.observeV2NetworkState(state, true);
         })
         .catch((error) => {
           log.warn('[TelnyxRTC] Failed to fetch initial network state:', error);
@@ -250,6 +284,12 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       this.netInfoSubscription = NetInfo.addEventListener(this.onNetInfoStateChange);
     } catch (error) {
       log.warn('[TelnyxRTC] NetInfo not available, network monitoring disabled:', error);
+    }
+
+    this.observeV2AppLifecycle();
+    if (opts.callReportV2) {
+      void opts.callReportV2.submit([{ kind: 'sdkCreated', durationMs: Math.max(0, v2ObservationNow() - v2ConstructionStart),
+        timestamp: new Date().toISOString() }]).catch(() => log.warn('[CallReportV2] SDK creation fact rejected'));
     }
   }
 
@@ -809,8 +849,20 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       return;
     }
 
+    this.observeV2AppLifecycle();
     const connectionGeneration = (this.connectionGeneration += 1);
     this.explicitDisconnectRequested = false;
+    // Configure the current account before resuming a previously suspended owner. V2
+    // failure is isolated from the signaling connection and never prevents login.
+    const v2 = this.options.callReportV2;
+    if (v2) {
+      const auth = this.options.login && this.options.password
+        ? v2.configureSip(this.options.login, this.options.password)
+        : this.options.login_token ? v2.configureToken(this.options.login_token) : Promise.resolve();
+      void auth.then(() => {
+        if (this.connectionGeneration === connectionGeneration && !this.explicitDisconnectRequested) return v2.resumeTelemetry();
+      }).catch(() => log.warn('[CallReportV2] Native resume rejected'));
+    }
     log.debug('[TelnyxRTC] Starting connection process...');
 
     // Store login configuration for potential reconnection
@@ -846,7 +898,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
           pushVoiceSDKId
         );
       }
-      this.connection = new Connection(pushVoiceSDKId, this.options.environment);
+      this.connection = new Connection(pushVoiceSDKId, this.options.environment, this.options.callReportV2);
     } else {
       log.debug('[TelnyxRTC] Creating standard connection');
       if (__DEV__) {
@@ -857,12 +909,13 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
           pushVoiceSDKId
         );
       }
-      this.connection = new Connection(undefined, this.options.environment);
+      this.connection = new Connection(undefined, this.options.environment, this.options.callReportV2);
     }
 
     // Store reference to this client in the connection for CallKit UUID access
     this.connection._client = this;
 
+    this.connection.callReportV2 = this.options.callReportV2;
     log.debug('[TelnyxRTC] Setting up connection event listeners');
     this.connection.addListener('telnyx.socket.message', this.onSocketMessage);
     // Socket error/close are propagated as `telnyx.client.error` so consumers
@@ -979,6 +1032,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     this.sessionId = await this.loginHandler.login(this.options, (sessionId) => {
       if (this.connectionGeneration === connectionGeneration) {
         this.sessionId = sessionId;
+        // This is the server-confirmed login response, before clientReady/gateway.
+        // Bind identity now so those typed events carry the real session IDs.
+        if (sessionId && this.options.callReportV2) this.connection?.setCallReportV2Context(connectionGeneration, sessionId,
+          this.options.login && this.options.password ? this.options.login.startsWith('gencred') ? 'gencred' : 'sip_credentials' : 'token');
       }
     });
     this.throwIfConnectCanceled(connectionGeneration);
@@ -987,6 +1044,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       throw new Error('Login failed. Please check your credentials and try again.');
     }
 
+    if (this.options.callReportV2) {
+      this.connection?.setCallReportV2Context(connectionGeneration, this.sessionId,
+        this.options.login && this.options.password ? this.options.login.startsWith('gencred') ? 'gencred' : 'sip_credentials' : 'token');
+    }
     log.debug('[TelnyxRTC] Login successful, session ID:', this.sessionId);
 
     // Don't send attach call if we expect an invite to come through
@@ -1031,6 +1092,9 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     this.connectionGeneration += 1;
 
     if (!fromReconnection) {
+      this.v2AppStateSubscription?.remove();
+      this.v2AppStateSubscription = undefined;
+      void this.options.callReportV2?.suspendTelemetry().catch(() => log.warn('[CallReportV2] Native suspend rejected'));
       this.stopActiveCallHealthCheckTimer();
       for (const call of this.calls.values()) {
         call.cancelRecovery('client-disconnect');
@@ -1397,8 +1461,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
           incomingCall.state
         );
         if (action === 'answer') {
+          this.observeV2CallAction(incomingCall.callId, 'answer');
           incomingCall.answer();
         } else if (action === 'reject') {
+          this.observeV2CallAction(incomingCall.callId, 'decline');
           incomingCall.hangup();
           // Push action already rejected this call — bye was sent, the call
           // is in 'ended' state. Don't surface it to consumers as an
@@ -1508,6 +1574,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       },
       inviteCustomHeaders: msg.params.dialogParams?.custom_headers || null,
       initialState: 'connecting', // Set initial state to connecting
+      isReattach: true,
       debug: this.options.debug,
       enableQualityMetrics: this.options.enableQualityMetrics,
       callReportConfig: this.getCallReportConfig(),
@@ -1699,6 +1766,28 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     targetCall.handleRemoteEndOfCandidates();
   };
 
+  /**
+   * Call Report V2: one `network_changed` observation per NetInfo state.
+   * Offline hosts report `network_type: "none"`; unrecognized connection
+   * types collapse to `unknown` on the bridge.
+   */
+  private observeV2NetworkState(state: NetInfoState, initial: boolean): void {
+    const owner = this.options.callReportV2;
+    if (!owner) return;
+    const online = state.isConnected === true && state.isInternetReachable !== false;
+    const canonical = new Set(['cellular', 'wifi', 'ethernet', 'vpn']);
+    const networkType = online
+      ? (typeof state.type === 'string' && canonical.has(state.type) ? state.type : 'unknown')
+      : 'none';
+    void owner.reportNetworkChanged({
+      networkType,
+      online,
+      ...(initial ? { initial: true } : {}),
+      ...(online && typeof state.type === 'string' && state.type.length > 0 ? { connectionType: state.type } : {}),
+      trigger: 'netinfo',
+    }).catch(() => log.warn('[CallReportV2] Network fact rejected'));
+  }
+
   private onNetInfoStateChange = (state: NetInfoState) => {
     log.debug(`[TelnyxRTC] Network state changed:`, {
       isConnected: state.isConnected,
@@ -1706,6 +1795,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       type: state.type,
       details: state.details,
     });
+    this.observeV2NetworkState(state, false);
 
     // Handle complete network loss
     if (state.isInternetReachable === false || state.isConnected === false) {

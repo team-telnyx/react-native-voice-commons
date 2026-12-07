@@ -11,6 +11,7 @@ import {
   VolumeX,
 } from 'lucide-react-native';
 import { Call, TelnyxCallState, VoicePnBridge } from '../react-voice-commons-sdk/src';
+import { ensureMicrophonePermission } from '../lib/mic-permission';
 import { demoColors, radii, spacing } from './demoTheme';
 
 type InlineCallControlsProps = {
@@ -126,6 +127,18 @@ export function InlineCallControls({
 
   const handleWaitingCall = async (action: 'decline' | 'endAndAccept' | 'holdAndAccept') => {
     if (!waitingCall || !ongoingCall || isHandlingWaitingCall) return;
+
+    // Accepting requires the microphone; check before disturbing the ongoing call.
+    if (action !== 'decline') {
+      const micGranted = await ensureMicrophonePermission();
+      if (!micGranted) {
+        Alert.alert(
+          'Microphone Required',
+          'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
+        );
+        return;
+      }
+    }
 
     setIsHandlingWaitingCall(true);
     // Set only when this action put the ongoing call on hold, so a failed accept

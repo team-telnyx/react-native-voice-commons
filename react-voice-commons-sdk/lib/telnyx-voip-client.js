@@ -64,6 +64,8 @@ const session_manager_1 = require('./internal/session/session-manager');
 const signaling_environment_1 = require('./internal/signaling-environment');
 const call_state_controller_1 = require('./internal/calls/call-state-controller');
 const voice_pn_bridge_1 = require('./internal/voice-pn-bridge');
+const call_report_v2_1 = require('./internal/call-report-v2');
+const react_native_voice_sdk_1 = require('@telnyx/react-native-voice-sdk');
 const ice_servers_storage_1 = require('./internal/ice-servers-storage');
 const secure_storage_1 = require('./internal/secure-storage');
 const USE_TRICKLE_ICE_STORAGE_KEY = '@use_trickle_ice';
@@ -83,6 +85,53 @@ const LEGACY_CALLKIT_ANSWER_KEY = '__legacy_callkit_answer__';
  * into their chosen state management solution naturally.
  */
 class TelnyxVoipClient {
+  /**
+   * Opt-in Call Report V2 telemetry owner for this client. The facade is only
+   * created when `enableCallReportsV2` is set; every observation helper is a
+   * no-op without it, so push flows stay unchanged for V1-only hosts.
+   */
+  get callReportV2() {
+    return this._callReportV2;
+  }
+  /**
+   * Record that a usable push token was observed. Hosts that fetch their own
+   * FCM token (Android) or observe PushKit registration call this once per
+   * observation; the facade reports `push_registration.token_available`.
+   */
+  async notePushToken(provider) {
+    await this._callReportV2.noteTokenAvailable(provider);
+  }
+  /** Subscribes to the native push relays so V2 observations stay genuine. */
+  _observeNativePushEvents() {
+    try {
+      const { DeviceEventEmitter } = require('react-native');
+      this._nativePushSubscriptions.push(
+        DeviceEventEmitter.addListener('TelnyxPushDelivered', (event) => {
+          void this._callReportV2.noteDelivered({
+            metadata: event?.metadata ?? (event?.callId ? { call_id: event.callId } : null),
+            source: 'fcm_callback',
+            provider: 'fcm',
+            channel: typeof event?.channel === 'string' ? event.channel : 'fcm_data',
+            callbackEpochMs:
+              typeof event?.callbackAtMs === 'number' ? event.callbackAtMs : undefined,
+            pushId: typeof event?.pushId === 'string' ? event.pushId : undefined,
+            messageKind: event?.messageKind,
+          });
+        })
+      );
+      this._nativePushSubscriptions.push(
+        DeviceEventEmitter.addListener('TelnyxPushDiagnostic', (event) => {
+          if (event?.kind === 'fcm_messages_deleted') {
+            void this._callReportV2.noteFcmMessagesDeleted();
+          }
+        })
+      );
+    } catch (error) {
+      if (this._options.debug) {
+        console.log('TelnyxVoipClient: Native push telemetry relay unavailable', error);
+      }
+    }
+  }
   /**
    * Check if the app was launched from a push notification.
    *
@@ -110,12 +159,16 @@ class TelnyxVoipClient {
    */
   constructor(options = {}) {
     this._pendingCallKitAnswers = new Map();
+    this._callReportV2 = new call_report_v2_1.CallReportV2Telemetry();
+    this._callReportV2Instance = null;
+    this._nativePushSubscriptions = [];
     this._disposed = false;
     this._options = {
       enableAppStateManagement: true,
       debug: false,
       useTrickleIce: false,
       environment: 'production',
+      enableCallReportsV2: true,
       ...options,
     };
     // Initialize core components
@@ -125,6 +178,13 @@ class TelnyxVoipClient {
     this._callStateController = new call_state_controller_1.CallStateController(
       this._sessionManager
     );
+    // Call Report V2 reporting owner for the sessions this client creates. The
+    // provider resolves lazily per connect so the telemetry environment always
+    // matches the signaling environment that the session actually uses.
+    this._sessionManager.setCallReportV2Telemetry(this._callReportV2);
+    this._sessionManager.setCallReportV2Provider(async (config) =>
+      this._ensureCallReportV2(config)
+    );
     // Set up callback to initialize call state controller listeners when client is ready
     this._sessionManager.setOnClientReady(() => {
       console.log(
@@ -132,6 +192,15 @@ class TelnyxVoipClient {
       );
       this._flushPendingCallKitAnswers();
       this._callStateController.initializeClientListeners();
+    });
+    // Relay genuine native push boundaries into the V2 observation families.
+    // When the engine is down the native side stores the record instead, so a
+    // cold start can report the delivery with its original callback time.
+    this._observeNativePushEvents();
+    this._callReportV2.setPushCorrelationSources({
+      receiptsTaker: () => voice_pn_bridge_1.VoicePnBridge.takePendingPushReceipts(),
+      incomingPushIdResolver: (callId) =>
+        voice_pn_bridge_1.VoicePnBridge.getIncomingPushIdForCall(callId),
     });
     // Clear any tracked calls when the session disconnects, so ghosts
     // don't accumulate across background → foreground reconnect cycles.
@@ -536,6 +605,10 @@ class TelnyxVoipClient {
       console.log('TelnyxVoipClient: Handling push notification:', payload);
     }
     try {
+      // Deliveries the native side stored while JS was down are replayed
+      // before this push is processed, so the call's delivery correlation id
+      // is adopted from the receipt before any observation resolves.
+      await this._callReportV2.replayPendingPushReceipts();
       // SessionManager owns the entire push lifecycle: it disposes any prior
       // client, loads stored credentials if needed, and rebuilds the
       // TelnyxRTC bound to THIS push's voice_sdk_id. We deliberately do not
@@ -660,6 +733,15 @@ class TelnyxVoipClient {
       } finally {
         this._pendingCallKitAnswers.clear();
         this._callStateController.dispose();
+        for (const subscription of this._nativePushSubscriptions) {
+          try {
+            subscription.remove();
+          } catch {
+            // Listeners already detached.
+          }
+        }
+        this._nativePushSubscriptions = [];
+        await this._callReportV2.shutdown();
       }
     })();
     return this._disposePromise;
@@ -707,6 +789,9 @@ class TelnyxVoipClient {
     if (this._options.debug) {
       console.log('TelnyxVoipClient: Using PushKit token from native storage');
     }
+    // A genuine PushKit token was just observed; the V2 owner records it as
+    // token availability when enabled.
+    void this._callReportV2.noteTokenAvailable('apns');
     return {
       ...config,
       pushNotificationDeviceToken: nativePushToken,
@@ -863,6 +948,45 @@ class TelnyxVoipClient {
     if (this._disposed) {
       throw new Error('TelnyxVoipClient has been disposed');
     }
+  }
+  /**
+   * Resolve the Call Report V2 reporting owner for a session. The telemetry
+   * environment follows the same rule as the Flutter SDK: only a non-default
+   * explicit environment wins, otherwise it derives from the signaling host,
+   * so a DEV session never reports production telemetry.
+   */
+  async _ensureCallReportV2(config) {
+    if (!this._options.enableCallReportsV2) {
+      return null;
+    }
+    const environment = config.environment ?? this._options.environment ?? 'production';
+    const loginType = (0, config_1.isCredentialConfig)(config)
+      ? config.sipUser.startsWith('gencred')
+        ? 'gencred'
+        : 'sip_credentials'
+      : 'token';
+    let sdkInstanceId = this._callReportV2Instance;
+    if (!sdkInstanceId) {
+      sdkInstanceId = await (0, call_report_v2_1.loadOrCreateSdkInstanceId)();
+      this._callReportV2Instance = sdkInstanceId;
+    }
+    const facade = await this._callReportV2.session({
+      ...(environment !== 'production' ? { environment } : {}),
+      signalingHost: (0, react_native_voice_sdk_1.resolveSignalingHost)(environment),
+      loginType,
+      sdkInstanceId,
+    });
+    if (facade) {
+      if (config.pushNotificationDeviceToken) {
+        await this._callReportV2.notePushRegistrationConfigured(
+          react_native_1.Platform.OS === 'ios' ? 'apns' : 'fcm'
+        );
+      }
+      // V2 start replays every pending delivery the native side stored while
+      // JS was down; the take-and-delete store keeps each exactly once.
+      await this._callReportV2.replayPendingPushReceipts();
+    }
+    return facade;
   }
 }
 exports.TelnyxVoipClient = TelnyxVoipClient;

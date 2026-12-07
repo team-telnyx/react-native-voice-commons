@@ -1,4 +1,6 @@
 module.exports = {
+  resolveSignalingHost: (environment) =>
+    environment === 'development' ? 'wss://rtcdev.telnyx.com' : 'wss://rtc.telnyx.com',
   TelnyxRTC: jest.fn(() => ({
     connect: jest.fn(),
     disconnect: jest.fn(),
@@ -24,4 +26,21 @@ module.exports = {
     HELD: 'held',
     ENDED: 'ended',
   },
+  CallReportV2Client: jest.fn(() => ({
+    sdkInstanceId: 'mock-sdk-instance',
+    setNativePushContextProvider: jest.fn(),
+    submit: jest.fn().mockResolvedValue(undefined),
+    reportPushRegistration: jest.fn().mockResolvedValue(undefined),
+    reportPushNotificationReceived: jest.fn().mockResolvedValue(undefined),
+    reportPushNotificationProcessingStarted: jest.fn().mockResolvedValue(undefined),
+    reportPushNotificationProcessingResult: jest.fn().mockResolvedValue(undefined),
+    reportCallNotification: jest.fn().mockResolvedValue(undefined),
+    reportPushAttachmentStarted: jest.fn().mockResolvedValue('mock-attempt'),
+    reportPushAttachmentResult: jest.fn().mockResolvedValue(undefined),
+    reportCallAction: jest.fn().mockResolvedValue(undefined),
+    reportPushDiagnostic: jest.fn().mockResolvedValue(undefined),
+    suspendTelemetry: jest.fn().mockResolvedValue(undefined),
+    resumeTelemetry: jest.fn().mockResolvedValue(undefined),
+    shutdown: jest.fn().mockResolvedValue(undefined),
+  })),
 };

@@ -14,7 +14,7 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
-        
+
         Log.d(tag, "FCM message received from: ${remoteMessage.from}")
         Log.d(tag, "FCM message data: ${remoteMessage.data}")
 
@@ -30,11 +30,33 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
 
         if (isTelnyxVoiceMessage) {
             Log.d(tag, "Handling as Telnyx voice push notification")
-            
+
+            // Call Report V2: record the genuine FCM delivery callback for the
+            // six native push families. The relay reaches JS only while the
+            // engine is alive; the stored record covers cold starts. Each
+            // delivery is one push message, so it mints one push id here and
+            // every observation this delivery produces reuses it.
+            val message = remoteMessage.data.get("message")
+            val isMissedCall = message?.equals("Missed call!", ignoreCase = true) == true
+            val isAnsweredElsewhere = message?.equals("Answered Elsewhere", ignoreCase = true) == true
+            val messageKind = when {
+                isMissedCall -> "missed_call"
+                isAnsweredElsewhere -> "answered_elsewhere"
+                else -> "incoming_call"
+            }
+            TelnyxPushTelemetry.recordDelivery(
+                this,
+                metadataOrNull = remoteMessage.data["metadata"],
+                callId = remoteMessage.data["call_id"] ?: remoteMessage.data["telnyx_call_id"],
+                messageKind = messageKind,
+                channel = "fcm_data"
+            )
+
             // Check if this is a missed call notification
-            val isMissedCall = remoteMessage.data.get("message") == "Missed call!"
             if (isMissedCall) {
                 handleTelnyxMissedCall(remoteMessage)
+            } else if (isAnsweredElsewhere) {
+                handleTelnyxAnsweredElsewhere(remoteMessage)
             } else {
                 handleTelnyxVoicePush(remoteMessage)
             }
@@ -48,6 +70,15 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
         super.onNewToken(token)
         Log.d(tag, "FCM token refreshed: $token")
         handleTokenRefresh(token)
+    }
+
+    /**
+     * The OS removed FCM messages from the store. The callback carries no
+     * message ids or counts, so the observation stays unscoped.
+     */
+    override fun onDeletedMessages() {
+        super.onDeletedMessages()
+        TelnyxPushTelemetry.notifyFcmMessagesDeleted(this)
     }
 
     /**
@@ -105,6 +136,30 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
             Log.d(tag, "Telnyx missed call notification processed successfully")
         } catch (e: Exception) {
             Log.e(tag, "Error handling Telnyx missed call notification", e)
+        }
+    }
+
+    /**
+     * Handle Telnyx answered-elsewhere notifications: dismiss the ringing
+     * experience without presenting a missed-call entry.
+     */
+    protected open fun handleTelnyxAnsweredElsewhere(remoteMessage: RemoteMessage) {
+        try {
+            Log.d(tag, "Processing Telnyx answered-elsewhere notification")
+
+            val notificationHelper = TelnyxNotificationHelper(this)
+            notificationHelper.hideIncomingCallNotification()
+            notificationHelper.hideOngoingCallNotification()
+
+            try {
+                stopService(Intent(this, CallForegroundService::class.java))
+            } catch (e: Exception) {
+                Log.e(tag, "Failed to stop CallForegroundService for answered elsewhere", e)
+            }
+
+            Log.d(tag, "Telnyx answered-elsewhere notification processed successfully")
+        } catch (e: Exception) {
+            Log.e(tag, "Error handling Telnyx answered-elsewhere notification", e)
         }
     }
 

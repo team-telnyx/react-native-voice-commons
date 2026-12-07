@@ -21,6 +21,7 @@ import {
   TelnyxCallState,
 } from '../react-voice-commons-sdk/src';
 import { demoColors, radii, sizes, spacing } from './demoTheme';
+import { ensureMicrophonePermission } from '../lib/mic-permission';
 import { InlineCallControls } from './InlineCallControls';
 
 interface TelnyxDialerProps {
@@ -114,6 +115,14 @@ export const TelnyxDialer: React.FC<TelnyxDialerProps> = ({ debug = false }) => 
       return;
     }
 
+    if (!(await ensureMicrophonePermission())) {
+      Alert.alert(
+        'Microphone Required',
+        'Telnyx needs microphone access to make calls. Allow the permission and try again.'
+      );
+      return;
+    }
+
     try {
       setIsStartingCall(true);
       log('TelnyxDialer: Starting call to:', destinationNumber);
@@ -150,6 +159,14 @@ export const TelnyxDialer: React.FC<TelnyxDialerProps> = ({ debug = false }) => 
 
   const handleAnswerCall = async () => {
     if (!activeCall) return;
+
+    if (!(await ensureMicrophonePermission())) {
+      Alert.alert(
+        'Microphone Required',
+        'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
+      );
+      return;
+    }
 
     try {
       await activeCall.answer();

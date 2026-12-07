@@ -4,10 +4,23 @@ export interface CallActionEvent {
   callId?: string;
   timestamp: number;
 }
-export interface VoicePnBridgeInterface {
+/** One durable push-delivery receipt persisted by the native push callback. */
+export interface PendingPushReceiptRecord {
+  push_id?: string;
+  call_id?: string;
+  message_kind?: string;
+  channel?: string;
+  provider?: string;
+  received_at_ms?: number;
+}
+interface VoicePnBridgeInterface {
+  takePendingPushReceipts(): Promise<string | null>;
+  getIncomingPushIdForCall(callId: string): Promise<string | null>;
   getPendingPushAction(): Promise<{
     action: string | null;
     metadata: string | null;
+    /** Call Report V2 push-delivery record for the most recent voice push (Android). */
+    telemetry?: string | null;
   }>;
   setPendingPushAction(action: string, metadata: string): Promise<boolean>;
   clearPendingPushAction(): Promise<boolean>;
@@ -45,11 +58,25 @@ declare const NativeBridge: VoicePnBridgeInterface;
  */
 export declare class VoicePnBridge {
   /**
+   * Call Report V2: takes (and deletes) every durable pending push receipt so
+   * the SDK can replay each delivery exactly once. Ids and timestamps only.
+   */
+  static takePendingPushReceipts(): Promise<PendingPushReceiptRecord[]>;
+  /**
+   * Get any pending push notification action from native side
+   */
+  /**
+   * The recorded incoming push id for a call id, or null when unknown or
+   * expired. Unknown mappings are never synthesized from the call id.
+   */
+  static getIncomingPushIdForCall(callId: string): Promise<string | null>;
+  /**
    * Get any pending push notification action from native side
    */
   static getPendingPushAction(): Promise<{
     action?: string;
     metadata?: string;
+    telemetry?: string;
   }>;
   /**
    * Set a pending push notification action to native side

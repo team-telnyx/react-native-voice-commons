@@ -9,6 +9,35 @@ exports.VoicePnBridgeNative = NativeBridge;
  */
 class VoicePnBridge {
   /**
+   * Call Report V2: takes (and deletes) every durable pending push receipt so
+   * the SDK can replay each delivery exactly once. Ids and timestamps only.
+   */
+  static async takePendingPushReceipts() {
+    try {
+      const raw = await NativeBridge.takePendingPushReceipts();
+      return parsePendingPushReceipts(raw);
+    } catch (error) {
+      console.error('VoicePnBridge: Error taking pending push receipts:', error);
+      return [];
+    }
+  }
+  /**
+   * Get any pending push notification action from native side
+   */
+  /**
+   * The recorded incoming push id for a call id, or null when unknown or
+   * expired. Unknown mappings are never synthesized from the call id.
+   */
+  static async getIncomingPushIdForCall(callId) {
+    if (!callId) return null;
+    try {
+      return (await NativeBridge.getIncomingPushIdForCall(callId)) || null;
+    } catch (error) {
+      console.error('VoicePnBridge: Error reading the incoming push id:', error);
+      return null;
+    }
+  }
+  /**
    * Get any pending push notification action from native side
    */
   static async getPendingPushAction() {
@@ -17,6 +46,7 @@ class VoicePnBridge {
       return {
         action: result?.action || undefined,
         metadata: result?.metadata || undefined,
+        telemetry: result?.telemetry || undefined,
       };
     } catch (error) {
       console.error('VoicePnBridge: Error getting pending push action:', error);
@@ -329,3 +359,17 @@ class VoicePnBridge {
   }
 }
 exports.VoicePnBridge = VoicePnBridge;
+/**
+ * Parses a stored receipts JSON array. Malformed or non-array input yields no
+ * receipts; the replay is skipped rather than guessed.
+ */
+function parsePendingPushReceipts(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry) => !!entry && typeof entry === 'object');
+  } catch {
+    return [];
+  }
+}

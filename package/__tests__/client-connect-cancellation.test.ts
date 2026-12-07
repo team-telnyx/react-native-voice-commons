@@ -37,6 +37,7 @@ jest.mock('../lib/connection', () => ({
     addListener: jest.fn(),
     removeListener: jest.fn(),
     close: jest.fn(),
+    setCallReportV2Context: jest.fn(),
   })),
 }));
 
@@ -76,7 +77,8 @@ describe('TelnyxRTC connect cancellation', () => {
       });
     };
 
-    const client = new TelnyxRTC({ login: 'sip-user', password: 'sip-password' });
+    const owner = { configureSip: jest.fn().mockResolvedValue(undefined), resumeTelemetry: jest.fn().mockResolvedValue(undefined), submit: jest.fn().mockResolvedValue(undefined) };
+    const client = new TelnyxRTC({ login: 'sip-user', password: 'sip-password', callReportV2: owner as any });
     const connectResult = client.connect();
 
     await Promise.resolve();
@@ -86,6 +88,8 @@ describe('TelnyxRTC connect cancellation', () => {
     }
 
     expect(client.sessionId).toBe('early-sessid');
+    const connection = (Connection as jest.Mock).mock.results[0].value;
+    expect(connection.setCallReportV2Context).toHaveBeenCalledWith(1, 'early-sessid', 'sip_credentials');
 
     finishLogin?.('early-sessid');
     await connectResult;
@@ -111,4 +115,23 @@ describe('TelnyxRTC connect cancellation', () => {
     expect(connectError?.message).toBe('TelnyxRTC connection has been canceled');
     expect(Connection).not.toHaveBeenCalled();
   });
+});
+
+test('explicit disconnect suspends telemetry and cancels late authentication resume', async () => {
+  let finishAuth!: () => void;
+  const owner = {
+    configureSip: jest.fn().mockResolvedValue(undefined), submit: jest.fn().mockResolvedValue(undefined),
+    suspendTelemetry: jest.fn().mockResolvedValue(undefined), resumeTelemetry: jest.fn().mockResolvedValue(undefined),
+  };
+  const client = new TelnyxRTC({ login: 'user', password: 'password', callReportV2: owner as any });
+  expect(owner.configureSip).not.toHaveBeenCalled(); // Construction isn't a signaling login attempt.
+  owner.configureSip.mockImplementationOnce(() => new Promise<void>(resolve => { finishAuth = resolve; }));
+  const connecting = client.connect().catch(() => {});
+  client.disconnect();
+  finishAuth();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  expect(owner.suspendTelemetry).toHaveBeenCalledTimes(1);
+  expect(owner.resumeTelemetry).not.toHaveBeenCalled();
+  mockResolvePushState?.(null);
+  await connecting;
 });

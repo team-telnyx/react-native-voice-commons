@@ -1,0 +1,59 @@
+buildscript {
+  repositories { google(); mavenCentral() }
+  dependencies {
+    classpath "com.android.tools.build:gradle:8.7.3"
+    classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:${rootProject.ext.has('kotlinVersion') ? rootProject.ext.kotlinVersion : '1.9.23'}"
+  }
+}
+
+apply plugin: "com.android.library"
+apply plugin: "org.jetbrains.kotlin.android"
+apply from: "../nitrogen/generated/android/TelnyxCallReportV2RN+autolinking.gradle"
+
+android {
+  namespace "com.telnyx.callreportv2.rn"
+  compileSdk (rootProject.ext.has('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 35)
+  if (rootProject.ext.has('ndkVersion')) {
+    ndkVersion rootProject.ext.ndkVersion
+  }
+  defaultConfig {
+    minSdk 24
+    ndk {
+      abiFilters(*((rootProject.findProperty('reactNativeArchitectures') ?: 'armeabi-v7a,arm64-v8a,x86,x86_64').split(',')))
+    }
+    externalNativeBuild {
+      cmake { arguments "-DANDROID_STL=c++_shared" }
+    }
+  }
+  externalNativeBuild {
+    cmake { path "CMakeLists.txt" }
+  }
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+  kotlinOptions { jvmTarget = "17" }
+  buildFeatures { prefab true }
+  // Dependencies own these native libraries. Repackaging them here causes duplicate
+  // JNI paths when the companion and the RN/Nitro modules autolink into one app.
+  packagingOptions {
+    excludes += ["**/libc++_shared.so", "**/libfbjni.so", "**/libjsi.so",
+                 "**/libreactnative.so", "**/libNitroModules.so"]
+  }
+}
+
+repositories {
+  maven { url "https://jitpack.io" }
+  google()
+  mavenCentral()
+}
+
+dependencies {
+  implementation "com.facebook.react:react-android"
+  implementation "com.facebook.fbjni:fbjni:0.7.0"
+  implementation project(":react-native-nitro-modules")
+  implementation "com.github.team-telnyx.telnyx-shared-module:observability-api:0.2.8"
+  implementation "com.github.team-telnyx.telnyx-shared-module:observability-contract:0.2.8"
+  implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4"
+  implementation "org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3"
+}

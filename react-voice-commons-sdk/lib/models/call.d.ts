@@ -2,6 +2,7 @@ import { Observable } from 'rxjs';
 import { TelnyxCallState } from './call-state';
 import { Call as TelnyxCall } from '@telnyx/react-native-voice-sdk';
 import type { CallQualityMetrics } from '@telnyx/react-native-voice-sdk';
+import type { CallReportV2Telemetry } from '../internal/call-report-v2';
 /**
  * Represents a call with reactive state streams.
  *
@@ -16,6 +17,7 @@ export declare class Call {
   private readonly _isIncoming;
   private readonly _originalCallerName?;
   private readonly _originalCallerNumber?;
+  private readonly _callReportV2?;
   private readonly _callState;
   private readonly _isMuted;
   private readonly _isHeld;
@@ -31,7 +33,8 @@ export declare class Call {
     _isIncoming: boolean,
     isReattached?: boolean,
     _originalCallerName?: string,
-    _originalCallerNumber?: string
+    _originalCallerNumber?: string,
+    _callReportV2?: CallReportV2Telemetry
   );
   /**
    * Unique identifier for this call
@@ -162,6 +165,11 @@ export declare class Call {
       value: string;
     }[]
   ): Promise<void>;
+  /**
+   * Call Report V2: report the answer/end requested through this wrapper when the
+   * CallKit coordinator is not the one fulfilling it. Unknown stays absent.
+   */
+  private noteV2CallAction;
   /**
    * Hang up the call
    * @param customHeaders Optional custom headers to include with the hangup request

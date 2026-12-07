@@ -1,0 +1,142 @@
+package com.margelo.nitro.telnyx.callreportv2
+
+import com.margelo.nitro.core.Promise
+import com.telnyx.webrtc.mobile.shared.observability.api.v2.*
+import com.telnyx.webrtc.mobile.shared.observability.contract.v2.*
+import java.util.concurrent.Semaphore
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+
+/** No owner map here: OS/native and JS adopt the same process KMP registry. */
+class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
+    override val memorySize: Long get() = 0L
+    companion object { private val ingress = Semaphore(64); private val dataIngress = Semaphore(60); private val shutdownIngress = Semaphore(64) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    override fun execute(inputJson: String): Promise<String> {
+        val result = Promise<String>()
+        if (inputJson.toByteArray(Charsets.UTF_8).size > 256 * 1024) {
+            result.reject(Error("V2 native ingress limit exceeded")); return result
+        }
+        val command = try { Json.parseToJsonElement(inputJson).jsonObject } catch (_: Throwable) {
+            result.reject(Error("V2 native operation rejected")); return result
+        }
+        val name = try { command.string("operation") } catch (_: Throwable) {
+            result.reject(Error("V2 native operation rejected")); return result
+        }
+        val shutdown = name == "shutdown"
+        val control = name in setOf("configure", "sip", "token", "context", "suspend", "resume")
+        val lane = if (shutdown) shutdownIngress else ingress
+        if (!lane.tryAcquire()) { result.reject(Error("V2 native ingress limit exceeded")); return result }
+        if (!shutdown && !control && !dataIngress.tryAcquire()) {
+            lane.release(); result.reject(Error("V2 native ingress limit exceeded")); return result
+        }
+        scope.launch {
+            try { result.resolve(run(command).toString()) }
+            catch (_: Throwable) { result.reject(Error("V2 native operation rejected")) }
+            finally { lane.release(); if (!shutdown && !control) dataIngress.release() }
+        }
+        return result
+    }
+    private suspend fun run(command: JsonObject): JsonElement {
+        val registry = AndroidV2BridgeFactory.registry
+        val operation = command.string("operation")
+        if (operation == "configure") {
+            val c = command.getValue("configuration").jsonObject
+            require(c.string("flavor") == "react-native")
+            val config = V2BridgeConfiguration(c.string("nativeClientKey"), c.string("sdkInstanceId"),
+                c.string("sdkVersion"), c.string("osVersion"), "react-native", c.string("environment"),
+                c.string("loginType"), c.boolean("captureOnly"), c.boolean("enabled"))
+            return JsonPrimitive(registry.configure(config))
+        }
+        val handle = command.string("sessionHandle")
+        if (operation == "shutdown") { registry.shutdown(handle); return JsonNull }
+        val client = registry.client(handle)
+        when (operation) {
+            "sip" -> client.configureSipAt(command.string("login"), command.string("password"), command.optional("timestamp"))
+            "token" -> client.configureTokenAt(command.string("token"), command.optional("timestamp"))
+            "context" -> client.updateSignalingContext(command["generation"]?.takeUnless { it == JsonNull }?.jsonPrimitive?.long,
+                command.optional("voiceSdkId"), command.optional("serverSessionId"),
+                V2Json.codec.decodeFromJsonElement(LoginType.serializer(), command.getValue("loginType")))
+            "beginCall" -> return JsonPrimitive(if (command.boolean("replace")) client.beginCall(command.string("callId")) else client.adoptCall(command.string("callId")))
+            "submit" -> {
+                val records = command.getValue("facts").jsonArray
+                require(records.size <= 100)
+                // Construct and validate the entire batch before entering the shared runtime.
+                val facts = records.map { fact(it.jsonObject) }
+                client.submit(facts)
+            }
+            "capturedFrames" -> return JsonArray(client.capturedFrames().map(::JsonPrimitive))
+            "suspend" -> client.suspendTelemetry()
+            "resume" -> client.resumeTelemetry()
+            else -> error("Unsupported V2 operation")
+        }
+        return JsonNull
+    }
+    private fun fact(value: JsonObject): V2BridgeFact {
+        val timestamp = value.optional("timestamp")
+        return when (value.string("kind")) {
+            "socketStarting" -> V2BridgeFacts.socketStarting(value.string("url"), timestamp)
+            "socketOpened" -> V2BridgeFacts.socketOpened(value.string("url"), timestamp)
+            "socketClosed" -> V2BridgeFacts.socketClosed(value["code"]?.takeUnless { it == JsonNull }?.jsonPrimitive?.let { require(!it.isString); it.int }, value.optional("reason"), value.boolean("failed"), value.boolean("byClient"), timestamp)
+            "signalingFrame" -> V2BridgeFacts.signalingFrame(value.string("text"), value.boolean("outbound"), timestamp)
+            "clientReady" -> V2BridgeFacts.clientReady(timestamp)
+            "gateway" -> V2BridgeFacts.gateway(value.string("state"), timestamp)
+            "sdkCreated" -> V2BridgeFacts.sdkCreated(value.number("durationMs"), timestamp)
+            "appState" -> V2BridgeFacts.appState(value.string("state"), timestamp)
+            "callStarted" -> V2BridgeFacts.callStarted(value.string("callHandle"), value.string("direction"),
+                value.boolean("trickleIce"), value.boolean("forceRelay"), value.boolean("isReattach"),
+                value.boolean("audioEnabled"), value.boolean("videoEnabled"), value.getValue("iceServersCount").jsonPrimitive.let { require(!it.isString); it.int },
+                value.boolean("customIceServers"), timestamp)
+            "peerCreated" -> V2BridgeFacts.peerCreated(value.string("callHandle"), timestamp)
+            "callState" -> V2BridgeFacts.callState(value.string("callHandle"), value.string("state"), timestamp)
+            "stats" -> V2BridgeFacts.stats(value.string("callHandle"), value.getValue("numbers").jsonObject.mapValues {
+                val primitive = it.value.jsonPrimitive; require(!primitive.isString); primitive.double.also { number -> require(number.isFinite()) }
+            }, value.number("intervalMs"), value.optional("candidatePairId"), timestamp)
+            "callEnded" -> V2BridgeFacts.callEnded(value.string("callHandle"), value.string("reason"),
+                value.string("lastState"), value.boolean("answered"), value.number("durationMs"), timestamp)
+            "callEndedWithCause" -> V2BridgeFacts.callEndedWithCause(value.string("call_handle"), value.string("reason"),
+                value.string("last_state"), value.boolean("answered"), value.number("duration_ms"),
+                cause = value.textOrNull("cause"), causeCode = value.intOrNull("cause_code"), sipCode = value.intOrNull("sip_code"),
+                sipReason = value.textOrNull("sip_reason"), initiator = value.textOrNull("initiator"), timestamp = timestamp)
+            "callWarning" -> V2BridgeFacts.callWarning(value.string("call_handle"), value.int("code"),
+                name = value.textOrNull("name"), metric = value.textOrNull("metric"), value = value.doubleOrNull("value"),
+                threshold = value.doubleOrNull("threshold"), message = value.textOrNull("message"), timestamp = timestamp)
+            "iceCandidate" -> V2BridgeFacts.iceCandidate(value.string("call_handle"), value.string("candidate_line"),
+                value.string("side"), relayProtocol = value.textOrNull("relay_protocol"), url = value.textOrNull("url"),
+                signaled = value.boolOrNull("signaled"), sinceGatheringStartedMs = value.doubleOrNull("since_gathering_started_ms"),
+                sdpMid = value.textOrNull("sdp_mid"), sdpMLineIndex = value.intOrNull("sdp_m_line_index"),
+                iceGatheringState = value.textOrNull("ice_gathering_state"), timestamp = timestamp)
+            "mediaSnapshot" -> V2BridgeFacts.mediaSnapshot(value.string("call_handle"), value.string("payload"), timestamp)
+            "error" -> V2BridgeFacts.error(value.string("call_handle"), name = value.textOrNull("name"),
+                message = value.textOrNull("message") ?: "", code = value.textOrNull("code"),
+                isFatal = value.boolOrFalse("is_fatal"), details = value.stringOrNull("details"), timestamp = timestamp)
+            "logEntry" -> V2BridgeFacts.logEntry(value.string("level"), value.string("message"), timestamp)
+            "networkChanged" -> V2BridgeFacts.networkChanged(value.string("network_type"), value.boolean("online"),
+                initial = value.boolOrFalse("initial"), effectiveType = value.textOrNull("effective_type"),
+                downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
+                connectionType = value.textOrNull("connection_type"), timestamp = timestamp)
+            "nativePush" -> V2BridgeFacts.nativePush(value.string("family"),
+                Json.encodeToString(JsonObject.serializer(), value.getValue("payload").jsonObject), timestamp)
+            else -> error("Unsupported V2 fact")
+        }
+    }
+    private fun JsonObject.string(key: String): String = getValue(key).jsonPrimitive.let { require(it.isString); it.content }
+    private fun JsonObject.optional(key: String): String? = if (this[key] == null || this[key] == JsonNull) null else string(key)
+    private fun JsonObject.number(key: String): Double = getValue(key).jsonPrimitive.let { require(!it.isString); it.double.also { n -> require(n.isFinite()) } }
+    private fun JsonObject.boolean(key: String): Boolean = getValue(key).jsonPrimitive.let { require(!it.isString); it.boolean }
+    private fun JsonObject.int(key: String): Int = number(key).also { require(it % 1.0 == 0.0 && it >= Int.MIN_VALUE && it <= Int.MAX_VALUE) }.toInt()
+
+    /** Empty strings collapse to null, mirroring the bridge's `takeIf { it.isNotEmpty() }`. */
+    private fun JsonObject.textOrNull(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.let {
+        require(it.content.length <= 4096)
+        it.content.takeIf(String::isNotEmpty)
+    }
+
+    private fun JsonObject.boolOrNull(key: String): Boolean? = (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+    private fun JsonObject.boolOrFalse(key: String): Boolean = boolOrNull(key) ?: false
+    private fun JsonObject.intOrNull(key: String): Int? = (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+        ?.also { require(it.isFinite() && it % 1.0 == 0.0 && it >= Int.MIN_VALUE && it <= Int.MAX_VALUE) }?.toInt()
+    private fun JsonObject.doubleOrNull(key: String): Double? = (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+        ?.also { require(it.isFinite()) }
+    private fun JsonObject.stringOrNull(key: String): String? = optional(key)?.takeIf { it.isNotEmpty() }
+}

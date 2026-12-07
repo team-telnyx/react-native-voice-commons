@@ -51,6 +51,9 @@ const voipClient = createTelnyxVoipClient({
   debug: true,
   useTrickleIce: true,
   enableCallReports: true,
+  // Opt in to Call Report V2 telemetry; the telemetry environment follows the
+  // signaling environment resolved for each session (DEV included).
+  enableCallReportsV2: true,
 });
 
 export default function RootLayout() {

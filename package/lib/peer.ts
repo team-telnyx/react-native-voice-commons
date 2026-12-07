@@ -72,6 +72,17 @@ export class Peer {
    */
   public onPeerConnectionStateChange: ((state: string) => void) | null = null;
 
+  /**
+   * Callback for every gathered local ICE candidate, for Call Report V2
+   * observations. Independent of Trickle ICE: gathered candidates are
+   * reported to telemetry even when they are not signaled.
+   */
+  public onV2LocalCandidate: ((candidate: TrickleIceCandidate) => void) | null = null;
+
+  /** True while any gathered local candidate has been observed for V2 timing. */
+  private v2IceGatheringStartedAtMs: number | null = null;
+  private v2IceGatheringStateName: string | null = null;
+
   /** True while an ICE restart exchange is in progress on this peer. */
   public isIceRestarting = false;
   private restartIceTimeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -445,9 +456,29 @@ export class Peer {
     return this.instance?.connectionState ?? null;
   };
 
+  /**
+   * Milliseconds since V2-visible ICE gathering started, or null before the
+   * first gathered candidate or gathering transition.
+   */
+  public get sinceIceGatheringStartedMs(): number | null {
+    if (this.v2IceGatheringStartedAtMs == null) return null;
+    return Math.min(Math.max(0, Date.now() - this.v2IceGatheringStartedAtMs), 2147483647);
+  }
+
+  public get iceGatheringStateName(): string | null {
+    return this.v2IceGatheringStateName;
+  }
+
   private onIceGatheringStateChange = () => {
     const iceGatheringState = this.instance?.iceGatheringState;
     log.debug('[Peer] ICE gathering state change', iceGatheringState);
+
+    if (typeof iceGatheringState === 'string' && iceGatheringState.length > 0) {
+      this.v2IceGatheringStateName = iceGatheringState.toLowerCase();
+      if (this.v2IceGatheringStateName === 'gathering') {
+        this.v2IceGatheringStartedAtMs ??= Date.now();
+      }
+    }
 
     // Report to WebRTCReporter if available
     if (this.reporter && iceGatheringState) {
@@ -468,6 +499,12 @@ export class Peer {
 
   private onIceCandidate = (ev: RTCIceCandidateEvent<'icecandidate'>) => {
     log.debug('[Peer] ICE candidate', ev);
+
+    if (ev.candidate) {
+      // V2 telemetry observes every gathered candidate, signaled or not.
+      this.v2IceGatheringStartedAtMs ??= Date.now();
+      this.onV2LocalCandidate?.(ev.candidate as unknown as TrickleIceCandidate);
+    }
 
     // Report to WebRTCReporter if available
     if (this.reporter && ev.candidate) {

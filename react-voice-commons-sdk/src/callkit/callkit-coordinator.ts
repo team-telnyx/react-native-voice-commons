@@ -64,6 +64,9 @@ class CallKitCoordinator {
   // Push answers are keyed so answering B cannot auto-answer another invite.
   private autoAnswerCallUUIDs = new Set<string>();
 
+  // One observed CallKit action is reported once per call.
+  private reportedV2Actions = new Set<string>();
+
   // Reference to the VoIP client for triggering reconnection when needed
   private voipClient: TelnyxVoipClient | null = null;
 
@@ -148,8 +151,12 @@ class CallKitCoordinator {
           callerNumber,
           isCallFromPush: this.isCallFromPush,
         });
-        const success = await CallKit.reportIncomingCall(callKitUUID, callerNumber, callerName);
-        if (success) {
+        // CallKit presentation boundary; the API result is not proof of visibility.
+        const presentationStartedAt = Date.now();
+        this.noteCallKitPresentationRequested(callKitUUID);
+        const reportSuccess = await CallKit.reportIncomingCall(callKitUUID, callerNumber, callerName);
+        this.noteCallKitPresentation(callKitUUID, reportSuccess ? 'succeeded' : 'failed', Date.now() - presentationStartedAt);
+        if (reportSuccess) {
           (call as any)._callKitUUID = callKitUUID;
           return callKitUUID;
         }
@@ -222,6 +229,15 @@ class CallKitCoordinator {
       'CallKitCoordinator: Answering call from UI using CallKit answer simulation',
       callKitUUID
     );
+
+    // The genuine user request is the app UI; the CallKit answer simulation below
+    // fulfills it. The SDK-boundary request is reported here once, from the UI.
+    this.getSDKClient()?.callReportV2?.noteCallAction({
+      action: 'answer',
+      observationSource: 'callkit_api',
+      interactionSource: 'host_ui',
+      callId: callKitUUID,
+    }).catch(() => undefined);
 
     const isRegistered = await CallKit.isCallRegistered(callKitUUID);
     if (!isRegistered) {
@@ -386,6 +402,14 @@ class CallKitCoordinator {
 
     console.log('CallKitCoordinator: Requesting CallKit end action from app UI', callKitUUID);
 
+    // The genuine user request is the app UI; the resulting CXEndCallAction fulfills it.
+    this.getSDKClient()?.callReportV2?.noteCallAction({
+      action: 'end',
+      observationSource: 'callkit_api',
+      interactionSource: 'host_ui',
+      callId: callKitUUID,
+    }).catch(() => undefined);
+
     try {
       // Let the resulting CXEndCallAction drive signaling, cleanup and survivor
       // restoration. Marking the call ended here would suppress that event.
@@ -448,6 +472,11 @@ class CallKitCoordinator {
       direction: call.direction,
       currentState: call.state,
     });
+
+    // Genuine CallKit action callback observed on the notification surface; the
+    // SDK-boundary request that fulfills it follows below.
+    this.noteCallKitNotificationAction(callKitUUID, 'answer');
+    this.noteCallKitCallAction(callKitUUID, 'answer');
 
     if (call.state === 'active') {
       console.log(
@@ -587,6 +616,11 @@ class CallKitCoordinator {
       webrtcCallId: call.callId,
     });
 
+    // Genuine CallKit action callback observed on the notification surface; the
+    // SDK-boundary hangup request follows below.
+    this.noteCallKitNotificationAction(callKitUUID, 'end');
+    this.noteCallKitCallAction(callKitUUID, 'end');
+
     const shouldRestoreRemainingCall = this.isSelectedCall(call);
     this.processingCalls.add(processingKey);
 
@@ -703,6 +737,24 @@ class CallKitCoordinator {
         throw new Error('CallKitCoordinator: Invalid push data structure');
       }
 
+      // Call Report V2: the PushKit delivery was observed by the native handler;
+      // the relayed record carries the genuine callback time and correlation id.
+      const pushTelemetry = pendingPush?.telnyx_telemetry;
+      if (pushTelemetry) {
+        this.getSDKClient()
+          ?.callReportV2?.noteDelivered({
+            metadata: realPushData.metadata,
+            source: 'os_callback',
+            provider: 'apns',
+            channel: 'apns_voip',
+            callbackEpochMs:
+              typeof pushTelemetry.callback_at_ms === 'number' ? pushTelemetry.callback_at_ms : undefined,
+            pushId: typeof pushTelemetry.push_id === 'string' ? pushTelemetry.push_id : undefined,
+            messageKind: pushTelemetry.message_kind,
+          })
+          .catch(() => undefined);
+      }
+
       // Prepare push metadata with CallKit flag
       const enhancedMetadata = {
         ...realPushData.metadata,
@@ -802,6 +854,11 @@ class CallKitCoordinator {
       if (Platform.OS === 'ios') {
         console.log('CallKitCoordinator: Processing iOS push notification answer');
 
+        // CallKit fulfilled the answer before a WebRTC call existed; the
+        // SDK-boundary request is reported once here.
+        this.noteCallKitNotificationAction(callKitUUID, 'answer');
+        this.noteCallKitCallAction(callKitUUID, 'answer');
+
         this.autoAnswerCallUUIDs.add(callKitUUID);
         console.log('CallKitCoordinator: Set UUID-targeted auto-answer', callKitUUID);
 
@@ -855,6 +912,11 @@ class CallKitCoordinator {
 
       if (Platform.OS === 'ios') {
         console.log('CallKitCoordinator: Processing iOS push notification rejection');
+
+        // CallKit fulfilled the end action before a WebRTC call existed; the
+        // SDK-boundary decline is reported once here.
+        this.noteCallKitNotificationAction(callKitUUID, 'end');
+        this.noteCallKitCallAction(callKitUUID, 'end');
 
         this.getSDKClient()?.queueEndFromCallKit(callKitUUID);
 
@@ -956,6 +1018,17 @@ class CallKitCoordinator {
    */
   private cleanupCall(callKitUUID: string) {
     callKitUUID = this.normalizeUUID(callKitUUID);
+    // Call Report V2: the coordinator is removing its CallKit call record after
+    // the platform removal request; a request, never proof of UI removal.
+    this.getSDKClient()
+      ?.callReportV2?.noteCallNotification({
+        stage: 'removal_requested',
+        observationSource: 'callkit_api',
+        surface: 'ios_callkit',
+        uiOwner: 'system_callkit',
+        callId: callKitUUID,
+      })
+      .catch(() => undefined);
     if (
       this.pendingSwap?.activeCallKitUUID === callKitUUID ||
       this.pendingSwap?.heldCallKitUUID === callKitUUID
@@ -975,6 +1048,8 @@ class CallKitCoordinator {
     this.connectedCalls.delete(callKitUUID);
     this.pendingPushCallUUIDs.delete(callKitUUID);
     this.autoAnswerCallUUIDs.delete(callKitUUID);
+    this.reportedV2Actions.delete(`answer:${callKitUUID}`);
+    this.reportedV2Actions.delete(`end:${callKitUUID}`);
 
     // Get the call before removing it
     const call = this.callMap.get(callKitUUID);
@@ -1104,6 +1179,78 @@ class CallKitCoordinator {
    */
   private getSDKClient(): TelnyxVoipClient | null {
     return this.voipClient;
+  }
+
+  /**
+   * Call Report V2: a genuine CallKit action callback observed on the notification
+   * surface. CallKit is not a notification dismissal. One action is reported once.
+   */
+  private noteCallKitNotificationAction(callKitUUID: string, action: 'answer' | 'end') {
+    if (!this.beginV2ActionReport(callKitUUID, action)) return;
+    this.getSDKClient()
+      ?.callReportV2?.noteCallNotification({
+        stage: 'action',
+        observationSource: 'callkit_api',
+        surface: 'ios_callkit',
+        uiOwner: 'system_callkit',
+        action,
+        actionId: action === 'answer' ? 'answer_incoming' : 'end_call',
+        callId: callKitUUID,
+      })
+      .catch(() => undefined);
+  }
+
+  /** Call Report V2: the answer/end requested through the CallKit bridge. */
+  private noteCallKitCallAction(callKitUUID: string, action: 'answer' | 'end') {
+    if (!this.beginV2ActionReport(callKitUUID, action)) return;
+    this.getSDKClient()
+      ?.callReportV2?.noteCallAction({
+        action,
+        observationSource: 'callkit_api',
+        interactionSource: 'callkit_bridge',
+        callId: callKitUUID,
+      })
+      .catch(() => undefined);
+  }
+
+  /** Returns true only for the first report of one observed action on one call. */
+  private beginV2ActionReport(callKitUUID: string, action: string): boolean {
+    const key = `${action}:${callKitUUID}`;
+    if (this.reportedV2Actions.has(key)) return false;
+    this.reportedV2Actions.add(key);
+    if (this.reportedV2Actions.size > 64) {
+      const oldest = this.reportedV2Actions.values().next().value;
+      if (oldest !== undefined) this.reportedV2Actions.delete(oldest);
+    }
+    return true;
+  }
+
+  /** Call Report V2: the CallKit presentation request for an SDK-presented call. */
+  private noteCallKitPresentationRequested(callKitUUID: string) {
+    this.getSDKClient()
+      ?.callReportV2?.noteCallNotification({
+        stage: 'presentation_requested',
+        observationSource: 'callkit_api',
+        surface: 'ios_callkit',
+        uiOwner: 'system_callkit',
+        callId: callKitUUID,
+      })
+      .catch(() => undefined);
+  }
+
+  /** Call Report V2: the CallKit presentation API result for a presented call. */
+  private noteCallKitPresentation(callKitUUID: string, outcome: 'succeeded' | 'failed', durationMs: number) {
+    this.getSDKClient()
+      ?.callReportV2?.noteCallNotification({
+        stage: 'presentation_result',
+        observationSource: 'callkit_api',
+        surface: 'ios_callkit',
+        uiOwner: 'system_callkit',
+        outcome,
+        durationMs,
+        callId: callKitUUID,
+      })
+      .catch(() => undefined);
   }
 
   private normalizeUUID(callKitUUID: string): string {

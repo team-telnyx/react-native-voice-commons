@@ -72,7 +72,8 @@ class Call {
     _isIncoming,
     isReattached = false,
     _originalCallerName,
-    _originalCallerNumber
+    _originalCallerNumber,
+    _callReportV2
   ) {
     this._telnyxCall = _telnyxCall;
     this._callId = _callId;
@@ -80,6 +81,7 @@ class Call {
     this._isIncoming = _isIncoming;
     this._originalCallerName = _originalCallerName;
     this._originalCallerNumber = _originalCallerNumber;
+    this._callReportV2 = _callReportV2;
     this._callState = new rxjs_1.BehaviorSubject(call_state_1.TelnyxCallState.RINGING);
     this._isMuted = new rxjs_1.BehaviorSubject(false);
     this._isHeld = new rxjs_1.BehaviorSubject(false);
@@ -288,7 +290,9 @@ class Call {
           return;
         }
       }
-      // Fallback for Android or when CallKit is not available
+      // Fallback for Android or when CallKit is not available. The SDK-boundary
+      // answer request is reported once from the app UI.
+      this.noteV2CallAction('answer', 'host_ui');
       console.log('Call: Setting state to CONNECTING before answering');
       this._callState.next(call_state_1.TelnyxCallState.CONNECTING);
       // Pass custom headers to the underlying Telnyx call
@@ -297,6 +301,21 @@ class Call {
       console.error('Failed to answer call:', error);
       throw error;
     }
+  }
+  /**
+   * Call Report V2: report the answer/end requested through this wrapper when the
+   * CallKit coordinator is not the one fulfilling it. Unknown stays absent.
+   */
+  noteV2CallAction(action, interactionSource) {
+    if (!this._callReportV2) return;
+    void this._callReportV2
+      .noteCallAction({
+        action,
+        observationSource: 'sdk_entry',
+        interactionSource,
+        callId: this._callId,
+      })
+      .catch(() => undefined);
   }
   /**
    * Hang up the call
@@ -318,7 +337,10 @@ class Call {
           return;
         }
       }
-      // Fallback for Android or when CallKit is not available
+      // Fallback for Android or when CallKit is not available. The SDK-boundary
+      // end request is reported once from the app UI (notification buttons
+      // included — they are host UI surfaces too).
+      this.noteV2CallAction('end', 'host_ui');
       await this._telnyxCall.hangup(customHeaders);
       // On Android, also notify the native side to hide ongoing notification
       if (react_native_1.Platform.OS === 'android') {

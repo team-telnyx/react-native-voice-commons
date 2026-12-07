@@ -383,6 +383,24 @@ object VoicePnManager {
         }
         return true
     }
+
+    /**
+     * Call Report V2 push-delivery record for the most recent voice push, kept
+     * alongside the pending action so a cold start can report the genuine OS
+     * callback time and correlation id once per delivery.
+     */
+    fun setPendingPushTelemetry(context: Context, telemetry: String) {
+        getSharedPreferences(context).edit().putString("pending_push_telemetry", telemetry).apply()
+    }
+
+    fun getPendingPushTelemetry(context: Context): String? {
+        return getSharedPreferences(context).getString("pending_push_telemetry", null)
+    }
+
+    fun clearPendingPushTelemetry(context: Context): Boolean {
+        getSharedPreferences(context).edit().remove("pending_push_telemetry").apply()
+        return true
+    }
     
     fun checkPendingPushAction(context: Context): Boolean {
         Log.d(TAG, "checkPendingPushAction called")

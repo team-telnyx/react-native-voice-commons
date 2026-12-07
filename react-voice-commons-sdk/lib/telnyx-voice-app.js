@@ -8,6 +8,7 @@ const telnyx_voip_client_1 = require('./telnyx-voip-client');
 const connection_state_1 = require('./models/connection-state');
 const call_state_1 = require('./models/call-state');
 const TelnyxVoiceContext_1 = require('./context/TelnyxVoiceContext');
+const mic_permission_1 = require('./internal/mic-permission');
 let sharedBackgroundClient = null;
 let sharedBackgroundDisposePromise = null;
 const disposeSharedBackgroundClient = async (log, expectedClient) => {
@@ -258,6 +259,59 @@ const TelnyxVoiceAppComponent = ({
       log('Raw pending action response:', pendingAction);
       if (pendingAction?.action != null && pendingAction?.metadata != null) {
         log('Found pending push action:', pendingAction);
+        // Call Report V2: an explicitly observed notification action on the
+        // Android notification surface. The SDK-boundary request is reported
+        // by the voice SDK when it fulfills the answer/decline.
+        const notificationAction =
+          pendingAction.action === 'answer'
+            ? 'answer'
+            : pendingAction.action === 'reject'
+              ? 'decline'
+              : undefined;
+        const actionMetadata = parseMetadataTelemetry(pendingAction.metadata);
+        if (notificationAction && actionMetadata?.call_id) {
+          voipClient.callReportV2
+            ?.noteCallNotification({
+              stage: 'action',
+              observationSource: 'notification_api',
+              surface: 'android_notification',
+              uiOwner: 'telnyx_common',
+              action: notificationAction,
+              callId: String(actionMetadata.call_id),
+            })
+            .catch(() => undefined);
+        }
+        // Call Report V2: the stored delivery record carries the genuine FCM
+        // callback time and correlation id for this push delivery.
+        const telemetry = parseTelemetryRecord(pendingAction.telemetry);
+        if (telemetry) {
+          voipClient.callReportV2
+            ?.noteDelivered({
+              metadata: parseMetadataTelemetry(pendingAction.metadata, telemetry.call_id),
+              source: 'fcm_callback',
+              provider: 'fcm',
+              channel: telemetry.channel || 'fcm_data',
+              callbackEpochMs: telemetry.callback_at_ms,
+              pushId: telemetry.push_id,
+              messageKind: telemetry.message_kind,
+            })
+            .catch(() => undefined);
+        }
+        // Android requires RECORD_AUDIO before getUserMedia; a notification
+        // answer flows through the SDK without app UI, so the permission is
+        // ensured here. When denied, decline the call gracefully instead of
+        // auto-answering into a failing call.
+        if (pendingAction.action === 'answer') {
+          const micGranted = await (0, mic_permission_1.ensureMicrophonePermission)();
+          if (!micGranted) {
+            log('Microphone permission denied - declining push call instead of answering');
+            react_native_1.Alert.alert(
+              'Microphone Required',
+              'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
+            );
+            pendingAction.action = 'reject';
+          }
+        }
         let metadata = pendingAction.metadata;
         try {
           metadata = JSON.parse(metadata);
@@ -303,6 +357,22 @@ const TelnyxVoiceAppComponent = ({
           return null;
         }
         log('Found pending VoIP push data:', voipPayload);
+        // Call Report V2: the stored record carries the genuine PushKit callback
+        // time and correlation id; a cold start reports the delivery exactly once.
+        const telemetry = parseTelemetryRecord(pendingVoipPush?.telnyx_telemetry);
+        if (telemetry) {
+          voipClient.callReportV2
+            ?.noteDelivered({
+              metadata: voipPayload.metadata,
+              source: 'os_callback',
+              provider: 'apns',
+              channel: telemetry.channel || 'apns_voip',
+              callbackEpochMs: telemetry.callback_at_ms,
+              pushId: telemetry.push_id,
+              messageKind: telemetry.message_kind,
+            })
+            .catch(() => undefined);
+        }
         // Do NOT clear push data here. Let it persist until the answer/end action
         // is fulfilled in the CallKit coordinator. This prevents a race condition in
         // Expo apps where the RN bridge mounts immediately on push notification —
@@ -669,4 +739,32 @@ exports.TelnyxVoiceApp = Object.assign(TelnyxVoiceAppComponent, {
   initializeAndCreate,
   handleBackgroundPush,
 });
+/**
+ * Parses a stored telemetry record. Malformed or non-object input returns
+ * undefined; the observation is skipped rather than guessed.
+ */
+function parseTelemetryRecord(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Stored telemetry is best-effort; the observation stays absent.
+  }
+  return undefined;
+}
+/** Builds a minimal metadata record when the stored push metadata is not JSON. */
+function parseMetadataTelemetry(metadata, callId) {
+  if (metadata) {
+    try {
+      const parsed = JSON.parse(metadata);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // Fall through to the call id record when one is known.
+    }
+  }
+  return callId ? { call_id: callId } : undefined;
+}
 exports.default = exports.TelnyxVoiceApp;

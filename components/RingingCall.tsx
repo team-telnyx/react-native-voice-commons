@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Alert, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Phone, PhoneOff } from 'lucide-react-native';
 import { Call } from '../react-voice-commons-sdk/src';
+import { ensureMicrophonePermission } from '../lib/mic-permission';
 import { demoColors, radii, sizes, spacing } from './demoTheme';
 
 type Props = {
@@ -30,6 +31,21 @@ export function RingingCall({ call, isPushNotificationCall = false }: Props) {
   };
 
   const handleAnswer = async () => {
+    if (!(await ensureMicrophonePermission())) {
+      showCallActionError(
+        'Microphone Required',
+        new Error(
+          'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
+        )
+      );
+      try {
+        await call.hangup();
+      } catch (error) {
+        showCallActionError('Reject Failed', error);
+      }
+      return;
+    }
+
     try {
       await call.answer();
       setVisible(false);

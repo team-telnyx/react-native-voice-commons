@@ -1,0 +1,183 @@
+import { CallReportV2Client } from '@telnyx/react-native-voice-sdk';
+import type { V2PushContext } from '@telnyx/react-native-voice-sdk';
+/**
+ * Call Report V2 session + native push observations for the commons SDK.
+ *
+ * The shared KMP runtime owns schema, sequencing and transport; this module only
+ * reports what the JS layer genuinely observes, carrying one `telnyx_telemetry_push_id`
+ * (the contract's `push_id`) through every observation of one push delivery. A value the
+ * code could not observe is never invented: unknown stays absent.
+ */
+export type V2Environment = 'production' | 'development';
+export type V2LoginType = 'sip_credentials' | 'gencred' | 'token';
+/** Pulls every durable pending push receipt from the native side, taking them. */
+export type PendingPushReceiptsTaker = () => Promise<
+  import('./voice-pn-bridge').PendingPushReceiptRecord[]
+>;
+/** Resolves the recorded incoming push id for a call id, or null when unknown. */
+export type IncomingPushIdResolver = (callId: string) => Promise<string | null>;
+/** Sources of the durable push correlation state native persists. */
+export interface PushCorrelationSources {
+  receiptsTaker?: PendingPushReceiptsTaker;
+  incomingPushIdResolver?: IncomingPushIdResolver;
+}
+export interface CallReportV2SessionConfig {
+  /** Explicit telemetry environment; only a non-default value wins over host derivation. */
+  environment?: V2Environment;
+  /** Signaling host the default environment is derived from. */
+  signalingHost?: string;
+  loginType: V2LoginType;
+  sdkInstanceId: string;
+}
+/** One push delivery as the integration observed it at the OS callback. */
+export interface PushDeliveryInput {
+  metadata: Record<string, any> | null | undefined;
+  source: 'fcm_callback' | 'os_callback';
+  provider: 'fcm' | 'apns';
+  channel: string;
+  /** Genuine OS callback epoch milliseconds, when the platform recorded one. */
+  callbackEpochMs?: number;
+  /** Pre-derived correlation id from the push payload, when the platform supplied one. */
+  pushId?: string;
+  /** Explicit message kind when the payload itself declared it. */
+  messageKind?: string;
+  /** The app state at the genuine delivery callback, when the relay recorded one. */
+  appState?: string;
+}
+/** Outcome of consuming a push payload at the SDK boundary. */
+export type PushProcessingOutcome = 'accepted' | 'rejected' | 'ignored';
+/** Compact identity usable as a push/attempt correlation id. */
+export declare function newTelemetryId(): string;
+/** RFC 4122 v4 UUID; the telemetry proxy rejects any other sdk_instance_id (invalid_sdk_instance_id). */
+export declare function newSdkInstanceId(): string;
+/** Stable per-install telemetry identity for Call Report V2. */
+export declare function loadOrCreateSdkInstanceId(): Promise<string>;
+export declare class CallReportV2Telemetry {
+  private owner;
+  private ownerConfig;
+  /** Delivery correlation keyed by push id, bounded so bursts cannot grow without limit. */
+  private deliveries;
+  private callIndex;
+  /** The attach attempt awaiting its result; one at a time, like the runtime's leases. */
+  private pendingAttachment;
+  /** Capability statements are declared once per owner, not per push. */
+  private notedCallNotificationConfigured;
+  /** Durable push state the native side persists for cold-start replays. */
+  private correlationSources;
+  /** Installs the durable push correlation sources (native receipts). */
+  setPushCorrelationSources(sources: PushCorrelationSources): void;
+  /**
+   * The extra a cleanup delivery's observation carries: the correlated
+   * incoming delivery's push id, merged into any existing extra. The key is
+   * omitted when no mapping is known or when the observation already belongs
+   * to the incoming delivery itself.
+   */
+  private extraForDelivery;
+  /** Resolves the reporting owner, adopting the session tuple exactly once per session. */
+  session(config: CallReportV2SessionConfig): Promise<CallReportV2Client | null>;
+  current(): CallReportV2Client | null;
+  /** Records a delivery with its own correlation id, one per push message. */
+  rememberDelivery(input: PushDeliveryInput): V2PushDelivery;
+  deliveryFor(pushId: string | undefined): V2PushDelivery | undefined;
+  /** The delivery a call id was seen with. */
+  deliveryForCallId(callId: string | undefined | null): V2PushDelivery | undefined;
+  /** The delivery a push payload belongs to, by its call id or as the sole pending delivery. */
+  deliveryForPayload(payload: Record<string, any> | null | undefined): V2PushDelivery | undefined;
+  /** The push correlation for a call id that a delivery referenced. */
+  contextForCallId(callId: string | undefined | null): V2PushContext | undefined;
+  contextOf(delivery: V2PushDelivery): V2PushContext;
+  contextFor(delivery: V2PushDelivery | undefined): V2PushContext | undefined;
+  /** `push_notification.received` from a genuine OS delivery callback relay. */
+  noteDelivered(input: PushDeliveryInput): Promise<void>;
+  /**
+   * Replays every durable pending push receipt the native side persisted while
+   * JS was not running. Each delivery is reported exactly once, with its
+   * original callback time, under the correlation id the native side minted —
+   * so a live relay observation for the same delivery dedupes. The take is
+   * withheld until a reporting owner exists: a taken receipt can never be
+   * replayed again, and an unreported delivery must stay replayable.
+   */
+  replayPendingPushReceipts(): Promise<void>;
+  /** `push_notification.processing_started` when the SDK begins consuming a push payload. */
+  noteProcessingStarted(payload: Record<string, any> | null | undefined): Promise<void>;
+  /** `push_notification.processing_result` once the payload consumption resolves. */
+  noteProcessingResult(
+    payload: Record<string, any> | null | undefined,
+    outcome: PushProcessingOutcome,
+    reason?: string
+  ): Promise<void>;
+  /** `push_attachment.started` for the SDK attaching to the pushed call. */
+  noteAttachmentStarted(
+    payload: Record<string, any> | null | undefined
+  ): Promise<string | undefined>;
+  /** `push_attachment.result` when the attach attempt resolves; duration pairs on this clock. */
+  noteAttachmentResult(
+    payload: Record<string, any> | null | undefined,
+    outcome: 'succeeded' | 'failed' | 'cancelled' | 'superseded',
+    reason?: string,
+    errorCode?: string
+  ): Promise<void>;
+  /** Resolves the pending attach attempt by the call that actually arrived. */
+  noteAttachmentResolved(
+    callId: string | undefined | null,
+    outcome: 'succeeded' | 'failed' | 'cancelled' | 'superseded',
+    reason?: string
+  ): Promise<void>;
+  /** `push_attachment.result(failed)` when the session connect fails while attaching. */
+  noteAttachmentFailed(reason?: string, errorCode?: string): Promise<void>;
+  private completeAttachment;
+  /** Forwards a call notification observation, adding the push correlation when one applies. */
+  noteCallNotification(observation: {
+    stage:
+      | 'configured'
+      | 'presentation_requested'
+      | 'presentation_result'
+      | 'action'
+      | 'removal_requested'
+      | 'capabilities_changed';
+    observationSource: string;
+    surface?: string;
+    uiOwner?: string;
+    customUi?: boolean;
+    action?: string;
+    actionId?: string;
+    outcome?: string;
+    reason?: string;
+    durationMs?: number;
+    instrumentation?: Record<string, string>;
+    callId?: string;
+  }): Promise<void>;
+  /** `call_action` at the SDK boundary with the request's genuine interaction source. */
+  noteCallAction(observation: {
+    action: 'answer' | 'decline' | 'end' | string;
+    observationSource: string;
+    interactionSource?: string;
+    callId?: string;
+  }): Promise<void>;
+  /** `push_registration.token_available` when a usable push token was observed. */
+  noteTokenAvailable(provider: 'fcm' | 'apns'): Promise<void>;
+  /** `push_registration.configured` when the session carries a push configuration. */
+  notePushRegistrationConfigured(provider: 'fcm' | 'apns'): Promise<void>;
+  /**
+   * `call_notification.configured`: the instrumentation coverage the commons
+   * actually wires for the notification surfaces it owns. CallKit has no generic
+   * dismissal callback, so dismissal stays unavailable on both platforms.
+   */
+  noteCallNotificationConfigured(_provider: 'fcm' | 'apns'): Promise<void>;
+  /** `push_diagnostic.fcm_messages_deleted` when the OS reported deleted FCM messages. */
+  noteFcmMessagesDeleted(): Promise<void>;
+  /** Releases the reporting owner explicitly (session replacement), never on engine detach. */
+  shutdown(): Promise<void>;
+}
+interface V2PushDelivery {
+  pushId: string;
+  messageKind?: string;
+  provider: string;
+  channel: string;
+  callId?: string;
+  receivedAtIso?: string;
+  delivered?: boolean;
+  observedProcessingStarted?: boolean;
+  attachmentAttemptId?: string;
+}
+export {};

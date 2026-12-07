@@ -3,6 +3,7 @@ import { TelnyxConnectionState } from './models/connection-state';
 import { Call } from './models/call';
 import { CredentialConfig, TelnyxEnvironment, TokenConfig } from './models/config';
 import { type CustomHeaders } from './internal/calls/call-state-controller';
+import { CallReportV2Telemetry } from './internal/call-report-v2';
 /**
  * Configuration options for TelnyxVoipClient
  */
@@ -15,6 +16,13 @@ export interface TelnyxVoipClientOptions {
   useTrickleIce?: boolean;
   /** Signaling environment used for connections - default: production */
   environment?: TelnyxEnvironment;
+  /**
+   * Call Report V2 telemetry. V1 `/call_report` and V2 are both on by default
+   * until V2 parity is proven; pass `enableCallReportsV2: false` to opt out.
+   * When the native bridge is unavailable (e.g. Expo Go), reporting falls back
+   * silently to no V2 — never crashing the host.
+   */
+  enableCallReportsV2?: boolean;
 }
 /**
  * The main public interface for the react-voice-commons module.
@@ -32,8 +40,25 @@ export declare class TelnyxVoipClient {
   private readonly _callStateController;
   private readonly _options;
   private readonly _pendingCallKitAnswers;
+  private readonly _callReportV2;
+  private _callReportV2Instance;
+  private _nativePushSubscriptions;
   private _disposed;
   private _disposePromise?;
+  /**
+   * Opt-in Call Report V2 telemetry owner for this client. The facade is only
+   * created when `enableCallReportsV2` is set; every observation helper is a
+   * no-op without it, so push flows stay unchanged for V1-only hosts.
+   */
+  get callReportV2(): CallReportV2Telemetry;
+  /**
+   * Record that a usable push token was observed. Hosts that fetch their own
+   * FCM token (Android) or observe PushKit registration call this once per
+   * observation; the facade reports `push_registration.token_available`.
+   */
+  notePushToken(provider: 'fcm' | 'apns'): Promise<void>;
+  /** Subscribes to the native push relays so V2 observations stay genuine. */
+  private _observeNativePushEvents;
   /**
    * Check if the app was launched from a push notification.
    *
@@ -279,6 +304,13 @@ export declare class TelnyxVoipClient {
    * Throw an error if the client has been disposed
    */
   private _throwIfDisposed;
+  /**
+   * Resolve the Call Report V2 reporting owner for a session. The telemetry
+   * environment follows the same rule as the Flutter SDK: only a non-default
+   * explicit environment wins, otherwise it derives from the signaling host,
+   * so a DEV session never reports production telemetry.
+   */
+  private _ensureCallReportV2;
 }
 /**
  * Create or retrieve the shared TelnyxVoipClient instance.

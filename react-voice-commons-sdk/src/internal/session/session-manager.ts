@@ -17,6 +17,8 @@ import {
   isCredentialConfig,
   isTokenConfig,
 } from '../../models/config';
+import type { CallReportV2Telemetry } from '../call-report-v2';
+import type { CallReportV2Client } from '@telnyx/react-native-voice-sdk';
 
 const USE_TRICKLE_ICE_STORAGE_KEY = '@use_trickle_ice';
 const PUSH_WHEN_ACTIVE_STORAGE_KEY = '@push_when_active';
@@ -58,11 +60,34 @@ export class SessionManager {
   private _connectPromise?: Promise<void>;
   private _onClientReady?: () => void;
   private _onDisconnect?: () => void;
+  private _callReportV2?: CallReportV2Telemetry;
+  private _callReportV2Provider?: (config: Config) => Promise<CallReportV2Client | null>;
   private readonly _defaultEnvironment: TelnyxEnvironment;
 
   constructor(options: SessionManagerOptions = {}) {
     this._sessionId = this._generateSessionId();
     this._defaultEnvironment = options.defaultEnvironment ?? 'production';
+  }
+
+  /**
+   * Observe native push telemetry through the owner client when Call Report V2
+   * is enabled. Absent a telemetry owner, every observation is a no-op.
+   */
+  get callReportV2(): CallReportV2Telemetry | undefined {
+    return this._callReportV2;
+  }
+
+  setCallReportV2Telemetry(telemetry: CallReportV2Telemetry): void {
+    this._callReportV2 = telemetry;
+  }
+
+  /**
+   * Resolve the V2 reporting owner for a session connect. The provider receives
+   * the exact config that will drive signaling, so the telemetry environment
+   * can never drift from the signaling environment.
+   */
+  setCallReportV2Provider(provider: (config: Config) => Promise<CallReportV2Client | null>): void {
+    this._callReportV2Provider = provider;
   }
 
   /**
@@ -209,6 +234,10 @@ export class SessionManager {
       JSON.stringify(payload)
     );
 
+    // Call Report V2: the SDK begins consuming the pushed payload here. The
+    // observation only fires when a delivery is known; otherwise it stays absent.
+    void this._callReportV2?.noteProcessingStarted(this._extractPushPayload(payload));
+
     // Store the push notification payload for when the client is created
     (this as any)._pendingPushPayload = payload;
 
@@ -220,13 +249,17 @@ export class SessionManager {
       const processVoIPNotification = (this._telnyxClient as any).processVoIPNotification;
 
       if (typeof processVoIPNotification !== 'function') {
+        void this._callReportV2?.noteProcessingResult(actualPayload, 'rejected', 'active client cannot process voip notification');
         throw new Error('TelnyxRTC client cannot process an active-call VoIP notification');
       }
 
       console.log(
         'SessionManager: Preserving active client while processing second-call push notification'
       );
+      void this._callReportV2?.noteProcessingStarted(actualPayload);
+      void this._callReportV2?.noteAttachmentStarted(actualPayload);
       processVoIPNotification.call(this._telnyxClient, actualPayload);
+      void this._callReportV2?.noteProcessingResult(actualPayload, 'accepted');
       (this as any)._pendingPushPayload = null;
       return;
     }
@@ -347,7 +380,10 @@ export class SessionManager {
         // Extract the actual push notification metadata that the client expects
         const actualPayload = this._extractPushPayload(payload);
 
+        void this._callReportV2?.noteProcessingStarted(actualPayload);
+        void this._callReportV2?.noteAttachmentStarted(actualPayload);
         (this._telnyxClient as any).processVoIPNotification(actualPayload);
+        void this._callReportV2?.noteProcessingResult(actualPayload, 'accepted');
         debugLog('SessionManager: RELEASE DEBUG - Called processVoIPNotification successfully');
       } else {
         console.warn(
@@ -570,6 +606,16 @@ export class SessionManager {
         throw new Error('Invalid configuration type');
       }
 
+      // Resolve the Call Report V2 reporting owner from the exact config that
+      // drives this session, so telemetry and signaling environments agree.
+      // Without a provider the connect path stays synchronous up to the first
+      // await, matching the SDK's connection contract.
+      const callReportV2Provider = this._callReportV2Provider;
+      const callReportV2 = callReportV2Provider ? await callReportV2Provider(config) : null;
+      if (callReportV2) {
+        clientOptions.callReportV2 = callReportV2;
+      }
+
       client = new TelnyxSDK.TelnyxRTC(clientOptions);
       this._telnyxClient = client;
 
@@ -589,8 +635,16 @@ export class SessionManager {
 
           // Extract the actual push notification metadata that the client expects
           const actualPayload = this._extractPushPayload(pendingPushPayload);
+          try {
+            void this._callReportV2?.noteProcessingStarted(actualPayload);
+            void this._callReportV2?.noteAttachmentStarted(actualPayload);
 
-          (this._telnyxClient as any).processVoIPNotification(actualPayload);
+            (this._telnyxClient as any).processVoIPNotification(actualPayload);
+            void this._callReportV2?.noteProcessingResult(actualPayload, 'accepted');
+          } catch (processError) {
+            void this._callReportV2?.noteProcessingResult(actualPayload, 'rejected', String(processError));
+            throw processError;
+          }
           debugLog(
             'SessionManager: RELEASE DEBUG - Successfully processed pending push notification before connect'
           );
@@ -645,6 +699,7 @@ export class SessionManager {
       }
 
       console.error('Connection failed:', error);
+      void this._callReportV2?.noteAttachmentFailed(String(error));
       if (client) {
         try {
           await this._disconnectAndForgetClient(client, 'Error during failed connect cleanup:');

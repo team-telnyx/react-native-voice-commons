@@ -12,10 +12,24 @@ export interface CallActionEvent {
   timestamp: number;
 }
 
-export interface VoicePnBridgeInterface {
+/** One durable push-delivery receipt persisted by the native push callback. */
+export interface PendingPushReceiptRecord {
+  push_id?: string;
+  call_id?: string;
+  message_kind?: string;
+  channel?: string;
+  provider?: string;
+  received_at_ms?: number;
+}
+
+interface VoicePnBridgeInterface {
+  takePendingPushReceipts(): Promise<string | null>;
+  getIncomingPushIdForCall(callId: string): Promise<string | null>;
   getPendingPushAction(): Promise<{
     action: string | null;
     metadata: string | null;
+    /** Call Report V2 push-delivery record for the most recent voice push (Android). */
+    telemetry?: string | null;
   }>;
   setPendingPushAction(action: string, metadata: string): Promise<boolean>;
   clearPendingPushAction(): Promise<boolean>;
@@ -63,14 +77,46 @@ const NativeBridge: VoicePnBridgeInterface = NativeModules.VoicePnBridge;
  */
 export class VoicePnBridge {
   /**
+   * Call Report V2: takes (and deletes) every durable pending push receipt so
+   * the SDK can replay each delivery exactly once. Ids and timestamps only.
+   */
+  static async takePendingPushReceipts(): Promise<PendingPushReceiptRecord[]> {
+    try {
+      const raw = await NativeBridge.takePendingPushReceipts();
+      return parsePendingPushReceipts(raw);
+    } catch (error) {
+      console.error('VoicePnBridge: Error taking pending push receipts:', error);
+      return [];
+    }
+  }
+
+  /**
    * Get any pending push notification action from native side
    */
-  static async getPendingPushAction(): Promise<{ action?: string; metadata?: string }> {
+  /**
+   * The recorded incoming push id for a call id, or null when unknown or
+   * expired. Unknown mappings are never synthesized from the call id.
+   */
+  static async getIncomingPushIdForCall(callId: string): Promise<string | null> {
+    if (!callId) return null;
+    try {
+      return (await NativeBridge.getIncomingPushIdForCall(callId)) || null;
+    } catch (error) {
+      console.error('VoicePnBridge: Error reading the incoming push id:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Get any pending push notification action from native side
+   */
+  static async getPendingPushAction(): Promise<{ action?: string; metadata?: string; telemetry?: string }> {
     try {
       const result = await NativeBridge.getPendingPushAction();
       return {
         action: result?.action || undefined,
         metadata: result?.metadata || undefined,
+        telemetry: result?.telemetry || undefined,
       };
     } catch (error) {
       console.error('VoicePnBridge: Error getting pending push action:', error);
@@ -415,6 +461,23 @@ export class VoicePnBridge {
    */
   static removeAllCallActionListeners(): void {
     DeviceEventEmitter.removeAllListeners('TelnyxCallAction');
+  }
+}
+
+/**
+ * Parses a stored receipts JSON array. Malformed or non-array input yields no
+ * receipts; the replay is skipped rather than guessed.
+ */
+function parsePendingPushReceipts(raw: string | null | undefined): PendingPushReceiptRecord[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is PendingPushReceiptRecord => !!entry && typeof entry === 'object'
+    );
+  } catch {
+    return [];
   }
 }
 

@@ -14,6 +14,8 @@ type ConnectionEvents = {
   'telnyx.socket.message': (message: unknown) => void;
 };
 
+const LOGIN_METHODS = new Set(['login', 'anonymous_login']);
+
 export class Connection extends EventEmitter<ConnectionEvents> {
   public socket: SignalingSocket;
   private isSocketConnected: boolean = false;
@@ -37,8 +39,25 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   private transactions: Map<string, DeferredPromise<unknown>>;
   private messageQueue: unknown[];
 
-  constructor(voiceSDKId?: string, environment: TelnyxEnvironment = 'production') {
+  public callReportV2?: import('./call-report-v2').CallReportV2Client;
+  public reportedVoiceSdkId: string | null = null;
+  private v2Context?: { generation: number; sessionId: string; loginType: import('./call-report-v2').V2LoginType };
+  public setCallReportV2Context(generation: number, sessionId: string, loginType: import('./call-report-v2').V2LoginType): void {
+    this.v2Context = { generation, sessionId, loginType };
+    this.publishV2Context();
+  }
+  private publishV2Context(): void {
+    if (!this.v2Context || !this.callReportV2) return;
+    const { generation, sessionId, loginType } = this.v2Context;
+    void this.callReportV2.updateSignalingContext(generation, this.reportedVoiceSdkId, sessionId, loginType)
+      .catch(() => log.warn('[CallReportV2] Signaling context rejected'));
+  }
+  public observeV2(fact: import('./call-report-v2').V2Fact): void {
+    void this.callReportV2?.submit([fact]).catch(() => log.warn('[CallReportV2] Signaling fact rejected'));
+  }
+  constructor(voiceSDKId?: string, environment: TelnyxEnvironment = 'production', callReportV2?: import('./call-report-v2').CallReportV2Client) {
     super();
+    this.callReportV2 = callReportV2;
     this.customVoiceSDKId = voiceSDKId;
     this.signalingHost = resolveSignalingHost(environment);
     const wsUrl = this.buildWebsocketURL();
@@ -56,6 +75,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     // validation follow platform defaults (VSDK-909). The previous transport
     // unconditionally accepted any certificate for any host.
     log.debug('[Connection]: Using built-in WebSocket with default TLS certificate validation');
+    this.observeV2({ kind: 'socketStarting', url: wsUrl, timestamp: new Date().toISOString() });
     this.socket = createSignalingSocket(wsUrl);
 
     this.socket.onOpen(() => {
@@ -63,6 +83,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
+      this.observeV2({ kind: 'socketOpened', url: wsUrl, timestamp: new Date().toISOString() });
       log.debug('[Connection]: WebSocket connection opened');
       this.isSocketConnected = true;
       this._lastActivityAt = Date.now();
@@ -87,6 +108,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
+      this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: true, byClient: false, timestamp: new Date().toISOString() });
       log.error('[Connection]: WebSocket error occurred', error);
       this.rejectPendingTransactions(new Error('Connection error'));
       try {
@@ -108,6 +130,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       // `telnyx.client.error`, causing Commons to replace the client that owns
       // the pending call reattach.
       const closedIntentionally = this.isClosed;
+      if (!closedIntentionally) this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: false, byClient: false, timestamp: new Date().toISOString() });
 
       log.debug('[Connection]: WebSocket connection closed');
       this.isClosed = true;
@@ -124,6 +147,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
+      this.observeV2({ kind: 'signalingFrame', text: message, outbound: false, timestamp: new Date().toISOString() });
       const parsedMessage = this.safeParseMessage(message);
       log.debug('Received message:', parsedMessage);
       const now = Date.now();
@@ -144,6 +168,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       }
 
       if (parsedMessage.voice_sdk_id) {
+        if (typeof parsedMessage.voice_sdk_id === 'string') {
+          this.reportedVoiceSdkId = parsedMessage.voice_sdk_id;
+          this.publishV2Context();
+        }
         updateVoiceSDKId(parsedMessage.voice_sdk_id);
       }
       try {
@@ -178,7 +206,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
 
     try {
       log.debug('Sending message to gateway', msg);
-      this.socket.send(JSON.stringify(msg));
+      const value = msg as { method?: string; params?: Record<string, unknown> };
+      const transmitted = this.callReportV2 && value?.method && LOGIN_METHODS.has(value.method) && value.params
+        ? { ...value, params: { ...value.params, sdk_instance_id: this.callReportV2.sdkInstanceId } } : msg;
+      const frame = JSON.stringify(transmitted);
+      this.socket.send(frame);
+      this.observeV2({ kind: 'signalingFrame', text: frame, outbound: true, timestamp: new Date().toISOString() });
       // Only stamp activity AFTER a successful send so a throwing/queued
       // send doesn't make a dead socket look fresh to isFresh() callers.
       this._lastActivityAt = Date.now();
@@ -204,6 +237,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   };
 
   public close = () => {
+    if (!this.isClosed) this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: false, byClient: true, timestamp: new Date().toISOString() });
     this.isClosed = true;
     this.isSocketConnected = false;
     this.reconnectEnabled = false;

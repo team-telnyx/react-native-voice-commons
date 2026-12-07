@@ -4,6 +4,7 @@ import { TelnyxCallState, CallStateHelpers } from './call-state';
 import { Call as TelnyxCall } from '@telnyx/react-native-voice-sdk';
 import type { CallQualityMetrics } from '@telnyx/react-native-voice-sdk';
 import { Platform } from 'react-native';
+import type { CallReportV2Telemetry } from '../internal/call-report-v2';
 
 /**
  * Represents a call with reactive state streams.
@@ -32,7 +33,8 @@ export class Call {
     private readonly _isIncoming: boolean,
     isReattached: boolean = false,
     private readonly _originalCallerName?: string,
-    private readonly _originalCallerNumber?: string
+    private readonly _originalCallerNumber?: string,
+    private readonly _callReportV2?: CallReportV2Telemetry
   ) {
     // Set initial state based on whether this is a reattached call
     if (isReattached) {
@@ -262,7 +264,9 @@ export class Call {
         }
       }
 
-      // Fallback for Android or when CallKit is not available
+      // Fallback for Android or when CallKit is not available. The SDK-boundary
+      // answer request is reported once from the app UI.
+      this.noteV2CallAction('answer', 'host_ui');
       console.log('Call: Setting state to CONNECTING before answering');
       this._callState.next(TelnyxCallState.CONNECTING);
 
@@ -272,6 +276,22 @@ export class Call {
       console.error('Failed to answer call:', error);
       throw error;
     }
+  }
+
+  /**
+   * Call Report V2: report the answer/end requested through this wrapper when the
+   * CallKit coordinator is not the one fulfilling it. Unknown stays absent.
+   */
+  private noteV2CallAction(action: 'answer' | 'end', interactionSource: string): void {
+    if (!this._callReportV2) return;
+    void this._callReportV2
+      .noteCallAction({
+        action,
+        observationSource: 'sdk_entry',
+        interactionSource,
+        callId: this._callId,
+      })
+      .catch(() => undefined);
   }
 
   /**
@@ -294,7 +314,10 @@ export class Call {
         }
       }
 
-      // Fallback for Android or when CallKit is not available
+      // Fallback for Android or when CallKit is not available. The SDK-boundary
+      // end request is reported once from the app UI (notification buttons
+      // included — they are host UI surfaces too).
+      this.noteV2CallAction('end', 'host_ui');
       await this._telnyxCall.hangup(customHeaders);
 
       // On Android, also notify the native side to hide ongoing notification

@@ -12,6 +12,24 @@ class VoicePnBridge: NSObject {
     
     // MARK: - UserDefaults-based methods for VoIP push handling
     
+    // MARK: - Call Report V2 pending push receipts
+
+    /// Takes (and deletes) every durable pending push receipt so JS can replay
+    /// each delivery exactly once. Returns a JSON array string.
+    @objc
+    func takePendingPushReceipts(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        let receipts = TelnyxPushReceiptStore.takePendingReceipts()
+        NSLog("[VoicePnBridge] takePendingPushReceipts returned \(receipts)")
+        resolve(receipts)
+    }
+
+    /// The recorded incoming push id for a call id, or nil when unknown or
+    /// expired. Never synthesized from the call id.
+    @objc
+    func getIncomingPushIdForCall(_ callId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        resolve(TelnyxPushReceiptStore.incomingPushId(forCallId: callId))
+    }
+
     @objc
     func getPendingPushAction(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
         let action = UserDefaults.standard.string(forKey: "pending_push_action")

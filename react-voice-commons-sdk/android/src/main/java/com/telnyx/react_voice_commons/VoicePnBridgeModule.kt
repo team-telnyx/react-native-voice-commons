@@ -28,15 +28,16 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     fun getPendingPushAction(promise: Promise) {
         try {
             val (action, metadata) = VoicePnManager.getPendingPushAction(reactApplicationContext)
-            
+
             Log.d(TAG, "Retrieved pending action: '$action'")
             Log.d(TAG, "Retrieved metadata: '$metadata'")
             Log.d(TAG, "Metadata length: ${metadata?.length ?: 0}")
-            
+
             val result = Arguments.createMap()
             result.putString("action", action)
             result.putString("metadata", metadata)
-            
+            result.putString("telemetry", VoicePnManager.getPendingPushTelemetry(reactApplicationContext))
+
             promise.resolve(result)
         } catch (e: Exception) {
             Log.e(TAG, "Error getting pending push action", e)
@@ -44,6 +45,38 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
         }
     }
     
+    /**
+     * Call Report V2: takes (and deletes) every durable pending push receipt so
+     * JS can replay each delivery exactly once. Ids and timestamps only.
+     */
+    @ReactMethod
+    fun takePendingPushReceipts(promise: Promise) {
+        try {
+            promise.resolve(TelnyxPushReceiptStore.takeReceipts(reactApplicationContext))
+        } catch (e: Exception) {
+            promise.reject("TAKE_PENDING_PUSH_RECEIPTS_ERROR", e.message, e)
+        }
+    }
+
+    /**
+     * Call Report V2: the recorded incoming push id for a call id, or null when
+     * unknown or expired. Never synthesized from the call id.
+     */
+    @ReactMethod
+    fun getIncomingPushIdForCall(callId: String?, promise: Promise) {
+        try {
+            promise.resolve(
+                TelnyxPushReceiptStore.incomingPushIdFor(
+                    reactApplicationContext,
+                    callId,
+                    System.currentTimeMillis()
+                )
+            )
+        } catch (e: Exception) {
+            promise.reject("GET_INCOMING_PUSH_ID_ERROR", e.message, e)
+        }
+    }
+
     @ReactMethod
     fun setPendingPushAction(action: String, metadata: String, promise: Promise) {
         try {
@@ -60,6 +93,7 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     fun clearPendingPushAction(promise: Promise) {
         try {
             val result = VoicePnManager.clearPendingPushAction(reactApplicationContext)
+            VoicePnManager.clearPendingPushTelemetry(reactApplicationContext)
             promise.resolve(result)
         } catch (e: Exception) {
             promise.reject("CLEAR_PENDING_PUSH_ACTION_ERROR", e.message, e)

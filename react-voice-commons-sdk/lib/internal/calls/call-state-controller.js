@@ -25,10 +25,19 @@ class CallStateController {
     this._activeCallId = null;
     this._handleTelnyxIncomingCall = (telnyxCall, msg) => {
       console.log('CallStateController: Incoming call received:', telnyxCall.callId);
+      void this._sessionManager.callReportV2?.noteAttachmentResolved(
+        telnyxCall.callId,
+        'succeeded'
+      );
       this._handleIncomingCall(telnyxCall, msg, false);
     };
     this._handleTelnyxReattachedCall = (telnyxCall, msg) => {
       console.log('CallStateController: Reattached call received:', telnyxCall.callId);
+      void this._sessionManager.callReportV2?.noteAttachmentResolved(
+        telnyxCall.callId,
+        'succeeded',
+        'reattached_call_matches_pushed_invite'
+      );
       this._handleIncomingCall(telnyxCall, msg, true);
     };
     this._handleRemoteCallEnded = (callId, reason) => {
@@ -249,7 +258,8 @@ class CallStateController {
         false, // outgoing call
         false, // not reattached
         callerName || destination, // use destination as fallback for caller name
-        callerNumber // original caller number
+        callerNumber, // original caller number
+        this._sessionManager.callReportV2
       );
       // Add to our call tracking
       this._addCall(call);
@@ -430,7 +440,8 @@ class CallStateController {
       true, // incoming call
       isReattached, // pass the reattached flag
       finalCallerName, // use caller name or fallback to number
-      finalCallerNumber // use caller number
+      finalCallerNumber, // use caller number
+      this._sessionManager.callReportV2
     );
     // Add to our call tracking - CallKit integration happens in _addCall
     this._addCall(call);
