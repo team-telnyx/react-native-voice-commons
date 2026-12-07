@@ -1,1 +1,9 @@
-{"name":"telnyx-v2-jsi-runtime-probe","version":"0.0.0","private":true,"dependencies":{"react-native":"0.79.6","react-native-nitro-modules":"0.16.0"}}
+{
+  "name": "telnyx-v2-jsi-runtime-probe",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "react-native": "0.79.6",
+    "react-native-nitro-modules": "0.16.0"
+  }
+}

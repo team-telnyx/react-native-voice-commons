@@ -43,7 +43,12 @@ describe('push_notification mapping', () => {
     const client = new CallReportV2Client(options);
     await client.reportPushNotificationReceived({
       observationSource: V2_OBSERVATION_SOURCE.fcmCallback,
-      push: { pushId: 'push-1', provider: 'fcm', channel: 'fcm_data', messageKind: 'incoming_call' },
+      push: {
+        pushId: 'push-1',
+        provider: 'fcm',
+        channel: 'fcm_data',
+        messageKind: 'incoming_call',
+      },
       appState: 'background',
     });
     const record = lastNativePush();
@@ -51,7 +56,12 @@ describe('push_notification mapping', () => {
     expect(record.payload).toEqual({
       stage: 'received',
       observation_source: 'fcm_callback',
-      push: { push_id: 'push-1', provider: 'fcm', channel: 'fcm_data', message_kind: 'incoming_call' },
+      push: {
+        push_id: 'push-1',
+        provider: 'fcm',
+        channel: 'fcm_data',
+        message_kind: 'incoming_call',
+      },
       app_state: 'background',
       observation_id: 'mocked-uuid-12345',
     });
@@ -93,7 +103,10 @@ describe('push_notification mapping', () => {
   });
 
   test('processing duration pairs on the same push id only, and explicit durations win', async () => {
-    const performanceSpy = jest.spyOn((globalThis as any).performance, 'now').mockReturnValueOnce(1000).mockReturnValueOnce(1250);
+    const performanceSpy = jest
+      .spyOn((globalThis as any).performance, 'now')
+      .mockReturnValueOnce(1000)
+      .mockReturnValueOnce(1250);
     const client = new CallReportV2Client(options);
     await client.reportPushNotificationProcessingStarted({
       observationSource: V2_OBSERVATION_SOURCE.sdkEntry,
@@ -220,7 +233,10 @@ describe('call_notification mapping', () => {
 
 describe('push_attachment mapping', () => {
   test('started and result pair through the attempt id', async () => {
-    const performanceSpy = jest.spyOn((globalThis as any).performance, 'now').mockReturnValueOnce(2000).mockReturnValueOnce(2600);
+    const performanceSpy = jest
+      .spyOn((globalThis as any).performance, 'now')
+      .mockReturnValueOnce(2000)
+      .mockReturnValueOnce(2600);
     const client = new CallReportV2Client(options);
     const attemptId = await client.reportPushAttachmentStarted({
       observationSource: V2_OBSERVATION_SOURCE.sdkEntry,
@@ -335,10 +351,11 @@ describe('push_id correlation across one delivery', () => {
       interactionSource: 'callkit_bridge',
       push,
     });
-    const families = nativePushCalls().flatMap((call: { facts: { family?: string; payload?: { push?: { push_id?: string } } }[] }) =>
-      call.facts
-        .filter((fact: { kind?: string }) => fact.kind === 'nativePush')
-        .map((fact: { payload?: { push?: { push_id?: string } } }) => fact.payload?.push?.push_id)
+    const families = nativePushCalls().flatMap(
+      (call: { facts: { family?: string; payload?: { push?: { push_id?: string } } }[] }) =>
+        call.facts
+          .filter((fact: { kind?: string }) => fact.kind === 'nativePush')
+          .map((fact: { payload?: { push?: { push_id?: string } } }) => fact.payload?.push?.push_id)
     );
     expect(families).toEqual(['delivery-1', 'delivery-1', 'delivery-1', 'delivery-1']);
   });

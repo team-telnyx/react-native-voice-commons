@@ -77,8 +77,16 @@ describe('TelnyxRTC connect cancellation', () => {
       });
     };
 
-    const owner = { configureSip: jest.fn().mockResolvedValue(undefined), resumeTelemetry: jest.fn().mockResolvedValue(undefined), submit: jest.fn().mockResolvedValue(undefined) };
-    const client = new TelnyxRTC({ login: 'sip-user', password: 'sip-password', callReportV2: owner as any });
+    const owner = {
+      configureSip: jest.fn().mockResolvedValue(undefined),
+      resumeTelemetry: jest.fn().mockResolvedValue(undefined),
+      submit: jest.fn().mockResolvedValue(undefined),
+    };
+    const client = new TelnyxRTC({
+      login: 'sip-user',
+      password: 'sip-password',
+      callReportV2: owner as any,
+    });
     const connectResult = client.connect();
 
     await Promise.resolve();
@@ -89,7 +97,11 @@ describe('TelnyxRTC connect cancellation', () => {
 
     expect(client.sessionId).toBe('early-sessid');
     const connection = (Connection as jest.Mock).mock.results[0].value;
-    expect(connection.setCallReportV2Context).toHaveBeenCalledWith(1, 'early-sessid', 'sip_credentials');
+    expect(connection.setCallReportV2Context).toHaveBeenCalledWith(
+      1,
+      'early-sessid',
+      'sip_credentials'
+    );
 
     finishLogin?.('early-sessid');
     await connectResult;
@@ -120,12 +132,19 @@ describe('TelnyxRTC connect cancellation', () => {
 test('explicit disconnect suspends telemetry and cancels late authentication resume', async () => {
   let finishAuth!: () => void;
   const owner = {
-    configureSip: jest.fn().mockResolvedValue(undefined), submit: jest.fn().mockResolvedValue(undefined),
-    suspendTelemetry: jest.fn().mockResolvedValue(undefined), resumeTelemetry: jest.fn().mockResolvedValue(undefined),
+    configureSip: jest.fn().mockResolvedValue(undefined),
+    submit: jest.fn().mockResolvedValue(undefined),
+    suspendTelemetry: jest.fn().mockResolvedValue(undefined),
+    resumeTelemetry: jest.fn().mockResolvedValue(undefined),
   };
   const client = new TelnyxRTC({ login: 'user', password: 'password', callReportV2: owner as any });
   expect(owner.configureSip).not.toHaveBeenCalled(); // Construction isn't a signaling login attempt.
-  owner.configureSip.mockImplementationOnce(() => new Promise<void>(resolve => { finishAuth = resolve; }));
+  owner.configureSip.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finishAuth = resolve;
+      })
+  );
   const connecting = client.connect().catch(() => {});
   client.disconnect();
   finishAuth();

@@ -1,43 +1,87 @@
 import type { V2Fact } from '../lib/call-report-v2';
 const mockCallbacks: Record<string, (...args: any[]) => void> = {};
 const mockSocket = {
-  onOpen: (fn: () => void) => { mockCallbacks.open = fn; },
-  onClose: (fn: () => void) => { mockCallbacks.close = fn; },
-  onError: (fn: (error: string) => void) => { mockCallbacks.error = fn; },
-  onMessage: (fn: (text: string) => void) => { mockCallbacks.message = fn; },
-  connect: jest.fn().mockResolvedValue(undefined), send: jest.fn(),
+  onOpen: (fn: () => void) => {
+    mockCallbacks.open = fn;
+  },
+  onClose: (fn: () => void) => {
+    mockCallbacks.close = fn;
+  },
+  onError: (fn: (error: string) => void) => {
+    mockCallbacks.error = fn;
+  },
+  onMessage: (fn: (text: string) => void) => {
+    mockCallbacks.message = fn;
+  },
+  connect: jest.fn().mockResolvedValue(undefined),
+  send: jest.fn(),
   close: jest.fn(() => mockCallbacks.close()),
-  removeOnOpenListener: jest.fn(), removeOnCloseListener: jest.fn(),
-  removeOnErrorListener: jest.fn(), removeOnMessageListener: jest.fn(),
+  removeOnOpenListener: jest.fn(),
+  removeOnCloseListener: jest.fn(),
+  removeOnErrorListener: jest.fn(),
+  removeOnMessageListener: jest.fn(),
 };
 jest.mock('../lib/signaling-socket', () => ({ createSignalingSocket: () => mockSocket }));
-jest.mock('loglevel', () => ({ debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
+jest.mock('loglevel', () => ({
+  debug: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+}));
 // Include extension to bypass the repository's ordinary Connection test double.
 const { Connection } = jest.requireActual('../lib/connection.ts');
 beforeEach(() => jest.clearAllMocks());
 
 test('real Connection reports starting/open, transmitted instance ID, inbound and explicit close exactly once', async () => {
   const facts: V2Fact[] = [];
-  const owner = { sdkInstanceId: 'actual-instance', submit: jest.fn(async batch => { facts.push(...batch); }), updateSignalingContext: jest.fn().mockResolvedValue(undefined) };
+  const owner = {
+    sdkInstanceId: 'actual-instance',
+    submit: jest.fn(async (batch) => {
+      facts.push(...batch);
+    }),
+    updateSignalingContext: jest.fn().mockResolvedValue(undefined),
+  };
   const connection = new Connection(undefined, 'production', owner);
-  expect(facts.map(f => f.kind)).toEqual(['socketStarting']);
+  expect(facts.map((f) => f.kind)).toEqual(['socketStarting']);
   mockCallbacks.open();
   connection.send({ method: 'login', params: { login: 'user', passwd: 'secret' } });
   const actual = JSON.parse(mockSocket.send.mock.calls[0][0]);
   expect(actual.params.sdk_instance_id).toBe('actual-instance');
-  expect(facts.find(f => f.kind === 'signalingFrame')).toMatchObject({ outbound: true, text: mockSocket.send.mock.calls[0][0] });
+  expect(facts.find((f) => f.kind === 'signalingFrame')).toMatchObject({
+    outbound: true,
+    text: mockSocket.send.mock.calls[0][0],
+  });
   connection.setCallReportV2Context(1, 'confirmed-session', 'sip_credentials');
-  mockCallbacks.message(JSON.stringify({ voice_sdk_id: 'per-connection-voice', method: 'telnyx_rtc.clientReady' }));
-  expect(owner.updateSignalingContext).toHaveBeenLastCalledWith(1, 'per-connection-voice', 'confirmed-session', 'sip_credentials');
-  connection.close(); connection.close();
-  expect(facts.filter(f => f.kind === 'socketClosed')).toHaveLength(1);
-  expect(facts.find(f => f.kind === 'socketClosed')).toMatchObject({ byClient: true, code: null, reason: null, failed: false });
-  expect(facts.filter(f => f.kind === 'signalingFrame')).toHaveLength(2);
+  mockCallbacks.message(
+    JSON.stringify({ voice_sdk_id: 'per-connection-voice', method: 'telnyx_rtc.clientReady' })
+  );
+  expect(owner.updateSignalingContext).toHaveBeenLastCalledWith(
+    1,
+    'per-connection-voice',
+    'confirmed-session',
+    'sip_credentials'
+  );
+  connection.close();
+  connection.close();
+  expect(facts.filter((f) => f.kind === 'socketClosed')).toHaveLength(1);
+  expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({
+    byClient: true,
+    code: null,
+    reason: null,
+    failed: false,
+  });
+  expect(facts.filter((f) => f.kind === 'signalingFrame')).toHaveLength(2);
 });
 
 test('every real login method is stamped with sdk_instance_id; other frames are untouched', () => {
   const facts: V2Fact[] = [];
-  const owner = { sdkInstanceId: 'instance', submit: jest.fn(async batch => { facts.push(...batch); }), updateSignalingContext: jest.fn().mockResolvedValue(undefined) };
+  const owner = {
+    sdkInstanceId: 'instance',
+    submit: jest.fn(async (batch) => {
+      facts.push(...batch);
+    }),
+    updateSignalingContext: jest.fn().mockResolvedValue(undefined),
+  };
   const connection = new Connection(undefined, 'production', owner);
   mockCallbacks.open();
   connection.send({ method: 'anonymous_login', params: { login_token: 'token' } });
@@ -53,13 +97,23 @@ test('every real login method is stamped with sdk_instance_id; other frames are 
 
 test('failed writes do not claim a sent frame; malformed inbound remains native-sanitized data', () => {
   const facts: V2Fact[] = [];
-  const owner = { sdkInstanceId: 'instance', submit: jest.fn(async batch => { facts.push(...batch); }) };
+  const owner = {
+    sdkInstanceId: 'instance',
+    submit: jest.fn(async (batch) => {
+      facts.push(...batch);
+    }),
+  };
   const connection = new Connection(undefined, 'production', owner);
   mockCallbacks.open();
-  mockSocket.send.mockImplementationOnce(() => { throw new Error('transport down'); });
+  mockSocket.send.mockImplementationOnce(() => {
+    throw new Error('transport down');
+  });
   connection.send({ method: 'telnyx_rtc.ping' });
-  expect(facts.filter(f => f.kind === 'signalingFrame')).toHaveLength(0);
+  expect(facts.filter((f) => f.kind === 'signalingFrame')).toHaveLength(0);
   mockCallbacks.message('not json');
-  expect(facts.find(f => f.kind === 'signalingFrame')).toMatchObject({ text: 'not json', outbound: false });
+  expect(facts.find((f) => f.kind === 'signalingFrame')).toMatchObject({
+    text: 'not json',
+    outbound: false,
+  });
   connection.close();
 });

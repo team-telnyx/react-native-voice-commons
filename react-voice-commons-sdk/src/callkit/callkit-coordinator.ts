@@ -154,8 +154,16 @@ class CallKitCoordinator {
         // CallKit presentation boundary; the API result is not proof of visibility.
         const presentationStartedAt = Date.now();
         this.noteCallKitPresentationRequested(callKitUUID);
-        const reportSuccess = await CallKit.reportIncomingCall(callKitUUID, callerNumber, callerName);
-        this.noteCallKitPresentation(callKitUUID, reportSuccess ? 'succeeded' : 'failed', Date.now() - presentationStartedAt);
+        const reportSuccess = await CallKit.reportIncomingCall(
+          callKitUUID,
+          callerNumber,
+          callerName
+        );
+        this.noteCallKitPresentation(
+          callKitUUID,
+          reportSuccess ? 'succeeded' : 'failed',
+          Date.now() - presentationStartedAt
+        );
         if (reportSuccess) {
           (call as any)._callKitUUID = callKitUUID;
           return callKitUUID;
@@ -232,12 +240,14 @@ class CallKitCoordinator {
 
     // The genuine user request is the app UI; the CallKit answer simulation below
     // fulfills it. The SDK-boundary request is reported here once, from the UI.
-    this.getSDKClient()?.callReportV2?.noteCallAction({
-      action: 'answer',
-      observationSource: 'callkit_api',
-      interactionSource: 'host_ui',
-      callId: callKitUUID,
-    }).catch(() => undefined);
+    this.getSDKClient()
+      ?.callReportV2?.noteCallAction({
+        action: 'answer',
+        observationSource: 'callkit_api',
+        interactionSource: 'host_ui',
+        callId: callKitUUID,
+      })
+      .catch(() => undefined);
 
     const isRegistered = await CallKit.isCallRegistered(callKitUUID);
     if (!isRegistered) {
@@ -403,12 +413,14 @@ class CallKitCoordinator {
     console.log('CallKitCoordinator: Requesting CallKit end action from app UI', callKitUUID);
 
     // The genuine user request is the app UI; the resulting CXEndCallAction fulfills it.
-    this.getSDKClient()?.callReportV2?.noteCallAction({
-      action: 'end',
-      observationSource: 'callkit_api',
-      interactionSource: 'host_ui',
-      callId: callKitUUID,
-    }).catch(() => undefined);
+    this.getSDKClient()
+      ?.callReportV2?.noteCallAction({
+        action: 'end',
+        observationSource: 'callkit_api',
+        interactionSource: 'host_ui',
+        callId: callKitUUID,
+      })
+      .catch(() => undefined);
 
     try {
       // Let the resulting CXEndCallAction drive signaling, cleanup and survivor
@@ -748,7 +760,9 @@ class CallKitCoordinator {
             provider: 'apns',
             channel: 'apns_voip',
             callbackEpochMs:
-              typeof pushTelemetry.callback_at_ms === 'number' ? pushTelemetry.callback_at_ms : undefined,
+              typeof pushTelemetry.callback_at_ms === 'number'
+                ? pushTelemetry.callback_at_ms
+                : undefined,
             pushId: typeof pushTelemetry.push_id === 'string' ? pushTelemetry.push_id : undefined,
             messageKind: pushTelemetry.message_kind,
           })
@@ -1239,7 +1253,11 @@ class CallKitCoordinator {
   }
 
   /** Call Report V2: the CallKit presentation API result for a presented call. */
-  private noteCallKitPresentation(callKitUUID: string, outcome: 'succeeded' | 'failed', durationMs: number) {
+  private noteCallKitPresentation(
+    callKitUUID: string,
+    outcome: 'succeeded' | 'failed',
+    durationMs: number
+  ) {
     this.getSDKClient()
       ?.callReportV2?.noteCallNotification({
         stage: 'presentation_result',

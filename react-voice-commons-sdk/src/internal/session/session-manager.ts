@@ -249,7 +249,11 @@ export class SessionManager {
       const processVoIPNotification = (this._telnyxClient as any).processVoIPNotification;
 
       if (typeof processVoIPNotification !== 'function') {
-        void this._callReportV2?.noteProcessingResult(actualPayload, 'rejected', 'active client cannot process voip notification');
+        void this._callReportV2?.noteProcessingResult(
+          actualPayload,
+          'rejected',
+          'active client cannot process voip notification'
+        );
         throw new Error('TelnyxRTC client cannot process an active-call VoIP notification');
       }
 
@@ -642,7 +646,11 @@ export class SessionManager {
             (this._telnyxClient as any).processVoIPNotification(actualPayload);
             void this._callReportV2?.noteProcessingResult(actualPayload, 'accepted');
           } catch (processError) {
-            void this._callReportV2?.noteProcessingResult(actualPayload, 'rejected', String(processError));
+            void this._callReportV2?.noteProcessingResult(
+              actualPayload,
+              'rejected',
+              String(processError)
+            );
             throw processError;
           }
           debugLog(

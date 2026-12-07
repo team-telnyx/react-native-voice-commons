@@ -60,7 +60,9 @@ test('counts UTF8 not UTF16 and bounds envelopes before native decode', async ()
   await client.capturedFrames();
   const before = mockExecute.mock.calls.length;
   await expect(client.configureToken('😀'.repeat(70000))).rejects.toThrow('UTF-8');
-  expect(mockExecute.mock.calls.slice(before).map(([text]) => JSON.parse(text).operation)).toEqual(['shutdown']);
+  expect(mockExecute.mock.calls.slice(before).map(([text]) => JSON.parse(text).operation)).toEqual([
+    'shutdown',
+  ]);
 });
 
 test('bounds pending JS native operations before creating an unbounded promise queue', async () => {
@@ -88,45 +90,86 @@ test('native setup has a bounded deadline', async () => {
   const frames = expect(client.capturedFrames()).rejects.toThrow('timed out');
   for (let i = 0; i < 20; i++) await Promise.resolve();
   jest.advanceTimersByTime(3000);
-  await frames; jest.useRealTimers();
+  await frames;
+  jest.useRealTimers();
 });
 
 test('shutdown bypasses a full ordinary control lane', async () => {
-  const client = new CallReportV2Client(options); await client.capturedFrames();
-  const releases: Array<(value:string)=>void> = [];
-  mockExecute.mockImplementation(() => new Promise<string>(done => releases.push(done)));
-  const pending = Array.from({ length:64 }, () => client.resumeTelemetry());
+  const client = new CallReportV2Client(options);
+  await client.capturedFrames();
+  const releases: Array<(value: string) => void> = [];
+  mockExecute.mockImplementation(() => new Promise<string>((done) => releases.push(done)));
+  const pending = Array.from({ length: 64 }, () => client.resumeTelemetry());
   for (let i = 0; i < 20; i++) await Promise.resolve();
   const shutdown = client.shutdown();
   for (let i = 0; i < 20; i++) await Promise.resolve();
   expect(releases).toHaveLength(2);
   mockExecute.mockResolvedValue('null');
-  releases.forEach(done => done('null')); await Promise.allSettled([...pending, shutdown]);
+  releases.forEach((done) => done('null'));
+  await Promise.allSettled([...pending, shutdown]);
 });
 
 test('first call bootstraps native adoption but an actual repeated call rotates its lease', async () => {
   const client = new CallReportV2Client(options);
-  await client.beginCall('same-id'); await client.beginCall('same-id');
-  expect(mockExecute.mock.calls.map(([text]) => JSON.parse(text)).filter(c => c.operation === 'beginCall').map(c => c.replace)).toEqual([false,true]);
+  await client.beginCall('same-id');
+  await client.beginCall('same-id');
+  expect(
+    mockExecute.mock.calls
+      .map(([text]) => JSON.parse(text))
+      .filter((c) => c.operation === 'beginCall')
+      .map((c) => c.replace)
+  ).toEqual([false, true]);
 });
 
 test('successful terminal retires only the matching active handle', async () => {
   let birth = 0;
-  mockExecute.mockImplementation(async text => { const c = JSON.parse(text); return JSON.stringify(c.operation === 'configure' ? 'session' : c.operation === 'beginCall' ? `call-${++birth}` : null); });
+  mockExecute.mockImplementation(async (text) => {
+    const c = JSON.parse(text);
+    return JSON.stringify(
+      c.operation === 'configure'
+        ? 'session'
+        : c.operation === 'beginCall'
+          ? `call-${++birth}`
+          : null
+    );
+  });
   const client = new CallReportV2Client(options);
-  const old = await client.beginCall('same-id'), current = await client.beginCall('same-id');
-  await client.submit([{ kind:'callEnded',callHandle:old,reason:'unknown',lastState:'active',answered:true,durationMs:1 }]);
+  const old = await client.beginCall('same-id'),
+    current = await client.beginCall('same-id');
+  await client.submit([
+    {
+      kind: 'callEnded',
+      callHandle: old,
+      reason: 'unknown',
+      lastState: 'active',
+      answered: true,
+      durationMs: 1,
+    },
+  ]);
   expect((client as any).callBirths.size).toBe(1);
-  await client.submit([{ kind:'callEnded',callHandle:current,reason:'unknown',lastState:'active',answered:true,durationMs:1 }]);
+  await client.submit([
+    {
+      kind: 'callEnded',
+      callHandle: current,
+      reason: 'unknown',
+      lastState: 'active',
+      answered: true,
+      durationMs: 1,
+    },
+  ]);
   expect((client as any).callBirths.size).toBe(0);
 });
-
 
 test('credential changes finish before context and resume reach concurrent native dispatchers', async () => {
   const client = new CallReportV2Client(options);
   await client.capturedFrames();
   let authenticate!: (result: string) => void;
-  mockExecute.mockImplementationOnce(() => new Promise<string>(done => { authenticate = done; }));
+  mockExecute.mockImplementationOnce(
+    () =>
+      new Promise<string>((done) => {
+        authenticate = done;
+      })
+  );
   const auth = client.configureToken('replacement');
   const context = client.updateSignalingContext(2, 'new-voice', 'new-session', 'token');
   const resume = client.resumeTelemetry();
@@ -138,11 +181,15 @@ test('credential changes finish before context and resume reach concurrent nativ
   expect(operations()).toEqual(['configure', 'capturedFrames', 'token', 'context', 'resume']);
 });
 
-
 test('late native configure completion is reclaimed after the JS setup deadline', async () => {
   jest.useFakeTimers();
   let finishConfigure!: (text: string) => void;
-  mockExecute.mockImplementationOnce(() => new Promise<string>(done => { finishConfigure = done; }));
+  mockExecute.mockImplementationOnce(
+    () =>
+      new Promise<string>((done) => {
+        finishConfigure = done;
+      })
+  );
   const client = new CallReportV2Client(options);
   const failed = expect(client.capturedFrames()).rejects.toThrow('timed out');
   for (let i = 0; i < 20; i++) await Promise.resolve();
@@ -150,19 +197,23 @@ test('late native configure completion is reclaimed after the JS setup deadline'
   await failed;
   finishConfigure(JSON.stringify('late-session'));
   for (let i = 0; i < 20; i++) await Promise.resolve();
-  expect(JSON.parse(mockExecute.mock.calls.at(-1)![0])).toEqual({ operation: 'shutdown', sessionHandle: 'late-session' });
+  expect(JSON.parse(mockExecute.mock.calls.at(-1)![0])).toEqual({
+    operation: 'shutdown',
+    sessionHandle: 'late-session',
+  });
   jest.useRealTimers();
 });
-
 
 test('failed authentication fences queued observations before old credentials can be reused', async () => {
   const client = new CallReportV2Client(options);
   await client.capturedFrames();
-  mockExecute.mockImplementationOnce(async () => { throw new Error('rejected credentials'); });
+  mockExecute.mockImplementationOnce(async () => {
+    throw new Error('rejected credentials');
+  });
   const auth = client.configureToken('replacement');
   const queued = client.submit([{ kind: 'sdkCreated', durationMs: 1 }]);
   const outcome = await Promise.allSettled([auth, queued]);
-  expect(outcome.map(result => result.status)).toEqual(['rejected', 'rejected']);
+  expect(outcome.map((result) => result.status)).toEqual(['rejected', 'rejected']);
   const operations = mockExecute.mock.calls.map(([text]) => JSON.parse(text).operation);
   expect(operations).toEqual(['configure', 'capturedFrames', 'token', 'shutdown']);
 });

@@ -304,15 +304,24 @@ export type V2Environment = 'production' | 'development';
 
 const V2_DEFAULT_ENVIRONMENT: V2Environment = 'production';
 
+const V2_DEV_SIGNALING_HOSTNAME = 'rtcdev.telnyx.com';
+
+/** Exact, lower-cased hostname of a signaling address (`wss://host:port/path`, `host:port` or `host`). */
+export function v2SignalingHostname(host: string | null | undefined): string {
+  const address = (host ?? '').trim().toLowerCase();
+  const withoutScheme = address.replace(/^[a-z][a-z0-9+.-]*:\/\//, '');
+  const authority = withoutScheme.split(/[/?#]/)[0] ?? '';
+  const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  return (hostPort.split(':')[0] ?? '').replace(/\.$/, '');
+}
+
 /**
  * Derives the telemetry environment from a signaling host: the DEV signaling
  * server (`rtcdev.telnyx.com`) reports `development`, every other host
  * `production`. Mirrors the validated Flutter owner (cf2c5ea).
  */
 export function v2EnvironmentForSignalingHost(host: string | null | undefined): V2Environment {
-  const address = host ?? 'rtc.telnyx.com';
-  const normalized = (address.replace(/^wss?:\/\//, '').split(':').filter(Boolean)[0]) ?? address;
-  return normalized.includes('rtcdev.telnyx.com') ? 'development' : V2_DEFAULT_ENVIRONMENT;
+  return v2SignalingHostname(host) === V2_DEV_SIGNALING_HOSTNAME ? 'development' : V2_DEFAULT_ENVIRONMENT;
 }
 
 function v2ResolvedEnvironment(configuration: V2Configuration): V2Environment {

@@ -63,12 +63,22 @@ test('actual Call captures original state then final stats before one peer close
   resolve!(new Map([['in', { id: 'in', type: 'inbound-rtp', kind: 'audio', bytesReceived: 40 }]]));
   await flush();
   expect(peer.close).toHaveBeenCalledTimes(1);
-  expect(facts.find(f => f.kind === 'callState')).toMatchObject({ kind: 'callState', state: 'new' });
-  expect(facts[0]).toMatchObject({ kind: 'callStarted', direction: 'outbound', audioEnabled: true, videoEnabled: false });
+  expect(facts.find((f) => f.kind === 'callState')).toMatchObject({
+    kind: 'callState',
+    state: 'new',
+  });
+  expect(facts[0]).toMatchObject({
+    kind: 'callStarted',
+    direction: 'outbound',
+    audioEnabled: true,
+    videoEnabled: false,
+  });
   expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
   const stats = facts.find((f) => f.kind === 'stats') as Extract<V2Fact, { kind: 'stats' }>;
   expect(stats.numbers['in.bytesReceived']).toBe(40);
-  expect(facts.indexOf(stats)).toBeLessThan(facts.findIndex((f) => f.kind === 'callEndedWithCause'));
+  expect(facts.indexOf(stats)).toBeLessThan(
+    facts.findIndex((f) => f.kind === 'callEndedWithCause')
+  );
 });
 
 test('bounded missing final getStats does not strand call teardown', async () => {
@@ -104,8 +114,17 @@ test('delayed old-peer callback cannot close replacement peer or contaminate its
 
 test('final snapshot is fresh after an already pending periodic snapshot', async () => {
   let completePeriodic!: (value: Map<string, unknown>) => void;
-  const getStats = jest.fn().mockImplementationOnce(() => new Promise(done => { completePeriodic = done; }))
-    .mockResolvedValue(new Map([['in', { type: 'inbound-rtp', kind: 'audio', bytesReceived: 80 }]]));
+  const getStats = jest
+    .fn()
+    .mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          completePeriodic = done;
+        })
+    )
+    .mockResolvedValue(
+      new Map([['in', { type: 'inbound-rtp', kind: 'audio', bytesReceived: 80 }]])
+    );
   const { call, peer, facts } = buildCall(getStats);
   void (call as any).sampleV2(peer);
   call.hangup();
@@ -113,7 +132,9 @@ test('final snapshot is fresh after an already pending periodic snapshot', async
   await flush();
   await flush();
   expect(getStats).toHaveBeenCalledTimes(2);
-  expect(facts.filter(f => f.kind === 'stats').map((f: any) => f.numbers['in.bytesReceived'])).toEqual([40, 80]);
+  expect(
+    facts.filter((f) => f.kind === 'stats').map((f: any) => f.numbers['in.bytesReceived'])
+  ).toEqual([40, 80]);
   expect(peer.close).toHaveBeenCalledTimes(1);
 });
 
@@ -121,44 +142,87 @@ test('hung native observation cannot hold peer disposal indefinitely', async () 
   jest.useFakeTimers();
   const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(new Map()));
   owner.submit.mockImplementation(() => new Promise(() => {}));
-  call.hangup(); await flush();
-  jest.advanceTimersByTime(2000); await flush();
+  call.hangup();
+  await flush();
+  jest.advanceTimersByTime(2000);
+  await flush();
   expect(peer.close).toHaveBeenCalledTimes(1);
 });
 
 test('call terminal has a reserved slot when ordinary call observations are saturated', async () => {
   const { call, peer, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
   (call as any).v2Queued = 64;
-  call.hangup(); await flush(); await flush();
-  expect(facts.filter(f => f.kind === 'callEndedWithCause')).toHaveLength(1);
+  call.hangup();
+  await flush();
+  await flush();
+  expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
   expect(peer.close).toHaveBeenCalledTimes(1);
 });
 
-
 test('synchronous native getStats failure cannot escape hangup or strand peer disposal', async () => {
-  const { call, peer, facts } = buildCall(jest.fn(() => { throw new Error('native peer already closed'); }));
+  const { call, peer, facts } = buildCall(
+    jest.fn(() => {
+      throw new Error('native peer already closed');
+    })
+  );
   expect(() => call.hangup()).not.toThrow();
   await flush();
   expect(peer.close).toHaveBeenCalledTimes(1);
-  expect(facts.filter(f => f.kind === 'callEndedWithCause')).toHaveLength(1);
+  expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
 });
 
 test('call_metrics inputs carry in/out/rin/rout/src/play/pair/tr prefixes with JS selection semantics', async () => {
   const stats = new Map<string, unknown>([
-    ['in-1', { id: 'in-1', type: 'inbound-rtp', kind: 'audio', jitterBufferDelay: 2, jitterBufferEmittedCount: 10, packetsReceived: 4 }],
+    [
+      'in-1',
+      {
+        id: 'in-1',
+        type: 'inbound-rtp',
+        kind: 'audio',
+        jitterBufferDelay: 2,
+        jitterBufferEmittedCount: 10,
+        packetsReceived: 4,
+      },
+    ],
     ['out-1', { id: 'out-1', type: 'outbound-rtp', kind: 'audio', packetsSent: 9 }],
     ['rin-1', { id: 'rin-1', type: 'remote-inbound-rtp', kind: 'audio', jitter: 5 }],
     ['rout-1', { id: 'rout-1', type: 'remote-outbound-rtp', kind: 'audio', roundTripTime: 7 }],
-    ['src-1', { id: 'src-1', type: 'media-source', kind: 'audio', totalAudioEnergy: 0.09, totalSamplesDuration: 2 }],
-    ['play-1', { id: 'play-1', type: 'media-playout', totalSamplesCount: 9600, synthesizedSamplesDuration: 12.5 }],
+    [
+      'src-1',
+      {
+        id: 'src-1',
+        type: 'media-source',
+        kind: 'audio',
+        totalAudioEnergy: 0.09,
+        totalSamplesDuration: 2,
+      },
+    ],
+    [
+      'play-1',
+      {
+        id: 'play-1',
+        type: 'media-playout',
+        totalSamplesCount: 9600,
+        synthesizedSamplesDuration: 12.5,
+      },
+    ],
     ['pair-1', { id: 'pair-1', type: 'candidate-pair', bytesSent: 1, bytesReceived: 2 }],
-    ['tr-1', { id: 'tr-1', type: 'transport', selectedCandidatePairId: 'pair-1', bytesSent: 3, bytesReceived: 4 }],
+    [
+      'tr-1',
+      {
+        id: 'tr-1',
+        type: 'transport',
+        selectedCandidatePairId: 'pair-1',
+        bytesSent: 3,
+        bytesReceived: 4,
+      },
+    ],
     ['in-2', { id: 'in-2', type: 'inbound-rtp', kind: 'video', packetsReceived: 999 }],
   ]);
   const { call, facts } = buildCall(jest.fn().mockResolvedValue(stats));
   await (call as any).sampleV2((call as any).peer);
   await flush();
-  const statsFact = facts.find(f => f.kind === 'stats') as Extract<V2Fact, { kind: 'stats' }>;
+  const statsFact = facts.find((f) => f.kind === 'stats') as Extract<V2Fact, { kind: 'stats' }>;
   expect(statsFact.numbers['in.packetsReceived']).toBe(4);
   expect(statsFact.numbers['out.packetsSent']).toBe(9);
   expect(statsFact.numbers['rin.jitter']).toBe(5);
@@ -173,27 +237,40 @@ test('call_metrics inputs carry in/out/rin/rout/src/play/pair/tr prefixes with J
 test('terminal facts classify app ends: rejected for inbound decline, cancelled for unanswered outbound', async () => {
   const { call, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
   call.hangup();
-  await flush(); await flush();
-  expect(facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({ reason: 'cancelled', answered: false, last_state: 'new' });
+  await flush();
+  await flush();
+  expect(facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
+    reason: 'cancelled',
+    answered: false,
+    last_state: 'new',
+  });
 
   const inbound = buildCall(jest.fn().mockResolvedValue(new Map()));
   (inbound.call as any).direction = 'inbound';
   inbound.call.hangup();
-  await flush(); await flush();
-  expect(inbound.facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({ reason: 'rejected' });
+  await flush();
+  await flush();
+  expect(inbound.facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
+    reason: 'rejected',
+  });
 
   const answered = buildCall(jest.fn().mockResolvedValue(new Map()));
   (answered.call as any).v2Answered = true;
   answered.call.hangup();
-  await flush(); await flush();
-  expect(answered.facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({ reason: 'local_hangup', answered: true });
+  await flush();
+  await flush();
+  expect(answered.facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
+    reason: 'local_hangup',
+    answered: true,
+  });
 });
 
 test('terminals carry the JS-vocabulary initiator and the raw cause evidence', async () => {
   const { call, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
   call.hangup();
-  await flush(); await flush();
-  expect(facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({
+  await flush();
+  await flush();
+  expect(facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
     initiator: 'app:hangup',
     cause: 'USER_BUSY',
     cause_code: 17,
@@ -202,10 +279,17 @@ test('terminals carry the JS-vocabulary initiator and the raw cause evidence', a
   const remote = buildCall(jest.fn().mockResolvedValue(new Map()));
   (remote.call as any).handleHangupEvent({
     method: 'telnyx_rtc.bye',
-    params: { callID: 'call-1', cause: 'NORMAL_CLEARING', causeCode: 16, sipCode: 200, sipReason: 'OK' },
+    params: {
+      callID: 'call-1',
+      cause: 'NORMAL_CLEARING',
+      causeCode: 16,
+      sipCode: 200,
+      sipReason: 'OK',
+    },
   });
-  await flush(); await flush();
-  expect(remote.facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({
+  await flush();
+  await flush();
+  expect(remote.facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
     initiator: 'remote:bye',
     cause: 'NORMAL_CLEARING',
     cause_code: 16,
@@ -217,21 +301,49 @@ test('terminals carry the JS-vocabulary initiator and the raw cause evidence', a
 test('terminal fact carries remote BYE evidence and classifies busy versus normal remote clears', async () => {
   const bye = (overrides: Record<string, unknown>) => ({
     method: 'telnyx_rtc.bye',
-    params: { callID: 'call-1', cause: 'NORMAL_CLEARING', causeCode: 16, sipCode: 200, sipReason: 'OK', sip_call_id: 'sip-1', ...overrides },
+    params: {
+      callID: 'call-1',
+      cause: 'NORMAL_CLEARING',
+      causeCode: 16,
+      sipCode: 200,
+      sipReason: 'OK',
+      sip_call_id: 'sip-1',
+      ...overrides,
+    },
   });
   const { call, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
-  (call as any).handleHangupEvent(bye({ cause: 'USER_BUSY', causeCode: 17, sipCode: 486, sipReason: 'Busy Here' }));
-  await flush(); await flush();
-  expect(facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({ reason: 'busy', answered: false, cause: 'USER_BUSY', cause_code: 17, sip_code: 486, sip_reason: 'Busy Here', initiator: 'remote:bye' });
+  (call as any).handleHangupEvent(
+    bye({ cause: 'USER_BUSY', causeCode: 17, sipCode: 486, sipReason: 'Busy Here' })
+  );
+  await flush();
+  await flush();
+  expect(facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
+    reason: 'busy',
+    answered: false,
+    cause: 'USER_BUSY',
+    cause_code: 17,
+    sip_code: 486,
+    sip_reason: 'Busy Here',
+    initiator: 'remote:bye',
+  });
 
   const normal = buildCall(jest.fn().mockResolvedValue(new Map()));
   (normal.call as any).v2Answered = true;
   (normal.call as any).handleHangupEvent(bye({}));
-  await flush(); await flush();
-  expect(normal.facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({ reason: 'remote_hangup', answered: true });
+  await flush();
+  await flush();
+  expect(normal.facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
+    reason: 'remote_hangup',
+    answered: true,
+  });
 
   const noAnswer = buildCall(jest.fn().mockResolvedValue(new Map()));
-  (noAnswer.call as any).handleHangupEvent(bye({ cause: 'NO_ANSWER', causeCode: 19, sipCode: 480, sipReason: 'Request Timeout' }));
-  await flush(); await flush();
-  expect(noAnswer.facts.find(f => f.kind === 'callEndedWithCause')).toMatchObject({ reason: 'no_answer' });
+  (noAnswer.call as any).handleHangupEvent(
+    bye({ cause: 'NO_ANSWER', causeCode: 19, sipCode: 480, sipReason: 'Request Timeout' })
+  );
+  await flush();
+  await flush();
+  expect(noAnswer.facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
+    reason: 'no_answer',
+  });
 });

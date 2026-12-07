@@ -110,7 +110,11 @@ export class VoicePnBridge {
   /**
    * Get any pending push notification action from native side
    */
-  static async getPendingPushAction(): Promise<{ action?: string; metadata?: string; telemetry?: string }> {
+  static async getPendingPushAction(): Promise<{
+    action?: string;
+    metadata?: string;
+    telemetry?: string;
+  }> {
     try {
       const result = await NativeBridge.getPendingPushAction();
       return {

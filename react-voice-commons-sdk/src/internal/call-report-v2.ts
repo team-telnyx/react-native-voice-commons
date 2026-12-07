@@ -2,6 +2,17 @@ import { AppState, Platform } from 'react-native';
 import { CallReportV2Client } from '@telnyx/react-native-voice-sdk';
 import type { V2PushContext } from '@telnyx/react-native-voice-sdk';
 
+/** Exact hostname match for the DEV signaling server (no substring matching). */
+export function isDevSignalingHost(host: string | null | undefined): boolean {
+  const address = (host ?? '').trim().toLowerCase();
+  const authority = address.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/?#]/)[0] ?? '';
+  const hostname = (authority.slice(authority.lastIndexOf('@') + 1).split(':')[0] ?? '').replace(
+    /\.$/,
+    ''
+  );
+  return hostname === 'rtcdev.telnyx.com';
+}
+
 /**
  * Call Report V2 session + native push observations for the commons SDK.
  *
@@ -15,7 +26,9 @@ export type V2Environment = 'production' | 'development';
 export type V2LoginType = 'sip_credentials' | 'gencred' | 'token';
 
 /** Pulls every durable pending push receipt from the native side, taking them. */
-export type PendingPushReceiptsTaker = () => Promise<import('./voice-pn-bridge').PendingPushReceiptRecord[]>;
+export type PendingPushReceiptsTaker = () => Promise<
+  import('./voice-pn-bridge').PendingPushReceiptRecord[]
+>;
 
 /** Resolves the recorded incoming push id for a call id, or null when unknown. */
 export type IncomingPushIdResolver = (callId: string) => Promise<string | null>;
@@ -94,7 +107,9 @@ function callIdFromMetadata(metadata: Record<string, any> | null | undefined): s
   return typeof callId === 'string' && callId.length > 0 ? callId : undefined;
 }
 
-function messageKindFor(metadata: Record<string, any> | null | undefined): PushDeliveryInput['messageKind'] | undefined {
+function messageKindFor(
+  metadata: Record<string, any> | null | undefined
+): PushDeliveryInput['messageKind'] | undefined {
   if (metadata?.call_id) return 'incoming_call';
   return undefined;
 }
@@ -162,9 +177,15 @@ export class CallReportV2Telemetry {
     const resolvedEnvironment: V2Environment =
       config.environment && config.environment !== 'production'
         ? config.environment
-        : ((config.signalingHost ?? '').includes('rtcdev.telnyx.com') ? 'development' : 'production');
+        : isDevSignalingHost(config.signalingHost)
+          ? 'development'
+          : 'production';
     const previous = this.owner;
-    if (previous && this.ownerConfig?.environment === resolvedEnvironment && this.ownerConfig.loginType === config.loginType) {
+    if (
+      previous &&
+      this.ownerConfig?.environment === resolvedEnvironment &&
+      this.ownerConfig.loginType === config.loginType
+    ) {
       return previous;
     }
     // SDK-boundary observations borrow this delivery registry's correlation;
@@ -224,7 +245,10 @@ export class CallReportV2Telemetry {
       provider: input.provider,
       channel: input.channel,
       callId,
-      receivedAtIso: typeof input.callbackEpochMs === 'number' ? new Date(input.callbackEpochMs).toISOString() : undefined,
+      receivedAtIso:
+        typeof input.callbackEpochMs === 'number'
+          ? new Date(input.callbackEpochMs).toISOString()
+          : undefined,
     };
     if (this.deliveries.size >= 16) this.deliveries.delete(this.deliveries.keys().next().value!);
     this.deliveries.set(delivery.pushId, { delivery, processed: false });
@@ -279,7 +303,8 @@ export class CallReportV2Telemetry {
   }
 
   /** `push_notification.received` from a genuine OS delivery callback relay. */
-  async noteDelivered(input: PushDeliveryInput): Promise<void> {    const callId = callIdFromMetadata(input.metadata);
+  async noteDelivered(input: PushDeliveryInput): Promise<void> {
+    const callId = callIdFromMetadata(input.metadata);
     const byPushId = input.pushId ? this.deliveries.get(input.pushId)?.delivery : undefined;
     // A correlation id the native side minted names exactly one delivery. When
     // the id is not in the registry yet, this is a new delivery for the call
@@ -359,7 +384,11 @@ export class CallReportV2Telemetry {
   }
 
   /** `push_notification.processing_result` once the payload consumption resolves. */
-  async noteProcessingResult(payload: Record<string, any> | null | undefined, outcome: PushProcessingOutcome, reason?: string): Promise<void> {
+  async noteProcessingResult(
+    payload: Record<string, any> | null | undefined,
+    outcome: PushProcessingOutcome,
+    reason?: string
+  ): Promise<void> {
     const delivery = this.deliveryForPayload(payload);
     const client = this.owner;
     if (!client || !delivery) return;
@@ -377,11 +406,17 @@ export class CallReportV2Telemetry {
   }
 
   /** `push_attachment.started` for the SDK attaching to the pushed call. */
-  async noteAttachmentStarted(payload: Record<string, any> | null | undefined): Promise<string | undefined> {
+  async noteAttachmentStarted(
+    payload: Record<string, any> | null | undefined
+  ): Promise<string | undefined> {
     const delivery = this.deliveryForPayload(payload);
     if (delivery && this.pendingAttachment && this.pendingAttachment.pushId !== delivery.pushId) {
       // A newer push took over the attach attempt; the older one did not fail.
-      await this.completeAttachment(this.pendingAttachment, 'superseded', 'superseded_by_newer_push');
+      await this.completeAttachment(
+        this.pendingAttachment,
+        'superseded',
+        'superseded_by_newer_push'
+      );
     }
     const client = this.owner;
     if (!client || !delivery || delivery.attachmentAttemptId) return delivery?.attachmentAttemptId;
@@ -403,7 +438,7 @@ export class CallReportV2Telemetry {
     payload: Record<string, any> | null | undefined,
     outcome: 'succeeded' | 'failed' | 'cancelled' | 'superseded',
     reason?: string,
-    errorCode?: string,
+    errorCode?: string
   ): Promise<void> {
     const delivery = this.deliveryForPayload(payload);
     if (!delivery || !delivery.attachmentAttemptId) return;
@@ -414,7 +449,7 @@ export class CallReportV2Telemetry {
   async noteAttachmentResolved(
     callId: string | undefined | null,
     outcome: 'succeeded' | 'failed' | 'cancelled' | 'superseded',
-    reason?: string,
+    reason?: string
   ): Promise<void> {
     const push = this.contextForCallId(callId);
     const delivery = push ? this.deliveryFor(push.pushId) : undefined;
@@ -432,7 +467,7 @@ export class CallReportV2Telemetry {
     delivery: V2PushDelivery,
     outcome: 'succeeded' | 'failed' | 'cancelled' | 'superseded',
     reason?: string,
-    errorCode?: string,
+    errorCode?: string
   ): Promise<void> {
     const client = this.owner;
     const attemptId = delivery.attachmentAttemptId;
@@ -453,7 +488,13 @@ export class CallReportV2Telemetry {
 
   /** Forwards a call notification observation, adding the push correlation when one applies. */
   async noteCallNotification(observation: {
-    stage: 'configured' | 'presentation_requested' | 'presentation_result' | 'action' | 'removal_requested' | 'capabilities_changed';
+    stage:
+      | 'configured'
+      | 'presentation_requested'
+      | 'presentation_result'
+      | 'action'
+      | 'removal_requested'
+      | 'capabilities_changed';
     observationSource: string;
     surface?: string;
     uiOwner?: string;

@@ -182,19 +182,21 @@ declare module '@telnyx/react-native-voice-sdk' {
     });
     submit(facts: readonly unknown[]): Promise<void>;
     reportPushRegistration(input: Omit<V2PushRegistrationObservation, 'kind'>): Promise<void>;
-    reportPushNotificationReceived(input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>): Promise<void>;
+    reportPushNotificationReceived(
+      input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>
+    ): Promise<void>;
     reportPushNotificationProcessingStarted(
-      input: Omit<V2PushNotificationObservation, 'kind' | 'stage' | 'outcome' | 'durationMs'>,
+      input: Omit<V2PushNotificationObservation, 'kind' | 'stage' | 'outcome' | 'durationMs'>
     ): Promise<void>;
     reportPushNotificationProcessingResult(
-      input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>,
+      input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>
     ): Promise<void>;
     reportCallNotification(input: Omit<V2CallNotificationObservation, 'kind'>): Promise<void>;
     reportPushAttachmentStarted(
-      input: Omit<V2PushAttachmentObservation, 'kind' | 'stage' | 'outcome' | 'durationMs'>,
+      input: Omit<V2PushAttachmentObservation, 'kind' | 'stage' | 'outcome' | 'durationMs'>
     ): Promise<string>;
     reportPushAttachmentResult(
-      input: Omit<V2PushAttachmentObservation, 'kind' | 'stage'> & { attemptId: string },
+      input: Omit<V2PushAttachmentObservation, 'kind' | 'stage'> & { attemptId: string }
     ): Promise<void>;
     reportCallAction(input: Omit<V2CallActionObservation, 'kind'>): Promise<void>;
     reportPushDiagnostic(input: Omit<V2PushDiagnosticObservation, 'kind'>): Promise<void>;
@@ -203,7 +205,7 @@ declare module '@telnyx/react-native-voice-sdk' {
      * id borrow that delivery's push context; unknown stays absent.
      */
     setNativePushContextProvider(
-      provider: ((callId?: string | null) => V2PushContext | undefined) | null,
+      provider: ((callId?: string | null) => V2PushContext | undefined) | null
     ): void;
     suspendTelemetry(): Promise<void>;
     resumeTelemetry(): Promise<void>;

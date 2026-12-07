@@ -45,6 +45,20 @@ describe('v2EnvironmentForSignalingHost', () => {
     expect(v2EnvironmentForSignalingHost(null)).toBe('production');
     expect(v2EnvironmentForSignalingHost(undefined)).toBe('production');
   });
+
+  test('matches the DEV hostname exactly, not as a substring', () => {
+    expect(v2EnvironmentForSignalingHost('wss://RTCDEV.telnyx.com:443')).toBe('development');
+    expect(v2EnvironmentForSignalingHost('wss://rtcdev.telnyx.com.evil.example')).toBe(
+      'production'
+    );
+    expect(v2EnvironmentForSignalingHost('wss://evil.example/?h=rtcdev.telnyx.com')).toBe(
+      'production'
+    );
+    expect(v2EnvironmentForSignalingHost('wss://notrtcdev.telnyx.com')).toBe('production');
+    expect(v2EnvironmentForSignalingHost('wss://rtcdev.telnyx.com@evil.example')).toBe(
+      'production'
+    );
+  });
 });
 
 describe('CallReportV2Client environment resolution', () => {

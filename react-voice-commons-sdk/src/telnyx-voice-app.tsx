@@ -367,7 +367,8 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
               : undefined;
         const actionMetadata = parseMetadataTelemetry(pendingAction.metadata);
         if (notificationAction && actionMetadata?.call_id) {
-          voipClient.callReportV2?.noteCallNotification({
+          voipClient.callReportV2
+            ?.noteCallNotification({
               stage: 'action',
               observationSource: 'notification_api',
               surface: 'android_notification',
@@ -382,7 +383,8 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
         // callback time and correlation id for this push delivery.
         const telemetry = parseTelemetryRecord(pendingAction.telemetry);
         if (telemetry) {
-          voipClient.callReportV2?.noteDelivered({
+          voipClient.callReportV2
+            ?.noteDelivered({
               metadata: parseMetadataTelemetry(pendingAction.metadata, telemetry.call_id),
               source: 'fcm_callback',
               provider: 'fcm',
@@ -471,7 +473,8 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
         // time and correlation id; a cold start reports the delivery exactly once.
         const telemetry = parseTelemetryRecord(pendingVoipPush?.telnyx_telemetry);
         if (telemetry) {
-          voipClient.callReportV2?.noteDelivered({
+          voipClient.callReportV2
+            ?.noteDelivered({
               metadata: voipPayload.metadata,
               source: 'os_callback',
               provider: 'apns',
@@ -931,7 +934,9 @@ interface PendingPushTelemetryRecord {
  * Parses a stored telemetry record. Malformed or non-object input returns
  * undefined; the observation is skipped rather than guessed.
  */
-function parseTelemetryRecord(raw: string | null | undefined): PendingPushTelemetryRecord | undefined {
+function parseTelemetryRecord(
+  raw: string | null | undefined
+): PendingPushTelemetryRecord | undefined {
   if (typeof raw !== 'string' || raw.length === 0) return undefined;
   try {
     const parsed = JSON.parse(raw);

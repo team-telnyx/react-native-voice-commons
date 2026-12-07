@@ -1,5 +1,8 @@
 import * as TelnyxSDK from '@telnyx/react-native-voice-sdk';
-import { CallReportV2Telemetry, loadOrCreateSdkInstanceId } from '../../src/internal/call-report-v2';
+import {
+  CallReportV2Telemetry,
+  loadOrCreateSdkInstanceId,
+} from '../../src/internal/call-report-v2';
 
 const flushMicrotasks = async (): Promise<void> => {
   await Promise.resolve();
@@ -55,7 +58,8 @@ describe('Call Report V2 push delivery correlation', () => {
 
     const received = owner.reportPushNotificationReceived.mock.calls.at(-1)![0];
     expect(received.push.pushId).toBe('push-incoming-1');
-    const processingStarted = lastOwner().reportPushNotificationProcessingStarted.mock.calls.at(-1)![0];
+    const processingStarted =
+      lastOwner().reportPushNotificationProcessingStarted.mock.calls.at(-1)![0];
     const attachment = lastOwner().reportPushAttachmentStarted.mock.calls.at(-1)![0];
     expect(processingStarted.push.pushId).toBe('push-incoming-1');
     expect(attachment.push.pushId).toBe('push-incoming-1');
@@ -75,7 +79,8 @@ describe('Call Report V2 push delivery correlation', () => {
     expect(minted).toBeTruthy();
 
     await telemetry.noteProcessingStarted(payloadOf('call-2'));
-    const processingStarted = lastOwner().reportPushNotificationProcessingStarted.mock.calls.at(-1)![0];
+    const processingStarted =
+      lastOwner().reportPushNotificationProcessingStarted.mock.calls.at(-1)![0];
     expect(processingStarted.push.pushId).toBe(minted);
   });
 
@@ -168,7 +173,11 @@ describe('Cleanup delivery extra correlation', () => {
       pushId: 'push-cleanup-1',
       messageKind: 'missed_call',
     });
-    await telemetry.noteCallAction({ action: 'end', observationSource: 'host_ui', callId: 'call-1' });
+    await telemetry.noteCallAction({
+      action: 'end',
+      observationSource: 'host_ui',
+      callId: 'call-1',
+    });
 
     const received = owner.reportPushNotificationReceived.mock.calls.at(-1)![0];
     expect(received.push.pushId).toBe('push-cleanup-1');

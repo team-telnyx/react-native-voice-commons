@@ -112,7 +112,6 @@ matching handle after a successfully submitted callEnded; exhaustion
 rejects new telemetry identities without changing SDK call operation. Real engine
 adoption and mobile runtime dependency packaging still need acceptance validation.
 
-
 ## Continuation verification (2026-11-04)
 
 Local only: no client SDK PRs opened, no commits pushed, no packages published.
@@ -145,7 +144,6 @@ Evidence logs: `/tmp/rn-v2-finish-tests.log`, `rn-v2-finish-typecheck.log`,
 `rn-v2-finish-native-probe-run.log`, `rn-v2-full-assemble-online.log`, and
 `rn-v2-finish-pack.json` (all under `/tmp`). Exact final outcomes are recorded below.
 
-
 Final verification outcomes:
 
 - **32 Jest suites / 364 tests pass** across the complete voice SDK.
@@ -169,7 +167,6 @@ real SIP/media calls/backend rendered
 reports, full detailed peer/audio/device/console event parity and resource overhead.
 The native simulator processor is not mislabeled as an RN JS runtime test. This
 local work does not enable V2 for existing published V1-only consumers.
-
 
 ## Real JSI consumer acceptance (2026-11-04, completed)
 

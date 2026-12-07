@@ -19,10 +19,7 @@ import {
 } from './internal/signaling-environment';
 import { CallStateController, type CustomHeaders } from './internal/calls/call-state-controller';
 import { VoicePnBridge } from './internal/voice-pn-bridge';
-import {
-  CallReportV2Telemetry,
-  loadOrCreateSdkInstanceId,
-} from './internal/call-report-v2';
+import { CallReportV2Telemetry, loadOrCreateSdkInstanceId } from './internal/call-report-v2';
 import type { V2LoginType, V2Environment } from './internal/call-report-v2';
 import { resolveSignalingHost } from '@telnyx/react-native-voice-sdk';
 import type { CallReportV2Client } from '@telnyx/react-native-voice-sdk';
@@ -1050,7 +1047,8 @@ export class TelnyxVoipClient {
     if (!this._options.enableCallReportsV2) {
       return null;
     }
-    const environment: V2Environment = config.environment ?? this._options.environment ?? 'production';
+    const environment: V2Environment =
+      config.environment ?? this._options.environment ?? 'production';
     const loginType: V2LoginType = isCredentialConfig(config)
       ? config.sipUser.startsWith('gencred')
         ? 'gencred'

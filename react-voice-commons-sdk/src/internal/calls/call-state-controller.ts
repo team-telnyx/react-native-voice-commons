@@ -402,7 +402,11 @@ export class CallStateController {
 
   private _handleTelnyxReattachedCall = (telnyxCall: TelnyxCall, msg: any): void => {
     console.log('CallStateController: Reattached call received:', telnyxCall.callId);
-    void this._sessionManager.callReportV2?.noteAttachmentResolved(telnyxCall.callId, 'succeeded', 'reattached_call_matches_pushed_invite');
+    void this._sessionManager.callReportV2?.noteAttachmentResolved(
+      telnyxCall.callId,
+      'succeeded',
+      'reattached_call_matches_pushed_invite'
+    );
     this._handleIncomingCall(telnyxCall, msg, true);
   };
 
