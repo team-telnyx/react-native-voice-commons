@@ -1331,17 +1331,27 @@ enum TelnyxPushLease {
             })
         }
 
-        /// Every identity a stored push is known by. Caller must hold `pendingVoipPushLock`.
+        /// Only authoritative lease identities may authorize delete-all cleanup.
+        /// Legacy payload/UUID slots can still contain a different, older push.
+        /// Caller must hold `pendingVoipPushLock`.
         private func pendingPushIdentitiesLocked() -> [String] {
-            let identities = [
+            let leaseIds = [
                 UserDefaults.standard.string(forKey: TelnyxPushLease.ownerKey),
                 UserDefaults.standard.string(forKey: TelnyxPushLease.pushCallIdKey),
-                UserDefaults.standard.string(forKey: TelnyxPushLease.callKitUUIDKey),
-                pendingCallId(fromJsonForKey: TelnyxPushLease.metadataKey),
-                pendingCallId(fromJsonForKey: TelnyxPushLease.voipPushKey),
-            ].compactMap { $0 }
-
-            return identities.filter { !$0.isEmpty }
+            ].compactMap { $0 }.filter { !$0.isEmpty }
+            if !leaseIds.isEmpty {
+                return leaseIds
+            }
+            // Older SDKs did not record an owner. Prefer the current action's
+            // metadata over an unrelated VoIP payload or global CallKit UUID.
+            if let metadataId = pendingCallId(fromJsonForKey: TelnyxPushLease.metadataKey) {
+                return [metadataId]
+            }
+            if let voipId = pendingCallId(fromJsonForKey: TelnyxPushLease.voipPushKey) {
+                return [voipId]
+            }
+            return [UserDefaults.standard.string(forKey: TelnyxPushLease.callKitUUIDKey)]
+                .compactMap { $0 }.filter { !$0.isEmpty }
         }
 
         /// Stores a push under the lock that `clearPendingVoipPush(ifMatches:)` holds, so a new push
@@ -1355,6 +1365,9 @@ enum TelnyxPushLease {
             pendingVoipPushLock.lock()
             defer { pendingVoipPushLock.unlock() }
 
+            if hasPendingPushData(forDifferentCallThan: ownerCallId) {
+                clearPendingPushKeysLocked()
+            }
             UserDefaults.standard.set(action, forKey: TelnyxPushLease.actionKey)
             UserDefaults.standard.set(metadata, forKey: TelnyxPushLease.metadataKey)
             recordPendingPushLeaseLocked(ownerCallId: ownerCallId, pushCallId: pushCallId)
@@ -1391,14 +1404,21 @@ enum TelnyxPushLease {
             UserDefaults.standard.synchronize()
         }
 
-        /// Persists the VoIP payload and records it as the current push lease.
+        /// Publish the entire accepted push lease under the cleanup lock. No reader
+        /// can observe B's owner/metadata paired with A's payload or CallKit UUID.
         fileprivate func writePendingVoipPush(
-            _ json: String, ownerCallId: String, pushCallId: String?
+            _ json: String, metadata: String, ownerCallId: String, pushCallId: String?
         ) {
             pendingVoipPushLock.lock()
             defer { pendingVoipPushLock.unlock() }
 
+            if hasPendingPushData(forDifferentCallThan: ownerCallId) {
+                clearPendingPushKeysLocked()
+            }
+            UserDefaults.standard.set("incoming_call", forKey: TelnyxPushLease.actionKey)
+            UserDefaults.standard.set(metadata, forKey: TelnyxPushLease.metadataKey)
             UserDefaults.standard.set(json, forKey: "pending_voip_push")
+            UserDefaults.standard.set(ownerCallId, forKey: TelnyxPushLease.callKitUUIDKey)
             recordPendingPushLeaseLocked(ownerCallId: ownerCallId, pushCallId: pushCallId)
         }
 
@@ -1937,12 +1957,8 @@ enum TelnyxPushLease {
             super.init()
         }
 
-        private func storePendingVoipPush(_ payload: [AnyHashable: Any]) {
-            // `@pending_callkit_uuid` is written immediately before this call when
-            // CallKit accepts the incoming registration; it is the push-answer
-            // connection that owns the payload.
-            let ownerCallId =
-                UserDefaults.standard.string(forKey: TelnyxPushLease.callKitUUIDKey) ?? ""
+        private func storePendingVoipPush(_ payload: [AnyHashable: Any], ownerCallId: String) {
+            // Capture this registration's owner directly, never through a shared UUID slot.
             storePendingVoipPush(
                 payload, ownerCallId: ownerCallId, pushCallId: Self.callId(from: payload))
         }
@@ -1974,34 +1990,23 @@ enum TelnyxPushLease {
                 let jsonString = String(data: jsonData, encoding: .utf8) ?? ""
 
                 let callKitManager = TelnyxCallKitManager.shared
-                callKitManager.storePendingPushAction(
-                    action: "incoming_call",
-                    metadata: jsonString,
-                    ownerCallId: ownerCallId,
-                    pushCallId: pushCallId
-                )
-
                 let voipPushData = [
                     "payload": payload
                 ]
                 let voipJsonData = try JSONSerialization.data(withJSONObject: voipPushData)
                 let voipJsonString = String(data: voipJsonData, encoding: .utf8) ?? ""
                 callKitManager.writePendingVoipPush(
-                    voipJsonString, ownerCallId: ownerCallId, pushCallId: pushCallId)
+                    voipJsonString, metadata: jsonString,
+                    ownerCallId: ownerCallId, pushCallId: pushCallId)
                 NSLog(
                     "[TelnyxVoipPushHandler] Stored VoIP push data after CallKit registration succeeded"
                 )
             } catch {
                 NSLog("[TelnyxVoipPushHandler] Error converting VoIP payload to JSON: \(error)")
                 let callKitManager = TelnyxCallKitManager.shared
-                callKitManager.storePendingPushAction(
-                    action: "incoming_call",
-                    metadata: "{}",
-                    ownerCallId: ownerCallId,
-                    pushCallId: pushCallId
-                )
                 callKitManager.writePendingVoipPush(
-                    "{\"payload\":{}}", ownerCallId: ownerCallId, pushCallId: pushCallId)
+                    "{\"payload\":{}}", metadata: "{}",
+                    ownerCallId: ownerCallId, pushCallId: pushCallId)
             }
         }
 
@@ -2146,17 +2151,9 @@ enum TelnyxPushLease {
 
                         callKitManager.markCallKitRegistered(callUUID)
 
-                        // CRITICAL: Store the CallKit UUID for the React Native CallKitCoordinator
-                        // This allows the coordinator to find the existing CallKit call instead of creating a duplicate.
-                        // It is also the owner of the push lease stored below.
-                        UserDefaults.standard.set(
-                            callUUID.uuidString, forKey: "@pending_callkit_uuid")
-                        UserDefaults.standard.synchronize()
-                        NSLog(
-                            "[TelnyxVoipPushHandler] ✅ Stored CallKit UUID for React Native coordinator: \(callUUID.uuidString)"
-                        )
-
-                        self.storePendingVoipPush(payload.dictionaryPayload)
+                        // UUID, owner, action and payload are one atomic push lease.
+                        self.storePendingVoipPush(
+                            payload.dictionaryPayload, ownerCallId: callUUID.uuidString)
 
                         // Try to emit push received event if CallKit bridge is available
                         if let callKitBridge = CallKitBridge.shared {

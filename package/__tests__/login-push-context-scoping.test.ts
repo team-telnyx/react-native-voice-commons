@@ -160,7 +160,8 @@ const successfulLoginResponse = (id: unknown) => ({
 });
 
 describe('push and session identity scoping', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await (TelnyxRTC as any).pushStateOperation;
     jest.clearAllMocks();
     (AsyncStorage.getItem as jest.Mock).mockImplementation((key: string) =>
       Promise.resolve(key === '@telnyx_last_sessid' ? PERSISTED_SESSID : null)
@@ -266,7 +267,7 @@ describe('push and session identity scoping', () => {
   });
 
   it('supplies push metadata only to the connection that answers that push', async () => {
-    const client = new TelnyxRTC({ login_token: 'token', logLevel: 'silent' });
+    const client = new TelnyxRTC({ login_token: 'token', logLevel: 'error' });
     (client as any).processVoIPNotification({
       metadata: { call_id: 'push-call', voice_sdk_id: 'push-voice-sdk-id' },
     });
@@ -321,7 +322,7 @@ describe('push and session identity scoping', () => {
   });
 
   it('reclaims the session identity when the client genuinely reconnects', async () => {
-    const client = new TelnyxRTC({ login_token: 'token', logLevel: 'silent' });
+    const client = new TelnyxRTC({ login_token: 'token', logLevel: 'error' });
     const firstConnect = client.connect().then(
       () => undefined,
       (error: Error) => error
@@ -359,8 +360,8 @@ describe('push and session identity scoping', () => {
     expect((client as any).reconnecting).toBe(false);
   });
 
-  it('clears the push voice_sdk_id once the push flow completes', () => {
-    const client = new TelnyxRTC({ logLevel: 'silent' });
+  it('clears the push voice_sdk_id once the push flow completes', async () => {
+    const client = new TelnyxRTC({ logLevel: 'error' });
     (client as any).isCallFromPush = true;
     (client as any).pushNotificationPayload = {
       metadata: { call_id: 'push-call', voice_sdk_id: 'stale-push-voice-sdk-id' },
@@ -374,11 +375,12 @@ describe('push and session identity scoping', () => {
     expect((client as any).pushNotificationPayload).toBeNull();
     expect((client as any).pushNotificationCallKitUUID).toBeNull();
     expect((client as any)._pushVoiceSDKId).toBeNull();
+    await (TelnyxRTC as any).pushStateOperation;
     expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@telnyx_push_state');
   });
 
   it('does not reuse a previous push voice_sdk_id for a sequential push without one', () => {
-    const client = new TelnyxRTC({ logLevel: 'silent' });
+    const client = new TelnyxRTC({ logLevel: 'error' });
 
     (client as any).processVoIPNotification({
       metadata: { call_id: 'first-push', voice_sdk_id: 'first-push-voice-sdk-id' },
@@ -398,8 +400,8 @@ describe('push and session identity scoping', () => {
     expect(client.getPushNotificationCallKitUUID()).toBeNull();
   });
 
-  it('clears push metadata on explicit disconnect so a later login starts fresh', () => {
-    const client = new TelnyxRTC({ logLevel: 'silent' });
+  it('clears push metadata on explicit disconnect so a later login starts fresh', async () => {
+    const client = new TelnyxRTC({ logLevel: 'error' });
     (client as any).isCallFromPush = true;
     (client as any).pushNotificationPayload = { metadata: { call_id: 'push-call' } };
     (client as any).pushNotificationCallKitUUID = 'push-call';
@@ -413,6 +415,140 @@ describe('push and session identity scoping', () => {
     expect((client as any).pushNotificationCallKitUUID).toBeNull();
     expect((client as any)._pushVoiceSDKId).toBeNull();
     expect(client.sessionId).toBeNull();
+    await (TelnyxRTC as any).pushStateOperation;
     expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@telnyx_push_state');
+  });
+
+  it.each(['push-b', 'push-a'])(
+    'preserves a superseding push %s when a canceled login rejects',
+    async (newCallId) => {
+      const client = new TelnyxRTC({ login_token: 'token', logLevel: 'error' });
+      (client as any).processVoIPNotification({
+        metadata: { call_id: 'push-a', voice_sdk_id: 'route-a' },
+      });
+      const connecting = client.connect().catch((error: Error) => error);
+      await flushPromises();
+      const connection = getConnection(0);
+      const request = connection.sent.find((message: any) => message.method === 'login');
+      resolveLogin(connection, successfulLoginResponse(request.id));
+      await flushPromises();
+      // The login succeeded but clientReady is still pending.
+      client.disconnect();
+      (client as any).processVoIPNotification({
+        metadata: { call_id: newCallId, voice_sdk_id: 'route-b' },
+      });
+      expect((client as any)._pushVoiceSDKId).toBe('route-b');
+      await connecting;
+      await flushPromises();
+      await (TelnyxRTC as any).pushStateOperation;
+      expect((client as any)._pushVoiceSDKId).toBe('route-b');
+      expect(client.getPushNotificationCallKitUUID()).toBe(newCallId);
+      expect((client as any).isCallFromPush).toBe(true);
+      const saved = (AsyncStorage.setItem as jest.Mock).mock.calls.filter(
+        ([key]) => key === '@telnyx_push_state'
+      );
+      expect(JSON.parse(saved[saved.length - 1][1]).voice_sdk_id).toBe('route-b');
+    }
+  );
+
+  it.each(['error', 'invalid response'])(
+    'preserves a newer push on the same connection after a login %s',
+    async (failure) => {
+      const client = new TelnyxRTC({ login_token: 'token', logLevel: 'error' });
+      client.processVoIPNotification({ metadata: { call_id: 'push-a', voice_sdk_id: 'route-a' } });
+      const connecting = client.connect().catch((error: Error) => error);
+      await flushPromises();
+      const connection = getConnection(0);
+      if (failure === 'error') {
+        resolveLogin(connection, successfulLoginResponse(connection.sent[0].id));
+        await flushPromises();
+      }
+      const newerPush = { metadata: { call_id: 'push-b', voice_sdk_id: 'route-b' } };
+      client.processVoIPNotification(newerPush);
+      if (failure === 'error') {
+        connection.emit('telnyx.socket.error', new Error('login transport lost'));
+      } else {
+        resolveLogin(connection, { error: { message: 'rejected' } });
+      }
+      await expect(connecting).resolves.toBeInstanceOf(Error);
+      await (TelnyxRTC as any).pushStateOperation;
+      expect((client as any).pushNotificationPayload).toBe(newerPush);
+      expect(client.getPushNotificationCallKitUUID()).toBe('push-b');
+      expect((client as any)._pushVoiceSDKId).toBe('route-b');
+      expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+      client.disconnect();
+    }
+  );
+
+  it('still clears the push owned by a failed login', async () => {
+    const client = new TelnyxRTC({ login_token: 'token', logLevel: 'error' });
+    client.processVoIPNotification({ metadata: { call_id: 'push-a', voice_sdk_id: 'route-a' } });
+    const connecting = client.connect().catch((error: Error) => error);
+    await flushPromises();
+    resolveLogin(getConnection(0), { error: { message: 'rejected' } });
+    await expect(connecting).resolves.toBeInstanceOf(Error);
+    await (TelnyxRTC as any).pushStateOperation;
+    expect((client as any)._pushVoiceSDKId).toBeNull();
+    expect(client.getPushNotificationCallKitUUID()).toBeNull();
+    expect(AsyncStorage.removeItem).toHaveBeenCalledWith('@telnyx_push_state');
+    client.disconnect();
+  });
+
+  it('saves a new client push after a delayed old-client storage delete finishes', async () => {
+    let stored: string | null = null;
+    let releaseDelete!: () => void;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+    (AsyncStorage.setItem as jest.Mock).mockImplementation(async (key, value) => {
+      if (key === '@telnyx_push_state') stored = value;
+    });
+    (AsyncStorage.removeItem as jest.Mock).mockImplementation(async () => {
+      await deleteGate;
+      stored = null;
+    });
+    const oldClient = new TelnyxRTC({ logLevel: 'error' });
+    oldClient.processVoIPNotification({ metadata: { call_id: 'push-a', voice_sdk_id: 'route-a' } });
+    await (TelnyxRTC as any).pushStateOperation;
+    oldClient.disconnect();
+    await flushPromises();
+    const newClient = new TelnyxRTC({ logLevel: 'error' });
+    const newerPush = { metadata: { call_id: 'push-b', voice_sdk_id: 'route-b' } };
+    newClient.processVoIPNotification(newerPush);
+    await flushPromises();
+    releaseDelete();
+    await (TelnyxRTC as any).pushStateOperation;
+    expect(JSON.parse(stored!).pushNotificationPayload).toEqual(newerPush);
+    expect(JSON.parse(stored!).voice_sdk_id).toBe('route-b');
+  });
+
+  it('does not restore an old snapshot over a push delivered during the storage read', async () => {
+    let releaseRead!: (value: string) => void;
+    (AsyncStorage.getItem as jest.Mock).mockImplementation((key: string) =>
+      key === '@telnyx_push_state'
+        ? new Promise<string>((resolve) => {
+            releaseRead = resolve;
+          })
+        : Promise.resolve(null)
+    );
+    const client = new TelnyxRTC({ login_token: 'token', logLevel: 'error' });
+    const connecting = client.connect().catch((error: Error) => error);
+    await flushPromises();
+    client.processVoIPNotification({ metadata: { call_id: 'push-b', voice_sdk_id: 'route-b' } });
+    releaseRead(
+      JSON.stringify({
+        isCallFromPush: true,
+        voice_sdk_id: 'route-a',
+        pushNotificationPayload: { metadata: { call_id: 'push-a' } },
+        timestamp: Date.now(),
+      })
+    );
+    await flushPromises();
+    expect((Connection as unknown as jest.Mock).mock.calls[0][0]).toBe('route-b');
+    expect(client.getPushNotificationCallKitUUID()).toBe('push-b');
+    const connection = getConnection(0);
+    client.disconnect();
+    resolveLogin(connection, successfulLoginResponse(connection.sent[0].id));
+    await connecting;
   });
 });

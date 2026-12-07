@@ -138,22 +138,28 @@ describe('iOS push lease ownership', () => {
     expect(pushRegistry).not.toContain('forKey: "pending_push_metadata"');
   });
 
-  it('derives the VoIP push owner from the accepted CallKit registration', () => {
+  it('passes the accepted registration owner directly into one locked lease publication', () => {
     const store = extractFunction(
       callKitSwift,
-      'private func storePendingVoipPush(_ payload: [AnyHashable: Any])'
+      'private func storePendingVoipPush(_ payload: [AnyHashable: Any], ownerCallId: String)'
     );
-    expect(store).toContain('TelnyxPushLease.callKitUUIDKey');
+    expect(store).not.toContain('UserDefaults.standard');
     expect(store).toContain('pushCallId: Self.callId(from: payload)');
 
     const handleVoipPush = extractFunction(callKitSwift, '@objc public func handleVoipPush(');
-    const uuidIndex = handleVoipPush.indexOf('forKey: "@pending_callkit_uuid"');
-    const persistIndex = handleVoipPush.indexOf(
-      'self.storePendingVoipPush(payload.dictionaryPayload)'
-    );
+    expect(handleVoipPush).toContain('payload.dictionaryPayload, ownerCallId: callUUID.uuidString');
+    expect(handleVoipPush).not.toContain('forKey: "@pending_callkit_uuid"');
 
-    expect(uuidIndex).toBeGreaterThanOrEqual(0);
-    expect(persistIndex).toBeGreaterThan(uuidIndex);
+    const write = extractFunction(callKitSwift, 'fileprivate func writePendingVoipPush(');
+    for (const key of ['actionKey', 'metadataKey', 'callKitUUIDKey']) {
+      expect(write).toContain(`TelnyxPushLease.${key}`);
+    }
+    expect(write.indexOf('pendingVoipPushLock.lock()')).toBeLessThan(
+      write.indexOf('UserDefaults.standard.set')
+    );
+    expect(write).toContain('forKey: "pending_voip_push"');
+    // These guards keep the runtime harness connected to every production lease method.
+    // Execute scripts/test-ios-push-lease.py for compiled Foundation/NSLock coverage.
   });
 });
 

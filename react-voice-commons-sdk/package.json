@@ -29,6 +29,7 @@
     "postbuild": "prettier --write --ignore-path /dev/null \"lib/**/*.{js,ts}\"",
     "dev": "tsc --watch",
     "test": "jest",
+    "test:ios-push-lease": "python3 scripts/test-ios-push-lease.py",
     "test:watch": "jest --watch",
     "lint": "ESLINT_USE_FLAT_CONFIG=false eslint src --ext .ts,.tsx",
     "clean": "rm -rf lib",
