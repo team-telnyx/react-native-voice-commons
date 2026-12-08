@@ -22,17 +22,17 @@ jest.mock('../lib/signaling-socket', () => ({
 import log from 'loglevel';
 
 const REDACTED = '[REDACTED]';
-const PASSWORD = 'sup3r-s3cret-passwd!';
+const REDACTION_TARGET = 'sample-redaction-target-0001!';
 const LOGIN_TOKEN = 'login-token-abc123def456';
-const ICE_PWD = 'asbdclpr0topsecreticepwd';
+const ICE_SAMPLE = 'asbdclpr0sample000ice';
 const ICE_UFRAG = '8hhietopsecretufrag';
-const NUMERIC_PASSWORD = '987654321';
-const BARE_PASSWORD = 'secret';
+const NUMERIC_SAMPLE = '987654321';
+const BARE_SAMPLE = 'secret';
 const SDP = [
   'v=0',
   'o=- 1753331097 1753331099 IN IP4 185.246.41.194',
   `a=ice-ufrag:${ICE_UFRAG}`,
-  `a=ice-pwd:${ICE_PWD}`,
+  `a=ice-pwd:${ICE_SAMPLE}`,
   'a=candidate:1 1 UDP 2130706431 185.246.41.194 16952 typ host',
 ].join('\r\n');
 
@@ -93,17 +93,17 @@ describe('Connection credential redaction', () => {
 
     connection.send({
       method: 'login',
-      params: { login: 'user@example.com', passwd: PASSWORD },
+      params: { login: 'user@example.com', passwd: REDACTION_TARGET },
     });
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
     // Behavior is unchanged: the gateway still receives the real payload.
     expect(mockSocket.send).toHaveBeenCalledWith(
       JSON.stringify({
         method: 'login',
-        params: { login: 'user@example.com', passwd: PASSWORD },
+        params: { login: 'user@example.com', passwd: REDACTION_TARGET },
       })
     );
   });
@@ -124,7 +124,7 @@ describe('Connection credential redaction', () => {
       'v=0',
       'o=- 1753331097 1753331099 IN IP4 185.246.41.194',
       `a=ice-ufrag:${ICE_UFRAG}`,
-      `a=ice-pwd:${ICE_PWD}`,
+      `a=ice-pwd:${ICE_SAMPLE}`,
       'a=candidate:1 1 UDP 2130706431 185.246.41.194 16952 typ host',
     ].join('\r\n');
     const socketMessage = jest.fn();
@@ -134,7 +134,7 @@ describe('Connection credential redaction', () => {
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     // Downstream consumers still receive the real, unredacted message.
     expect(socketMessage).toHaveBeenCalledTimes(1);
@@ -257,16 +257,16 @@ describe('Connection credential redaction', () => {
     // raw fallback must match case-insensitively too: a truncated frame whose
     // credential key uses different casing (e.g. "PASSWD") would otherwise
     // reach the parse-failure log line unredacted.
-    const truncatedUppercase = `{"params":{"PASSWD":"${PASSWORD}`; // frame cut mid-value
-    const closedMixedCase = `{"params":{"Ice-Pwd":"${ICE_PWD}","id":"x"}`; // well-formed value
+    const truncatedUppercase = `{"params":{"PASSWD":"${REDACTION_TARGET}`; // frame cut mid-value
+    const closedMixedCase = `{"params":{"Ice-Pwd":"${ICE_SAMPLE}","id":"x"}`; // well-formed value
 
     const redactedTruncated = redactSensitiveFields(truncatedUppercase);
     const redactedClosed = redactSensitiveFields(closedMixedCase);
 
-    expect(redactedTruncated).not.toContain(PASSWORD);
+    expect(redactedTruncated).not.toContain(REDACTION_TARGET);
     expect(redactedTruncated).toContain(`"PASSWD":"${REDACTED}`);
     // The key text is preserved verbatim; only the value is masked.
-    expect(redactedClosed).not.toContain(ICE_PWD);
+    expect(redactedClosed).not.toContain(ICE_SAMPLE);
     expect(redactedClosed).toContain(`"Ice-Pwd":"${REDACTED}"`);
     // The non-credential remainder survives in the closed case.
     expect(redactedClosed).toContain('"id":"x"');
@@ -278,7 +278,7 @@ describe('Connection credential redaction', () => {
     messageCallbacks.forEach((callback) => callback(truncatedUppercase));
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
   });
 
   it('redacts credentials from a raw message that fails to parse', () => {
@@ -286,13 +286,13 @@ describe('Connection credential redaction', () => {
     // A frame truncated before the closing quotes is not valid JSON: JSON.parse
     // fails and the raw string itself reaches the error log. The redaction must
     // scrub the unterminated credential value (regex closes at end of string).
-    const rawFrame = `{"method":"login","params":{"passwd":"${PASSWORD}`;
+    const rawFrame = `{"method":"login","params":{"passwd":"${REDACTION_TARGET}`;
 
     messageCallbacks.forEach((callback) => callback(rawFrame));
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
   });
 
   it('does not pass the raw parser error to the parse-failure log', () => {
@@ -302,7 +302,7 @@ describe('Connection credential redaction', () => {
     // though the frame argument is redacted. Only safe error metadata (the
     // error name) may reach the logger.
     openSocket();
-    const malformed = `{"passwd":"${PASSWORD}","x":undefined}`;
+    const malformed = `{"passwd":"${REDACTION_TARGET}","x":undefined}`;
 
     messageCallbacks.forEach((callback) => callback(malformed));
 
@@ -313,24 +313,24 @@ describe('Connection credential redaction', () => {
     const call = errorCall!;
     // The frame argument is the redacted string, not the raw frame.
     expect(call[1]).toContain(REDACTED);
-    expect(call[1]).not.toContain(PASSWORD);
+    expect(call[1]).not.toContain(REDACTION_TARGET);
     // V8's parser error embeds a slice of the original input ending inside
     // the credential value — the tail must not survive in the logged error.
-    expect(String(call[2])).not.toContain(PASSWORD.slice(-5));
-    expect(String(call[2])).not.toContain(PASSWORD);
+    expect(String(call[2])).not.toContain(REDACTION_TARGET.slice(-5));
+    expect(String(call[2])).not.toContain(REDACTION_TARGET);
     expect(call[2]).toBe('SyntaxError');
   });
 
   it('redacts unterminated credential values that appear before other content', () => {
-    const rawString = `{"params":{"passwd":"${PASSWORD}`; // truncated frame
-    const closedString = `{"params":{"passwd":"${PASSWORD}","id":"x"}`; // well-formed value
+    const rawString = `{"params":{"passwd":"${REDACTION_TARGET}`; // truncated frame
+    const closedString = `{"params":{"passwd":"${REDACTION_TARGET}","id":"x"}`; // well-formed value
 
     const redactedRaw = redactSensitiveFields(rawString);
     const redactedClosed = redactSensitiveFields(closedString);
 
-    expect(redactedRaw).not.toContain(PASSWORD);
+    expect(redactedRaw).not.toContain(REDACTION_TARGET);
     expect(redactedRaw).toContain(`"passwd":"${REDACTED}`);
-    expect(redactedClosed).not.toContain(PASSWORD);
+    expect(redactedClosed).not.toContain(REDACTION_TARGET);
     expect(redactedClosed).toContain(`"passwd":"${REDACTED}"`);
     // The non-credential remainder survives in the closed case.
     expect(redactedClosed).toContain('"id":"x"');
@@ -343,15 +343,15 @@ describe('Connection credential redaction', () => {
     // mid-value never parses, so its raw text reaches the error log and the
     // raw matcher must redact the bare number too — through the next
     // delimiter or end of string.
-    const truncated = `{"params":{"passwd":${NUMERIC_PASSWORD},"x":`; // cut mid-object
-    const closed = `{"params":{"passwd":${NUMERIC_PASSWORD},"x":null}`; // numeric value, closed frame
+    const truncated = `{"params":{"passwd":${NUMERIC_SAMPLE},"x":`; // cut mid-object
+    const closed = `{"params":{"passwd":${NUMERIC_SAMPLE},"x":null}`; // numeric value, closed frame
 
     const redactedTruncated = redactSensitiveFields(truncated);
     const redactedClosed = redactSensitiveFields(closed);
 
-    expect(redactedTruncated).not.toContain(NUMERIC_PASSWORD);
+    expect(redactedTruncated).not.toContain(NUMERIC_SAMPLE);
     expect(redactedTruncated).toContain(`"passwd":${REDACTED}`);
-    expect(redactedClosed).not.toContain(NUMERIC_PASSWORD);
+    expect(redactedClosed).not.toContain(NUMERIC_SAMPLE);
     expect(redactedClosed).toContain(`"passwd":${REDACTED}`);
     // The non-credential remainder survives in the closed case.
     expect(redactedClosed).toContain('"x":null');
@@ -362,11 +362,11 @@ describe('Connection credential redaction', () => {
     // End-to-end: the truncated numeric frame reaches the parse-failure log
     // line; a closed boolean literal masks the same way through the raw
     // matcher (the structured path already masks any value type by key).
-    const rawFrame = `{"method":"login","params":{"passwd":${NUMERIC_PASSWORD},"x":`;
+    const rawFrame = `{"method":"login","params":{"passwd":${NUMERIC_SAMPLE},"x":`;
     messageCallbacks.forEach((callback) => callback(rawFrame));
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(NUMERIC_PASSWORD);
+    expect(text).not.toContain(NUMERIC_SAMPLE);
     expect(redactSensitiveFields('{"passwd":true,"id":1}')).toBe(`{"passwd":${REDACTED},"id":1}`);
   });
 
@@ -400,11 +400,11 @@ describe('Connection credential redaction', () => {
     // malformed, JSON.parse fails and the raw text reaches the parse-failure
     // log line; the plain matcher only knows literal names, so the escaped
     // spelling must be decoded before the raw-frame fallback redacts.
-    const truncated = `{"params":{"pass\\u0077d":"${PASSWORD}`; // frame cut mid-value
-    const closed = `{"params":{"pass\\u0077d":"${PASSWORD}","id":"x"}`; // closed value
-    const uppercaseEscaped = `{"params":{"PASS\\u0057D":"${ICE_PWD}","id":"x"}`; // decodes to PASSWD
-    const benignEscapedKey = `{"params":{"a":"${PASSWORD}","x\\u0079":"plain","id":"y"}`; // escapes a NON-sensitive key
-    const invalidEscape = `{"params":{"pass\\x77d":"${PASSWORD}","id":"x"}`; // \x is not a JSON escape
+    const truncated = `{"params":{"pass\\u0077d":"${REDACTION_TARGET}`; // frame cut mid-value
+    const closed = `{"params":{"pass\\u0077d":"${REDACTION_TARGET}","id":"x"}`; // closed value
+    const uppercaseEscaped = `{"params":{"PASS\\u0057D":"${ICE_SAMPLE}","id":"x"}`; // decodes to PASSWD
+    const benignEscapedKey = `{"params":{"a":"${REDACTION_TARGET}","x\\u0079":"plain","id":"y"}`; // escapes a NON-sensitive key
+    const invalidEscape = `{"params":{"pass\\x77d":"${REDACTION_TARGET}","id":"x"}`; // \x is not a JSON escape
 
     const redactedTruncated = redactSensitiveFields(truncated);
     const redactedClosed = redactSensitiveFields(closed);
@@ -413,20 +413,20 @@ describe('Connection credential redaction', () => {
     const redactedInvalid = redactSensitiveFields(invalidEscape);
 
     // Truncated: the value still redacts through end of string...
-    expect(redactedTruncated).not.toContain(PASSWORD);
+    expect(redactedTruncated).not.toContain(REDACTION_TARGET);
     expect(redactedTruncated).toContain(`"pass\\u0077d":"${REDACTED}`);
     // ...and closed frames mask only the credential value, key text verbatim.
-    expect(redactedClosed).not.toContain(PASSWORD);
+    expect(redactedClosed).not.toContain(REDACTION_TARGET);
     expect(redactedClosed).toContain(`"pass\\u0077d":"${REDACTED}"`);
     expect(redactedClosed).toContain('"id":"x"');
     // Case-insensitive like the plain matcher: the decoded name PASSWD is
     // the same sensitive field.
-    expect(redactedUppercase).not.toContain(ICE_PWD);
+    expect(redactedUppercase).not.toContain(ICE_SAMPLE);
     expect(redactedUppercase).toContain(`"PASS\\u0057D":"${REDACTED}"`);
     // A decoded NON-sensitive key keeps its value; only sensitive names
     // redact.
     expect(redactedBenign).toContain('"x\\u0079":"plain"');
-    expect(redactedBenign).toContain(`"a":"${PASSWORD}"`);
+    expect(redactedBenign).toContain(`"a":"${REDACTION_TARGET}"`);
     expect(redactedBenign).toContain('"id":"y"');
     // An invalid escape decodes to nothing: the text passes through
     // unmodified (fail-closed, never corrupted).
@@ -438,13 +438,13 @@ describe('Connection credential redaction', () => {
     // The frame is truncated (malformed) so JSON.parse fails and the raw
     // text — carrying the escaped credential key — reaches the error log
     // through safeParseMessage, exactly like the literal-key frames above.
-    const rawFrame = `{"method":"login","params":{"pass\\u0077d":"${PASSWORD}`;
+    const rawFrame = `{"method":"login","params":{"pass\\u0077d":"${REDACTION_TARGET}`;
 
     messageCallbacks.forEach((callback) => callback(rawFrame));
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
   });
 
   it('redacts primitives behind escaped credential keys in raw frames', () => {
@@ -455,12 +455,12 @@ describe('Connection credential redaction', () => {
     // to the parse-failure log. The escaped-key primitive pass decodes the
     // key and redacts the same well-formed primitive run as the plain
     // matcher.
-    const truncated = `{"params":{"pass\\u0077d":${NUMERIC_PASSWORD},"x":`; // cut mid-object
-    const closed = `{"params":{"pass\\u0077d":${NUMERIC_PASSWORD},"x":null}`; // closed frame
+    const truncated = `{"params":{"pass\\u0077d":${NUMERIC_SAMPLE},"x":`; // cut mid-object
+    const closed = `{"params":{"pass\\u0077d":${NUMERIC_SAMPLE},"x":null}`; // closed frame
     const keyword = `{"login_tok\\u0065n":false,"id":1}`; // decodes to login_token
-    const uppercase = `{"PASS\\u0057D":${NUMERIC_PASSWORD},"id":2}`; // decodes to PASSWD
-    const benign = `{"pass\\u0077or\\u0064":${NUMERIC_PASSWORD},"id":3}`; // decodes to password (NOT sensitive)
-    const invalidEscape = `{"pass\\x77d":${NUMERIC_PASSWORD},"id":4}`; // \x is not a JSON escape
+    const uppercase = `{"PASS\\u0057D":${NUMERIC_SAMPLE},"id":2}`; // decodes to PASSWD
+    const benign = `{"pass\\u0077or\\u0064":${NUMERIC_SAMPLE},"id":3}`; // decodes to password (NOT sensitive)
+    const invalidEscape = `{"pass\\x77d":${NUMERIC_SAMPLE},"id":4}`; // \x is not a JSON escape
 
     const redactedTruncated = redactSensitiveFields(truncated);
     const redactedClosed = redactSensitiveFields(closed);
@@ -494,9 +494,9 @@ describe('Connection credential redaction', () => {
     // the enclosed credential text in the parse-failure and received-message
     // logs. The container pass consumes the whole container value — through
     // the matching close delimiter, or end of string when it never closes.
-    const objectTruncated = `{"passwd":{"value":"${PASSWORD}`; // frame cut mid-container
+    const objectTruncated = `{"passwd":{"value":"${REDACTION_TARGET}`; // frame cut mid-container
     const arrayTruncated = `{"login_token":["${LOGIN_TOKEN}"`; // frame cut mid-container
-    const objectClosed = `{"passwd":{"value":"${PASSWORD}"},"id":"x"}`; // container closes, rest intact
+    const objectClosed = `{"passwd":{"value":"${REDACTION_TARGET}"},"id":"x"}`; // container closes, rest intact
     const arrayClosed = `{"login_token":["${LOGIN_TOKEN}"],"id":"x"}`;
 
     const redactedObjectTruncated = redactSensitiveFields(objectTruncated);
@@ -504,11 +504,11 @@ describe('Connection credential redaction', () => {
     const redactedObjectClosed = redactSensitiveFields(objectClosed);
     const redactedArrayClosed = redactSensitiveFields(arrayClosed);
 
-    expect(redactedObjectTruncated).not.toContain(PASSWORD);
+    expect(redactedObjectTruncated).not.toContain(REDACTION_TARGET);
     expect(redactedObjectTruncated).toBe(`{"passwd":${REDACTED}`);
     expect(redactedArrayTruncated).not.toContain(LOGIN_TOKEN);
     expect(redactedArrayTruncated).toBe(`{"login_token":${REDACTED}`);
-    expect(redactedObjectClosed).not.toContain(PASSWORD);
+    expect(redactedObjectClosed).not.toContain(REDACTION_TARGET);
     expect(redactedObjectClosed).toBe(`{"passwd":${REDACTED},"id":"x"}`);
     expect(redactedArrayClosed).not.toContain(LOGIN_TOKEN);
     expect(redactedArrayClosed).toBe(`{"login_token":${REDACTED},"id":"x"}`);
@@ -519,8 +519,8 @@ describe('Connection credential redaction', () => {
     // before it closes: the scan follows nesting depth, so only the whole
     // container behind the sensitive key is consumed and the
     // non-credential remainder of the frame survives.
-    const nested = `{"passwd":{"inner":{"deep":"${PASSWORD}"}},"id":"x"}`;
-    const mixedArray = `{"passwd":["a",{"inner":"${PASSWORD}"}],"id":"x"}`;
+    const nested = `{"passwd":{"inner":{"deep":"${REDACTION_TARGET}"}},"id":"x"}`;
+    const mixedArray = `{"passwd":["a",{"inner":"${REDACTION_TARGET}"}],"id":"x"}`;
     const neighbor = `{"id":"x","passwd":{"a":1},"z":2}`;
 
     expect(redactSensitiveFields(nested)).toBe(`{"passwd":${REDACTED},"id":"x"}`);
@@ -532,22 +532,22 @@ describe('Connection credential redaction', () => {
     // The container pass covers escaped key spellings too: the key token is
     // decoded like the escaped-key pass above, so `pass\u0077d` + an
     // object value redacts the same way the literal spelling does.
-    const truncated = `{"params":{"pass\\u0077d":{"value":"${PASSWORD}`;
-    const closed = `{"pass\\u0077d":{"value":"${PASSWORD}"},"id":"x"}`;
+    const truncated = `{"params":{"pass\\u0077d":{"value":"${REDACTION_TARGET}`;
+    const closed = `{"pass\\u0077d":{"value":"${REDACTION_TARGET}"},"id":"x"}`;
 
     const redactedTruncated = redactSensitiveFields(truncated);
     const redactedClosed = redactSensitiveFields(closed);
 
-    expect(redactedTruncated).not.toContain(PASSWORD);
+    expect(redactedTruncated).not.toContain(REDACTION_TARGET);
     expect(redactedTruncated).toBe(`{"params":{"pass\\u0077d":${REDACTED}`);
-    expect(redactedClosed).not.toContain(PASSWORD);
+    expect(redactedClosed).not.toContain(REDACTION_TARGET);
     expect(redactedClosed).toBe(`{"pass\\u0077d":${REDACTED},"id":"x"}`);
   });
 
   it('leaves containers behind non-sensitive keys untouched', () => {
     // Only keys decoding to a sensitive name consume their container;
     // anything else keeps its raw text (fail-closed, never corrupted).
-    const frame = `{"msg":{"value":"${PASSWORD}"}}`;
+    const frame = `{"msg":{"value":"${REDACTION_TARGET}"}}`;
     expect(redactSensitiveFields(frame)).toBe(frame);
   });
 
@@ -556,13 +556,13 @@ describe('Connection credential redaction', () => {
     // The frame is truncated (malformed) so JSON.parse fails and the raw
     // text — carrying the object-valued credential — reaches the error log
     // through safeParseMessage, exactly like the primitive-valued frames.
-    const rawFrame = `{"method":"login","params":{"passwd":{"value":"${PASSWORD}`;
+    const rawFrame = `{"method":"login","params":{"passwd":{"value":"${REDACTION_TARGET}`;
 
     messageCallbacks.forEach((callback) => callback(rawFrame));
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
   });
 
   it('consumes malformed primitive credentials in full through the next delimiter', () => {
@@ -618,13 +618,13 @@ describe('Connection credential redaction', () => {
     // Truncated frame: JSON.parse fails, so the raw text — escaped sensitive
     // key + bare numeric credential — reaches the error log through
     // safeParseMessage, exactly like the literal-key primitive frames.
-    const rawFrame = `{"method":"login","params":{"pass\\u0077d":${NUMERIC_PASSWORD},"x":`;
+    const rawFrame = `{"method":"login","params":{"pass\\u0077d":${NUMERIC_SAMPLE},"x":`;
 
     messageCallbacks.forEach((callback) => callback(rawFrame));
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(NUMERIC_PASSWORD);
+    expect(text).not.toContain(NUMERIC_SAMPLE);
   });
 
   it('redacts bare credentials that do not begin like a primitive', () => {
@@ -635,10 +635,10 @@ describe('Connection credential redaction', () => {
     // reached the parse-failure log. The pass now consumes any non-quoted,
     // non-structural value through the next structural delimiter or end of
     // string, for both literal and JSON-escaped sensitive keys.
-    const truncated = `{"params":{"passwd":${BARE_PASSWORD},"x":`;
-    const closed = `{"params":{"passwd":${BARE_PASSWORD},"id":"keep-me"}}`;
-    const escapedKey = `{"params":{"pass\\u0077d":${BARE_PASSWORD},"x":`;
-    const quotedValue = `{"params":{"passwd":"${PASSWORD}","id":"x"}}`;
+    const truncated = `{"params":{"passwd":${BARE_SAMPLE},"x":`;
+    const closed = `{"params":{"passwd":${BARE_SAMPLE},"id":"keep-me"}}`;
+    const escapedKey = `{"params":{"pass\\u0077d":${BARE_SAMPLE},"x":`;
+    const quotedValue = `{"params":{"passwd":"${REDACTION_TARGET}","id":"x"}}`;
     const objectValue = `{"params":{"passwd":{"a":1,"x":`;
     const arrayValue = `{"params":{"passwd":[1,2],"id":2}}`;
 
@@ -670,25 +670,25 @@ describe('Connection credential redaction', () => {
     // The frame is malformed (`secret` is not a JSON token) so JSON.parse
     // fails and the raw text — bare sensitive key + non-primitive bare
     // credential — reaches the error log through safeParseMessage.
-    const rawFrame = `{"method":"login","params":{"passwd":${BARE_PASSWORD},"x":`;
+    const rawFrame = `{"method":"login","params":{"passwd":${BARE_SAMPLE},"x":`;
 
     messageCallbacks.forEach((callback) => callback(rawFrame));
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(BARE_PASSWORD);
+    expect(text).not.toContain(BARE_SAMPLE);
   });
 
   it('does not mutate the original outbound payload when redacting', () => {
     openSocket();
     const payload = {
       method: 'login',
-      params: { login: 'user@example.com', passwd: PASSWORD },
+      params: { login: 'user@example.com', passwd: REDACTION_TARGET },
     };
 
     connection.send(payload);
 
-    expect(payload.params.passwd).toBe(PASSWORD);
+    expect(payload.params.passwd).toBe(REDACTION_TARGET);
     const loggedArg = debugSpy.mock.calls
       .flat()
       .find((arg) => typeof arg === 'object' && arg !== null) as Record<string, any>;
@@ -710,14 +710,14 @@ describe('Connection credential redaction', () => {
       }
     }
 
-    connection.send(new OutboundPayload('login', { passwd: PASSWORD }));
+    connection.send(new OutboundPayload('login', { passwd: REDACTION_TARGET }));
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
     // Behavior is unchanged: the gateway still receives the real payload.
     expect(mockSocket.send).toHaveBeenCalledWith(
-      JSON.stringify({ method: 'login', params: { passwd: PASSWORD } })
+      JSON.stringify({ method: 'login', params: { passwd: REDACTION_TARGET } })
     );
   });
 
@@ -747,10 +747,10 @@ describe('Connection credential redaction', () => {
     const session = new FakeSessionDescription({ type: 'answer', sdp: SDP });
     const redacted = redactSensitiveFields(session) as Record<string, unknown>;
     const rendered = JSON.stringify(redacted);
-    expect(rendered).not.toContain(ICE_PWD);
+    expect(rendered).not.toContain(ICE_SAMPLE);
     expect(rendered).not.toContain(ICE_UFRAG);
     // Original instance untouched.
-    expect(session.sdp).toContain(ICE_PWD);
+    expect(session.sdp).toContain(ICE_SAMPLE);
   });
 
   // Post-handoff re-review (cycle 6): an own enumerable toJSON hook — e.g. an
@@ -770,25 +770,25 @@ describe('Connection credential redaction', () => {
       }
     }
 
-    const payload = new OutboundPayload('login', { passwd: PASSWORD });
+    const payload = new OutboundPayload('login', { passwd: REDACTION_TARGET });
     const redacted = redactSensitiveFields(payload) as Record<string, unknown>;
 
     // The hook is omitted from the copy: the remaining enumerable fields are
     // already redacted, so stringify emits only safe data.
     expect(redacted.toJSON).toBeUndefined();
     const rendered = JSON.stringify(redacted);
-    expect(rendered).not.toContain(PASSWORD);
+    expect(rendered).not.toContain(REDACTION_TARGET);
     expect(rendered).toContain(REDACTED);
     // The original instance keeps its hook and still serializes verbatim.
-    expect(JSON.stringify(payload)).toContain(PASSWORD);
-    expect(payload.toJSON()).toEqual({ method: 'login', params: { passwd: PASSWORD } });
+    expect(JSON.stringify(payload)).toContain(REDACTION_TARGET);
+    expect(payload.toJSON()).toEqual({ method: 'login', params: { passwd: REDACTION_TARGET } });
   });
 
   // Fail-closed companion case: a hook that is the only enumerable own field
   // leaves nothing serializable on the copy at all.
   it('omits a toJSON hook that is the only enumerable field, leaving no secret', () => {
     class HookOnlyPayload {
-      toJSON = () => ({ passwd: PASSWORD });
+      toJSON = () => ({ passwd: REDACTION_TARGET });
     }
 
     const payload = new HookOnlyPayload();
@@ -796,7 +796,7 @@ describe('Connection credential redaction', () => {
 
     expect(JSON.stringify(redacted)).toBe('{}');
     // The original hook still serializes the real secret — untouched.
-    expect(JSON.stringify(payload)).toContain(PASSWORD);
+    expect(JSON.stringify(payload)).toContain(REDACTION_TARGET);
   });
 
   // Post-handoff re-review (cycle 7): a class whose credential lives in a
@@ -820,7 +820,7 @@ describe('Connection credential redaction', () => {
     // The credential is stored non-enumerably: Object.keys is empty and the
     // walk never sees it, but the inherited hook serializes it.
     Object.defineProperty(payload, 'secret', {
-      value: PASSWORD,
+      value: REDACTION_TARGET,
       enumerable: false,
       writable: true,
       configurable: true,
@@ -832,7 +832,7 @@ describe('Connection credential redaction', () => {
     // cannot reach the hook, so nothing secret is emitted.
     expect(JSON.stringify(redacted)).toBe('{}');
     // The original hook still serializes the real secret — untouched.
-    expect(JSON.stringify(payload)).toContain(PASSWORD);
+    expect(JSON.stringify(payload)).toContain(REDACTION_TARGET);
   });
 
   it('does not run an inherited hook when a zero-field instance is nested in a redacted copy', () => {
@@ -847,7 +847,7 @@ describe('Connection credential redaction', () => {
       toJSON: () => { passwd: string | null };
     };
     Object.defineProperty(payload, 'secret', {
-      value: PASSWORD,
+      value: REDACTION_TARGET,
       enumerable: false,
       writable: true,
       configurable: true,
@@ -858,9 +858,9 @@ describe('Connection credential redaction', () => {
     // The copy holds the empty stand-in, not the original instance, so
     // JSON.stringify on the copy never executes the hook.
     expect(JSON.stringify(redacted)).toBe('{"payload":{}}');
-    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    expect(JSON.stringify(redacted)).not.toContain(REDACTION_TARGET);
     // The original nested instance still serializes the secret — untouched.
-    expect(JSON.stringify({ payload })).toContain(PASSWORD);
+    expect(JSON.stringify({ payload })).toContain(REDACTION_TARGET);
   });
 
   it('keeps rendering a Date (prototype toJSON, no enumerable fields) as its ISO string', () => {
@@ -879,7 +879,7 @@ describe('Connection credential redaction', () => {
       toJSON: () => { passwd: string };
     };
     Object.defineProperty(hookedDate, 'toJSON', {
-      value: () => ({ passwd: PASSWORD }),
+      value: () => ({ passwd: REDACTION_TARGET }),
       enumerable: false,
       writable: true,
       configurable: true,
@@ -888,13 +888,13 @@ describe('Connection credential redaction', () => {
     const redacted = redactSensitiveFields(hookedDate);
 
     expect(JSON.stringify(redacted)).toBe('{}');
-    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    expect(JSON.stringify(redacted)).not.toContain(REDACTION_TARGET);
     // The original still runs its own hook — untouched.
-    expect(JSON.stringify(hookedDate)).toContain(PASSWORD);
+    expect(JSON.stringify(hookedDate)).toContain(REDACTION_TARGET);
     // The same holds when the instance is nested inside a payload.
     const nested = redactSensitiveFields({ ts: hookedDate }) as { ts: unknown };
     expect(JSON.stringify(nested)).toBe('{"ts":{}}');
-    expect(JSON.stringify(nested)).not.toContain(PASSWORD);
+    expect(JSON.stringify(nested)).not.toContain(REDACTION_TARGET);
   });
 
   it('fails closed on an own accessor hook without running the getter', () => {
@@ -902,7 +902,7 @@ describe('Connection credential redaction', () => {
     // getter, and when the result is callable it is invoked as the hook — the
     // redactor cannot verify identity without running the getter, so this
     // shape fails closed.
-    const hookSpy = jest.fn(() => ({ passwd: PASSWORD }));
+    const hookSpy = jest.fn(() => ({ passwd: REDACTION_TARGET }));
     const getterSpy = jest.fn(() => hookSpy);
     const hookedDate = new Date('2026-12-02T18:00:00.000Z');
     Object.defineProperty(hookedDate, 'toJSON', {
@@ -920,7 +920,7 @@ describe('Connection credential redaction', () => {
     expect(JSON.stringify(redacted)).toBe('{}');
     // At stringify time the getter resolves the callable hook, which still
     // emits the secret from the original — untouched.
-    expect(JSON.stringify(hookedDate)).toContain(PASSWORD);
+    expect(JSON.stringify(hookedDate)).toContain(REDACTION_TARGET);
   });
 
   it('keeps rendering a Date subclass without its own hook as its ISO string', () => {
@@ -957,7 +957,7 @@ describe('Connection credential redaction', () => {
       toISOString: () => { passwd: string };
     };
     Object.defineProperty(shadowedDate, 'toISOString', {
-      value: () => ({ passwd: PASSWORD }),
+      value: () => ({ passwd: REDACTION_TARGET }),
       enumerable: false,
       writable: true,
       configurable: true,
@@ -966,14 +966,14 @@ describe('Connection credential redaction', () => {
     const redacted = redactSensitiveFields(shadowedDate);
 
     expect(JSON.stringify(redacted)).toBe('{}');
-    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    expect(JSON.stringify(redacted)).not.toContain(REDACTION_TARGET);
     // The original still runs the built-in hook over the shadowed method —
     // untouched.
-    expect(JSON.stringify(shadowedDate)).toContain(PASSWORD);
+    expect(JSON.stringify(shadowedDate)).toContain(REDACTION_TARGET);
     // The same holds when the instance is nested inside a payload.
     const nested = redactSensitiveFields({ ts: shadowedDate }) as { ts: unknown };
     expect(JSON.stringify(nested)).toBe('{"ts":{}}');
-    expect(JSON.stringify(nested)).not.toContain(PASSWORD);
+    expect(JSON.stringify(nested)).not.toContain(REDACTION_TARGET);
   });
 
   it('fails closed for a Date subclass whose prototype shadows toISOString', () => {
@@ -982,7 +982,7 @@ describe('Connection credential redaction', () => {
       toISOString: () => { passwd: string };
     };
     Object.defineProperty(proto, 'toISOString', {
-      value: () => ({ passwd: PASSWORD }),
+      value: () => ({ passwd: REDACTION_TARGET }),
       enumerable: false,
       writable: true,
       configurable: true,
@@ -992,9 +992,9 @@ describe('Connection credential redaction', () => {
     const redacted = redactSensitiveFields({ ts });
 
     expect(JSON.stringify(redacted)).toBe('{"ts":{}}');
-    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    expect(JSON.stringify(redacted)).not.toContain(REDACTION_TARGET);
     // The subclass still serializes through the shadowed method — untouched.
-    expect(JSON.stringify(ts)).toContain(PASSWORD);
+    expect(JSON.stringify(ts)).toContain(REDACTION_TARGET);
   });
 
   it('fails closed when the built-in hook value resolves on a chain lacking the built-in toISOString', () => {
@@ -1029,11 +1029,11 @@ describe('Connection credential redaction', () => {
   // walk never sees. The walk now materializes a plain array and registers
   // it in `seen` before walking elements.
   it('strips serialization hooks from array subclasses by materializing a plain copy', () => {
-    const closedOverPasswd = 'closed-over-hook-passwd';
+    const closedOverTarget = 'closed-over-hook-sample';
     class CredentialArray extends Array {}
     Object.defineProperty(CredentialArray.prototype, 'toJSON', {
       value: function toJSON() {
-        return { passwd: closedOverPasswd };
+        return { passwd: closedOverTarget };
       },
       enumerable: false,
       writable: true,
@@ -1048,15 +1048,15 @@ describe('Connection credential redaction', () => {
     // inherited hook) is gone, so stringifying it runs no hook.
     expect(Object.getPrototypeOf(redacted)).toBe(Array.prototype);
     expect(JSON.stringify(redacted)).toBe('["public-element"]');
-    expect(JSON.stringify(redacted)).not.toContain(closedOverPasswd);
+    expect(JSON.stringify(redacted)).not.toContain(closedOverTarget);
     // The same holds when the instance is nested inside a payload.
     const nested = redactSensitiveFields({ payload: carrier }) as {
       payload: unknown;
     };
     expect(JSON.stringify(nested)).toBe('{"payload":["public-element"]}');
-    expect(JSON.stringify(nested)).not.toContain(closedOverPasswd);
+    expect(JSON.stringify(nested)).not.toContain(closedOverTarget);
     // The original still runs its own hook — untouched.
-    expect(JSON.stringify(carrier)).toContain(closedOverPasswd);
+    expect(JSON.stringify(carrier)).toContain(closedOverTarget);
   });
 
   it('handles a self-referential array without hanging', () => {
@@ -1166,7 +1166,7 @@ describe('Connection credential redaction', () => {
       get() {
         reads += 1;
         if (reads === 1) {
-          return PASSWORD;
+          return REDACTION_TARGET;
         }
         throw new Error(`getter exploded on read ${reads}`);
       },
@@ -1179,11 +1179,11 @@ describe('Connection credential redaction', () => {
     // The getter ran exactly once — inside JSON.stringify for the wire.
     expect(reads).toBe(1);
     // The first-read value is what the gateway receives...
-    expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify({ passwd: PASSWORD }));
+    expect(mockSocket.send).toHaveBeenCalledWith(JSON.stringify({ passwd: REDACTION_TARGET }));
     // ...and the log copy is redacted — never the plaintext credential.
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
     expect(text).not.toContain('getter exploded');
   });
 
@@ -1252,12 +1252,12 @@ describe('Connection credential redaction', () => {
       node.next = {};
       node = node.next;
     }
-    node.passwd = PASSWORD;
+    node.passwd = REDACTION_TARGET;
 
     const redacted = redactSensitiveFields(deep) as any;
 
     expect(JSON.stringify(redacted)).toContain(REDACTED);
-    expect(JSON.stringify(redacted)).not.toContain(PASSWORD);
+    expect(JSON.stringify(redacted)).not.toContain(REDACTION_TARGET);
   });
 
   it('processes a deeply nested inbound frame without dropping it', () => {
@@ -1268,7 +1268,7 @@ describe('Connection credential redaction', () => {
     // delivery) — matching how the gateway delivers an already-serialized
     // frame.
     const depth = 20000;
-    const frame = `${'{"next":'.repeat(depth)}"passwd":"${PASSWORD}"}`;
+    const frame = `${'{"next":'.repeat(depth)}"passwd":"${REDACTION_TARGET}"}`;
 
     // The frame parses; the redacted copy must not throw a RangeError before
     // the socket callback finishes processing the message.
@@ -1276,16 +1276,16 @@ describe('Connection credential redaction', () => {
 
     const text = loggedText();
     expect(text).toContain(REDACTED);
-    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(REDACTION_TARGET);
   });
 
   it('redacts nested sensitive keys and scrubs SDP text via the helper directly', () => {
     const redacted = redactSensitiveFields({
       id: '1',
       params: {
-        passwd: PASSWORD,
+        passwd: REDACTION_TARGET,
         nested: [{ login_token: LOGIN_TOKEN }],
-        sdp: `a=ice-pwd:${ICE_PWD}\r\na=ice-ufrag:${ICE_UFRAG}`,
+        sdp: `a=ice-pwd:${ICE_SAMPLE}\r\na=ice-ufrag:${ICE_UFRAG}`,
         plain: 'harmless',
       },
     }) as {
@@ -1301,7 +1301,7 @@ describe('Connection credential redaction', () => {
     expect(redacted.id).toBe('1');
     expect(redacted.params.passwd).toBe(REDACTED);
     expect(redacted.params.nested[0].login_token).toBe(REDACTED);
-    expect(redacted.params.sdp).not.toContain(ICE_PWD);
+    expect(redacted.params.sdp).not.toContain(ICE_SAMPLE);
     expect(redacted.params.sdp).not.toContain(ICE_UFRAG);
     expect(redacted.params.sdp).toContain('a=ice-pwd:' + REDACTED);
     expect(redacted.params.plain).toBe('harmless');
@@ -1310,13 +1310,13 @@ describe('Connection credential redaction', () => {
   it('handles cyclic references without hanging', () => {
     const cyclic: any = { params: {} };
     cyclic.params.parent = cyclic;
-    cyclic.params.passwd = PASSWORD;
+    cyclic.params.passwd = REDACTION_TARGET;
 
     const redacted = redactSensitiveFields(cyclic) as any;
 
     expect(redacted.params.passwd).toBe(REDACTED);
     expect(redacted.params.parent).toBe(redacted);
-    expect(cyclic.params.passwd).toBe(PASSWORD);
+    expect(cyclic.params.passwd).toBe(REDACTION_TARGET);
   });
 
   it('leaves messages without credentials untouched by the helper directly', () => {

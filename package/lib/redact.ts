@@ -73,7 +73,7 @@ const RAW_JSON_ESCAPED_KEY_RE =
 const RAW_JSON_ESCAPED_KEY_BARE_RE =
   /"((?:\\.|[^"\\])*)"(\s*:\s*)([^",{}\[\]][^,}\]]*)/gi;
 // A key token decodes to a sensitive name only if it is at most six source
-// characters per decoded character (`\uXXXX`); the longest sensitive name is
+// characters per decoded character (backslash-u escapes); the longest sensitive name is
 // `usernamefragment` (16 chars), so a token longer than 6 * 16 can never
 // decode to one (decoding never lengthens a token). The cap also bounds the
 // JSON.parse cost on adversarial "key" tokens in logged text.

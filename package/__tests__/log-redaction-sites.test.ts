@@ -44,13 +44,13 @@ import { TelnyxRTC } from '../lib/client';
 // path bypasses that mapping so the real Peer implementation is loaded.
 import { Peer } from '../lib/./peer';
 
-const ICE_PWD = 'asbdclpr0topsecreticepwd';
+const ICE_SAMPLE = 'asbdclpr0sample000ice';
 const ICE_UFRAG = '8hhietopsecretufrag';
 const SDP = [
   'v=0',
   'o=- 1753331097 1753331099 IN IP4 185.246.41.194',
   `a=ice-ufrag:${ICE_UFRAG}`,
-  `a=ice-pwd:${ICE_PWD}`,
+  `a=ice-pwd:${ICE_SAMPLE}`,
   'a=candidate:1 1 UDP 2130706431 185.246.41.194 16952 typ host',
 ].join('\r\n');
 
@@ -110,7 +110,7 @@ describe('message log redaction beyond the connection boundary', () => {
 
     const text = loggedDebugText();
     expect(text).toContain('[REDACTED]');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     // The original message keeps its real SDP — only the log copy is redacted.
     expect((message as any).result.sdp).toBe(SDP);
@@ -126,7 +126,7 @@ describe('message log redaction beyond the connection boundary', () => {
 
     const text = loggedDebugText();
     expect(text).toContain('Attach message:');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((attach as any).params.sdp).toBe(SDP);
   });
@@ -141,7 +141,7 @@ describe('message log redaction beyond the connection boundary', () => {
 
     const text = loggedDebugText();
     expect(text).toContain('Media message:');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((media as any).params.sdp).toBe(SDP);
   });
@@ -156,7 +156,7 @@ describe('message log redaction beyond the connection boundary', () => {
 
     const text = loggedDebugText();
     expect(text).toContain('Answer message:');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((answer as any).params.sdp).toBe(SDP);
   });
@@ -173,7 +173,7 @@ describe('message log redaction beyond the connection boundary', () => {
     expect(matched).toBeDefined();
     const rendered = JSON.stringify(matched);
     expect(rendered).toContain('[REDACTED]');
-    expect(rendered).not.toContain(ICE_PWD);
+    expect(rendered).not.toContain(ICE_SAMPLE);
     expect(rendered).not.toContain(ICE_UFRAG);
     // Original session object is untouched.
     expect(session.sdp).toBe(SDP);
@@ -214,10 +214,10 @@ describe('message log redaction beyond the connection boundary', () => {
     expect(matched).toBeDefined();
     const rendered = JSON.stringify(matched);
     expect(rendered).toContain('[REDACTED]');
-    expect(rendered).not.toContain(ICE_PWD);
+    expect(rendered).not.toContain(ICE_SAMPLE);
     expect(rendered).not.toContain(ICE_UFRAG);
     // Original session object is untouched.
-    expect(session.sdp).toContain(ICE_PWD);
+    expect(session.sdp).toContain(ICE_SAMPLE);
   });
 
   // Post-handoff re-review (cycle 15): the serialize-once guarantee restored
@@ -304,7 +304,7 @@ describe('message log redaction beyond the connection boundary', () => {
     const text = loggedConsoleText();
     expect(text).toContain('RELEASE DEBUG - Detected invite event');
     expect(text).toContain('[REDACTED]');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((invite as any).params.sdp).toBe(SDP);
   });
@@ -320,7 +320,7 @@ describe('message log redaction beyond the connection boundary', () => {
     const text = loggedConsoleText();
     expect(text).toContain('RELEASE DEBUG - Detected attach event');
     expect(text).toContain('[REDACTED]');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((attach as any).params.sdp).toBe(SDP);
   });
@@ -336,7 +336,7 @@ describe('message log redaction beyond the connection boundary', () => {
     const text = loggedConsoleText();
     expect(text).toContain('RELEASE DEBUG - Detected media event');
     expect(text).toContain('[REDACTED]');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((media as any).params.sdp).toBe(SDP);
   });
@@ -352,7 +352,7 @@ describe('message log redaction beyond the connection boundary', () => {
     const text = loggedConsoleText();
     expect(text).toContain('RELEASE DEBUG - Detected answer event');
     expect(text).toContain('[REDACTED]');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((answer as any).params.sdp).toBe(SDP);
   });
@@ -368,7 +368,7 @@ describe('message log redaction beyond the connection boundary', () => {
     const text = loggedDebugText();
     expect(text).toContain('Invite message:');
     expect(text).toContain('[REDACTED]');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     expect((invite as any).params.sdp).toBe(SDP);
   });
@@ -389,7 +389,7 @@ describe('message log redaction beyond the connection boundary', () => {
     const text = loggedWarnText();
     expect(text).toContain('isInviteEvent returned false');
     expect(text).toContain('[REDACTED]');
-    expect(text).not.toContain(ICE_PWD);
+    expect(text).not.toContain(ICE_SAMPLE);
     expect(text).not.toContain(ICE_UFRAG);
     // The original message keeps its real SDP — only the log copy is redacted.
     expect((invite as any).params.sdp).toBe(SDP);
