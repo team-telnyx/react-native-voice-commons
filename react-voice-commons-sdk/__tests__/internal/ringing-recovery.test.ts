@@ -90,6 +90,14 @@ function createTelnyxClient() {
   };
 }
 
+const REMOTE_CANCEL = {
+  cause: 'ORIGINATOR_CANCEL',
+  causeCode: 487,
+  sipCode: 487,
+  sipReason: 'Request Terminated',
+  sipCallId: 'sip-call-777',
+};
+
 const flushMicrotasks = async () => {
   await Promise.resolve();
   await Promise.resolve();
@@ -179,6 +187,11 @@ describe('Ringing incoming call recovery after a network interruption (VSDK-1423
     expect(callKitCoordinator.getCallKitUUID(replacement.call)).toBe(
       PUSH_CALL_KIT_UUID.toLowerCase()
     );
+
+    ringingCall.setState('ended');
+    await flushMicrotasks();
+    expect(CallKit.reportCallEnded).not.toHaveBeenCalled();
+    expect(callKitCoordinator.getWebRTCCall(PUSH_CALL_KIT_UUID)).toBe(replacement.call);
   });
 
   it('recovers a foreground socket-delivered call the same way without CallKit', () => {
@@ -210,7 +223,35 @@ describe('Ringing incoming call recovery after a network interruption (VSDK-1423
 
     expect(controller.currentActiveCall).toBe(wrapper);
     expect(wrapper?.currentState).toBe(TelnyxCallState.ACTIVE);
+
+    answeredCall.setState('dropped');
+    telnyxClient.emit('telnyx.call.incoming', replacement.call, INVITE_PARAMS);
+    expect(controller.getCall('call-answered')).toBe(wrapper);
+    expect(wrapper?.currentState).toBe(TelnyxCallState.DROPPED);
   });
+
+  it.each(['ringing', 'active'])(
+    'delivers ENDED before disposing an ordinary %s call',
+    async (state) => {
+      const incoming = createTelnyxCall('call-normal', PUSH_CALL_KIT_UUID);
+      telnyxClient.emit('telnyx.call.incoming', incoming.call, INVITE_PARAMS);
+      incoming.setState(state);
+      const wrapper = controller.getCall('call-normal')!;
+      const states: TelnyxCallState[] = [];
+      const completed = jest.fn();
+      wrapper.callState$.subscribe({ next: (value) => states.push(value), complete: completed });
+
+      telnyxClient.emit('telnyx.call.remoteEnded', PUSH_CALL_KIT_UUID, REMOTE_CANCEL);
+      expect(completed).not.toHaveBeenCalled();
+      incoming.setState('ended');
+      expect(states[states.length - 1]).toBe(TelnyxCallState.ENDED);
+
+      await flushMicrotasks();
+      jest.runOnlyPendingTimers();
+      expect(completed).toHaveBeenCalledTimes(1);
+      expect(controller.getCall('call-normal')).toBeNull();
+    }
+  );
 
   it('ends the recovered call instead of leaving it ringing after a remote hangup', async () => {
     const ringingCall = createTelnyxCall('call-777', PUSH_CALL_KIT_UUID);
@@ -223,14 +264,16 @@ describe('Ringing incoming call recovery after a network interruption (VSDK-1423
 
     // The caller gives up while the phone is reconnecting: the BYE reaches the
     // client as a remote-ended event for the CallKit identity of the call.
-    telnyxClient.emit('telnyx.call.remoteEnded', PUSH_CALL_KIT_UUID.toLowerCase(), {
-      cause: 'ORIGINATOR_CANCEL',
-      causeCode: 487,
-      sipCode: 487,
-      sipReason: 'Request Terminated',
-      sipCallId: 'sip-call-777',
-    });
+    const recovered = controller.getCall('call-777')!;
+    const states: TelnyxCallState[] = [];
+    recovered.callState$.subscribe((state) => states.push(state));
+    telnyxClient.emit('telnyx.call.remoteEnded', PUSH_CALL_KIT_UUID.toLowerCase(), REMOTE_CANCEL);
     await flushMicrotasks();
+    jest.runOnlyPendingTimers();
+    expect(states[states.length - 1]).toBe(TelnyxCallState.ENDED);
+
+    // A delayed INVITE for the same call cannot bring the ringing UI back.
+    telnyxClient.emit('telnyx.call.incoming', createTelnyxCall('call-777').call, INVITE_PARAMS);
 
     expect(CallKit.reportCallEnded).toHaveBeenCalledWith(
       PUSH_CALL_KIT_UUID.toLowerCase(),
@@ -254,7 +297,13 @@ describe('Ringing incoming call recovery after a network interruption (VSDK-1423
       sipCallId: 'sip-call-foreground',
     });
     await flushMicrotasks();
+    jest.runOnlyPendingTimers();
 
+    expect(CallKit.reportCallEnded).toHaveBeenCalledWith(
+      'call-foreground',
+      CallEndReason.RemoteEnded
+    );
+    expect(callKitCoordinator.getWebRTCCall('call-foreground')).toBeNull();
     expect(controller.currentCalls).toHaveLength(0);
     expect(controller.currentActiveCall).toBeNull();
   });

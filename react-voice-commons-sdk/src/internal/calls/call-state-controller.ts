@@ -6,6 +6,8 @@ import { TelnyxCallState } from '../../models/call-state';
 import { SessionManager } from '../session/session-manager';
 import { callKitCoordinator, type RemoteCallEndedReason } from '../../callkit/callkit-coordinator';
 
+const MAX_RECENT_REMOTE_ENDS = 128;
+
 export type CustomHeader = { name: string; value: string };
 export type CustomHeaders = Record<string, string> | CustomHeader[];
 
@@ -18,6 +20,8 @@ export type CustomHeaders = Record<string, string> | CustomHeader[];
 export class CallStateController {
   private readonly _calls = new BehaviorSubject<Call[]>([]);
   private readonly _callMap = new Map<string, Call>();
+  private readonly _callsDroppedWhileRinging = new WeakSet<Call>();
+  private readonly _remotelyEndedRingingCalls = new Set<string>();
   private _disposed = false;
   private _listenerClient?: TelnyxRTC;
 
@@ -409,34 +413,56 @@ export class CallStateController {
       reason,
     });
 
-    // A tracked call can also reach the existing state-listener teardown path.
-    // Both paths are intentionally idempotent so pre-INVITE calls are covered too.
-    void callKitCoordinator.handlePendingPushCallRemoteEnded(callId, reason).catch((error) => {
-      console.error('CallStateController: Failed to end pending push CallKit call:', error);
-    });
+    const pendingPushEnd = callKitCoordinator
+      .handlePendingPushCallRemoteEnded(callId, reason)
+      .catch((error) => {
+        console.error('CallStateController: Failed to end pending push CallKit call:', error);
+        return false;
+      });
 
-    // The BYE that triggered this event may belong to a call whose Call object
-    // is still attached to the closed socket of an earlier session (a pending
-    // ringing call kept across a network interruption, VSDK-1423). In that
-    // case the state-listener teardown cannot fire, so drop the tracked call
-    // here to keep the recovery from leaving a stale call behind.
-    this._removeTrackedCallForRemoteEnd(callId);
-  };
+    const identity = callId.toLowerCase();
+    const call = [...this._callMap.values()].find(
+      (tracked) =>
+        tracked.callId.toLowerCase() === identity ||
+        callKitCoordinator.getCallKitUUID(tracked.telnyxCall)?.toLowerCase() === identity
+    );
+    if (!call || !this._canRecoverRingingCall(call)) {
+      return;
+    }
 
-  /**
-   * Remove a tracked call matching a remotely-ended identity (its signaling
-   * call ID, or the CallKit UUID a push assigned to it). No-op when the call
-   * is not tracked or has already reached a terminal state.
-   */
-  private _removeTrackedCallForRemoteEnd(callId: string): void {
-    const identity = callId?.toLowerCase?.() ?? callId;
-    for (const call of this._callMap.values()) {
-      const callKitUUID = (call.telnyxCall as any)?._callKitUUID;
-      if (call.callId === identity || (callKitUUID && callKitUUID.toLowerCase() === identity)) {
-        this._removeCall(call.callId);
-        return;
+    this._remotelyEndedRingingCalls.add(call.callId);
+    if (this._remotelyEndedRingingCalls.size > MAX_RECENT_REMOTE_ENDS) {
+      const oldest = this._remotelyEndedRingingCalls.values().next();
+      if (!oldest.done) {
+        this._remotelyEndedRingingCalls.delete(oldest.value);
       }
     }
+
+    // The client emits remoteEnded before the current signaling call consumes
+    // the BYE. Let its regular state listener publish ENDED first. A call left
+    // over from a disconnected socket may never receive that transition.
+    void Promise.resolve()
+      .then(async () => {
+        if (this._callMap.get(call.callId) !== call || !this._canRecoverRingingCall(call)) {
+          return;
+        }
+
+        call.markRemoteEnded();
+        if (!(await pendingPushEnd)) {
+          await callKitCoordinator.endStaleRingingCall(call.telnyxCall);
+        }
+      })
+      .catch((error) => {
+        console.error('CallStateController: Failed to finish an interrupted incoming call:', error);
+      });
+  };
+
+  private _canRecoverRingingCall(call: Call): boolean {
+    return (
+      call.isIncoming &&
+      (call.currentState === TelnyxCallState.RINGING ||
+        (call.currentState === TelnyxCallState.DROPPED && this._callsDroppedWhileRinging.has(call)))
+    );
   }
 
   private _handleTelnyxCallStateChanged = (telnyxCall: TelnyxCall, state: string): void => {
@@ -469,6 +495,9 @@ export class CallStateController {
     isReattached: boolean = false
   ): void {
     const callId = telnyxCall.callId || this._generateCallId();
+    if (this._remotelyEndedRingingCalls.has(callId)) {
+      return;
+    }
 
     console.log(
       'CallStateController: Handling incoming call:',
@@ -495,10 +524,11 @@ export class CallStateController {
     // Check if we already have this call (for non-reattached calls)
     if (this._callMap.has(callId) && !isReattached) {
       const existingCall = this._callMap.get(callId);
-      const isPendingIncomingCall =
-        existingCall?.currentState === TelnyxCallState.RINGING ||
-        existingCall?.currentState === TelnyxCallState.DROPPED;
-      if (!isPendingIncomingCall) {
+      if (
+        !existingCall ||
+        existingCall.telnyxCall === telnyxCall ||
+        !this._canRecoverRingingCall(existingCall)
+      ) {
         console.log('Call already exists:', callId);
         return;
       }
@@ -609,7 +639,15 @@ export class CallStateController {
     }
 
     // Listen for call state changes - CallKitCoordinator handles this automatically
+    let previousState: TelnyxCallState | undefined;
     call.callState$.subscribe((state) => {
+      if (state === TelnyxCallState.DROPPED && previousState === TelnyxCallState.RINGING) {
+        this._callsDroppedWhileRinging.add(call);
+      } else {
+        this._callsDroppedWhileRinging.delete(call);
+      }
+      previousState = state;
+
       // CallKitCoordinator automatically updates CallKit via setupWebRTCCallListeners
       console.log('CallStateController: Call state changed to:', state);
 
@@ -626,7 +664,11 @@ export class CallStateController {
           this._activeCallId = null;
         }
 
-        setTimeout(() => this._removeCall(call.callId), 0);
+        setTimeout(() => {
+          if (this._callMap.get(call.callId) === call) {
+            this._removeCall(call.callId);
+          }
+        }, 0);
       }
     });
   }

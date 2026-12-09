@@ -351,12 +351,10 @@ if (!success) {
 
 **Incoming Calls During A Network Change**
 
-No app-side handling is needed when the network changes (Wi-Fi to cellular, or
-a brief loss) while an incoming call is ringing. The SDK keeps the call
-pending: once the session is restored the gateway re-offers the same call, the
-original CallKit presentation is kept (no second incoming call is reported),
-and the call becomes answerable again. A call that was cancelled remotely
-while the phone was offline is not resurrected.
+If the gateway re-offers a pending incoming call after a network change, the SDK
+replaces the disconnected signaling call and reuses its CallKit presentation.
+An incoming call that the SDK already saw end remotely is ignored if the same
+INVITE arrives again.
 
 **Demo App Note**: When using the library in a demo application, the `TelnyxLoginForm` component may do additional storage for UI convenience (pre-filling login forms). This is separate from the library's internal authentication storage and is not required for production apps.
 

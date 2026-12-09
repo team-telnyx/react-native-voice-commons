@@ -777,6 +777,19 @@ class CallKitCoordinator {
       reason,
     });
 
+    await this.finishRemoteEnd(callKitUUID);
+    return true;
+  }
+
+  /** Clear the native presentation if the disconnected call still owns it. */
+  async endStaleRingingCall(call: Call): Promise<void> {
+    const callKitUUID = this.getCallKitUUID(call);
+    if (callKitUUID && this.getWebRTCCall(callKitUUID) === call) {
+      await this.finishRemoteEnd(this.normalizeUUID(callKitUUID));
+    }
+  }
+
+  private async finishRemoteEnd(callKitUUID: string): Promise<void> {
     if (!this.endedCalls.has(callKitUUID)) {
       await CallKit.reportCallEnded(callKitUUID, CallEndReason.RemoteEnded);
       this.endedCalls.add(callKitUUID);
@@ -785,7 +798,6 @@ class CallKitCoordinator {
     this.cleanupCall(callKitUUID);
     await this.clearMatchingPendingVoipPush(callKitUUID);
     await this.checkBackgroundDisconnection();
-    return true;
   }
 
   /**
@@ -1042,7 +1054,15 @@ class CallKitCoordinator {
       webrtcCallId: call.callId,
     });
 
-    // Store the mappings
+    const previousCall = this.callMap.get(callKitUUID) as
+      | (Call & {
+          _callKitStateListener?: () => void;
+        })
+      | undefined;
+    if (previousCall && previousCall !== call) {
+      previousCall._callKitStateListener?.();
+      delete previousCall._callKitStateListener;
+    }
     this.callMap.set(callKitUUID, call);
 
     // Push-created calls already carry a durable, non-configurable UUID.
