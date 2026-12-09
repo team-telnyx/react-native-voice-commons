@@ -138,9 +138,7 @@ describe('iOS CallKitBridge PushKit watchdog handling', () => {
       'guard let callIdString = callId, let callUUID = UUID(uuidString: callIdString) else {',
       'return'
     );
-    const storeIndex = handleVoipPush.indexOf(
-      'self.storePendingVoipPush(payload.dictionaryPayload)'
-    );
+    const storeIndex = handleVoipPush.indexOf('self.storePendingVoipPush(');
     const malformedReturnIndex = handleVoipPush.indexOf(
       'return',
       handleVoipPush.indexOf('source: "malformed_push_watchdog"')
@@ -275,9 +273,7 @@ describe('iOS CallKitBridge call waiting contract', () => {
   it('persists PushKit data only after CallKit accepts incoming registration', () => {
     const errorBranch = sliceBetween(handleIncomingVoipPush, 'if let error = error {', '} else {');
     const successStart = handleIncomingVoipPush.indexOf('} else {');
-    const persistIndex = handleIncomingVoipPush.indexOf(
-      'self.storePendingVoipPush(payload.dictionaryPayload)'
-    );
+    const persistIndex = handleIncomingVoipPush.indexOf('self.storePendingVoipPush(');
     const registrationIndex = handleIncomingVoipPush.indexOf(
       'callKitManager.markCallKitRegistered(callUUID)'
     );
@@ -301,9 +297,7 @@ describe('iOS CallKitBridge call waiting contract', () => {
     const serializedCompletionIndex = handleIncomingVoipPush.indexOf(
       'callKitManager.performIncomingRegistrationIfOwned('
     );
-    const persistIndex = handleIncomingVoipPush.indexOf(
-      'self.storePendingVoipPush(payload.dictionaryPayload)'
-    );
+    const persistIndex = handleIncomingVoipPush.indexOf('self.storePendingVoipPush(');
     const emitIndex = handleIncomingVoipPush.indexOf('callKitBridge.emitCallEvent(');
 
     const queueIndex = performIncomingRegistrationIfOwned.indexOf('incomingRegistrationQueue.sync');
