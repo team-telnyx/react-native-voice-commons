@@ -4,6 +4,7 @@ import { Call } from './models/call';
 import { CredentialConfig, TelnyxEnvironment, TokenConfig } from './models/config';
 import { type CustomHeaders } from './internal/calls/call-state-controller';
 import { CallReportV2Telemetry } from './internal/call-report-v2';
+import type { CallReportV2FlushOptions } from './internal/call-report-v2';
 /**
  * Configuration options for TelnyxVoipClient
  */
@@ -57,6 +58,24 @@ export declare class TelnyxVoipClient {
    * observation; the facade reports `push_registration.token_available`.
    */
   notePushToken(provider: 'fcm' | 'apns'): Promise<void>;
+  /**
+   * Waits at most `options.timeoutMs` (hard cap `CALL_REPORT_V2_FLUSH_TIMEOUT_MS`,
+   * default 4000) for every locally recorded Call Report V2 record to leave this
+   * JS runtime: pending reports settle in the native bridge (records handed to the
+   * shared runtime), then a 2 s linger lets the proxy forward the handed frames
+   * before the transport is closed or the network is blocked again. The linger runs
+   * regardless of the drain outcome, mirroring Android's flush contract.
+   *
+   * This is a handoff plus linger, not an acknowledged flush: the transport-ws
+   * protocol has no per-frame acks, so a returned true means the records left the
+   * local queues, never that the server received them.
+   *
+   * Returns promptly (true, nothing to wait for) when reporting has no owner —
+   * Call Report V2 is disabled, capture-only, or the session never started. Best
+   * effort only; never intended to block a call's critical path: run it off the
+   * app UI flow, e.g. before a call foreground service stops.
+   */
+  awaitCallReportV2Flush(options?: CallReportV2FlushOptions): Promise<boolean>;
   /** Subscribes to the native push relays so V2 observations stay genuine. */
   private _observeNativePushEvents;
   /**

@@ -57,6 +57,7 @@ const rxjs_1 = require('rxjs');
 const operators_1 = require('rxjs/operators');
 const call_state_1 = require('./call-state');
 const react_native_1 = require('react-native');
+const call_service_flush_1 = require('../internal/call-service-flush');
 /**
  * Represents a call with reactive state streams.
  *
@@ -342,17 +343,17 @@ class Call {
       // included — they are host UI surfaces too).
       this.noteV2CallAction('end', 'host_ui');
       await this._telnyxCall.hangup(customHeaders);
-      // On Android, also notify the native side to hide ongoing notification
+      // On Android, end the call service after the Call Report V2 flush
       if (react_native_1.Platform.OS === 'android') {
         try {
-          const { VoicePnBridge } = await Promise.resolve().then(() =>
-            __importStar(require('../internal/voice-pn-bridge'))
+          await call_service_flush_1.callServiceFlushController.endCall(
+            this._callId,
+            this._callReportV2
           );
-          await VoicePnBridge.endCall(this._callId);
-          console.log('Call: Notified Android to hide ongoing notification');
+          console.log('Call: Android call service stop deferred for the Call Report V2 flush');
         } catch (error) {
-          console.error('Call: Failed to notify Android about call end:', error);
-          // Don't fail the hangup if notification hiding fails
+          console.error('Call: Failed to end the Android call service:', error);
+          // Don't fail the hangup if the service stop fails
         }
       }
     } catch (error) {
@@ -519,6 +520,9 @@ class Call {
         // Show ongoing call notification on Android when call becomes active
         // This covers both locally answered calls and calls that become active from remote side
         if (react_native_1.Platform.OS === 'android') {
+          // A call (re)starting keeps the service up: any pending flush-driven stop
+          // is superseded so the ended call's service stop cannot fire for it.
+          call_service_flush_1.callServiceFlushController.keepServiceForNewCall();
           (async () => {
             try {
               const { VoicePnBridge } = await Promise.resolve().then(() =>
@@ -572,16 +576,13 @@ class Call {
         if (react_native_1.Platform.OS === 'android') {
           (async () => {
             try {
-              const { VoicePnBridge } = await Promise.resolve().then(() =>
-                __importStar(require('../internal/voice-pn-bridge'))
+              await call_service_flush_1.callServiceFlushController.endCall(
+                this._callId,
+                this._callReportV2
               );
-              await VoicePnBridge.endCall(this._callId);
-              console.log('Call: Cleaned up ongoing call notification (call terminated)');
+              console.log('Call: Android call service stop deferred for the Call Report V2 flush');
             } catch (error) {
-              console.error(
-                'Call: Failed to clean up ongoing call notification on termination:',
-                error
-              );
+              console.error('Call: Failed to end the Android call service on termination:', error);
             }
           })();
         }

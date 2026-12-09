@@ -46,6 +46,8 @@ interface VoicePnBridgeInterface {
   }>;
   clearPendingCallAction(): Promise<boolean>;
   endCall(callId: string | null): Promise<boolean>;
+  deferCallServiceStopForFlush(callId: string | null): Promise<boolean>;
+  signalCallServiceFlushDone(): Promise<boolean>;
   showOngoingCallNotification(
     callerName: string | null,
     callerNumber: string | null,
@@ -67,6 +69,10 @@ interface VoicePnBridgeInterface {
   setSpeakerEnabled(enabled: boolean): Promise<boolean>;
   isSpeakerEnabled(): Promise<boolean>;
 }
+/**
+ * The native bridge may be absent in plain Node test environments (or when the
+ * host has not registered the module); every accessor keeps guarding for that.
+ */
 declare const NativeBridge: VoicePnBridgeInterface;
 /**
  * Enhanced VoicePnBridge with call control and event handling capabilities
@@ -133,6 +139,21 @@ export declare class VoicePnBridge {
    * This will hide the ongoing call notification and notify the native side
    */
   static endCall(callId?: string): Promise<boolean>;
+  /**
+   * Call Report V2: defer the Android call foreground service stop until the JS
+   * layer finishes its bounded flush. Resolves true when the service runs and the
+   * stop is now deferred; false when no service runs so the caller may proceed
+   * with the immediate cleanup. The native side replaces the ongoing-call
+   * notification with a silent "call ended" one immediately and stops the service
+   * at the hard cap even when JS is suspended.
+   */
+  static deferCallServiceStopForFlush(callId?: string): Promise<boolean>;
+  /**
+   * Call Report V2: signal the pending deferred call service stop that the flush
+   * finished (any outcome). The service then stops unless a new call superseded
+   * the wait. Best effort; never throws.
+   */
+  static signalCallServiceFlushDone(): Promise<boolean>;
   /**
    * React Native → Android: Show ongoing call notification to keep app alive
    * Should be called when a call becomes active to prevent background termination
