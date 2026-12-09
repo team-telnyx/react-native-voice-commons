@@ -1,6 +1,7 @@
 import log from 'loglevel';
 import uuid from 'uuid-random';
 import type { Connection } from './connection';
+import { redactSensitiveFields } from './redact';
 import {
   createDebugReportStartMessage,
   createDebugReportStopMessage,
@@ -163,7 +164,7 @@ export class WebRTCReporter {
   public onIceCandidate(candidate: RTCIceCandidate | null): void {
     if (!this.debugReportStarted || !candidate) return;
 
-    log.debug('[WebRTCReporter] ICE candidate:', candidate);
+    log.debug('[WebRTCReporter] ICE candidate:', redactSensitiveFields(candidate));
 
     // Extract ufrag from candidate SDP
     let ufrag = '';
