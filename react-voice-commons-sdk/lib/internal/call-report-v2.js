@@ -1,11 +1,22 @@
 'use strict';
 Object.defineProperty(exports, '__esModule', { value: true });
 exports.CallReportV2Telemetry = void 0;
+exports.isDevSignalingHost = isDevSignalingHost;
 exports.newTelemetryId = newTelemetryId;
 exports.newSdkInstanceId = newSdkInstanceId;
 exports.loadOrCreateSdkInstanceId = loadOrCreateSdkInstanceId;
 const react_native_1 = require('react-native');
 const react_native_voice_sdk_1 = require('@telnyx/react-native-voice-sdk');
+/** Exact hostname match for the DEV signaling server (no substring matching). */
+function isDevSignalingHost(host) {
+  const address = (host ?? '').trim().toLowerCase();
+  const authority = address.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/?#]/)[0] ?? '';
+  const hostname = (authority.slice(authority.lastIndexOf('@') + 1).split(':')[0] ?? '').replace(
+    /\.$/,
+    ''
+  );
+  return hostname === 'rtcdev.telnyx.com';
+}
 /** Compact identity usable as a push/attempt correlation id. */
 function newTelemetryId() {
   return `t${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -21,20 +32,30 @@ function newSdkInstanceId() {
   const h = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const V2_SDK_INSTANCE_KEY = '@telnyx_v2_sdk_instance_id';
-/** Stable per-install telemetry identity for Call Report V2. */
+/**
+ * Per-runtime telemetry identity for Call Report V2: minted once per JS
+ * runtime and never persisted. The KMP runtime sequences facts per process, so
+ * a per-install id would repeat the same (sdk_instance_id, sequence) pair
+ * across launches; like native Android/iOS and Flutter, every runtime mints a
+ * fresh UUID v4.
+ */
+let runtimeSdkInstanceId = null;
+let staleInstanceKeyRemoved = false;
 async function loadOrCreateSdkInstanceId() {
-  try {
-    const AsyncStorage = require('@react-native-async-storage/async-storage').default;
-    const stored = await AsyncStorage.getItem(V2_SDK_INSTANCE_KEY);
-    if (typeof stored === 'string' && UUID_RE.test(stored)) return stored;
-    const created = newSdkInstanceId();
-    await AsyncStorage.setItem(V2_SDK_INSTANCE_KEY, created);
-    return created;
-  } catch {
-    return newSdkInstanceId();
+  if (!runtimeSdkInstanceId) runtimeSdkInstanceId = newSdkInstanceId();
+  if (!staleInstanceKeyRemoved) {
+    staleInstanceKeyRemoved = true;
+    // The per-install key of earlier builds is stale: ids are never carried
+    // across launches. Removal is best effort and never blocks reporting.
+    try {
+      const AsyncStorage = require('@react-native-async-storage/async-storage').default;
+      await AsyncStorage.removeItem(V2_SDK_INSTANCE_KEY);
+    } catch {
+      // A missing AsyncStorage only leaves the stale key in place.
+    }
   }
+  return runtimeSdkInstanceId;
 }
 function callIdFromMetadata(metadata) {
   const callId = metadata?.call_id;
@@ -101,7 +122,7 @@ class CallReportV2Telemetry {
     const resolvedEnvironment =
       config.environment && config.environment !== 'production'
         ? config.environment
-        : (config.signalingHost ?? '').includes('rtcdev.telnyx.com')
+        : isDevSignalingHost(config.signalingHost)
           ? 'development'
           : 'production';
     const previous = this.owner;
@@ -251,36 +272,131 @@ class CallReportV2Telemetry {
    * so a live relay observation for the same delivery dedupes. The take is
    * withheld until a reporting owner exists: a taken receipt can never be
    * replayed again, and an unreported delivery must stay replayable.
+   *
+   * After the deliveries, every recorded call cleanup (a missed_call /
+   * answered_elsewhere push that removed the incoming-call notification while
+   * JS was not running) replays its call_notification removal record and
+   * closes the call with one `call_ended` under the same call id.
    */
   async replayPendingPushReceipts() {
+    const owner = this.owner;
+    if (!owner) return;
     const take = this.correlationSources.receiptsTaker;
+    if (take) {
+      let receipts;
+      try {
+        receipts = await take();
+      } catch {
+        receipts = [];
+      }
+      for (const receipt of receipts) {
+        const pushId = typeof receipt.push_id === 'string' ? receipt.push_id : undefined;
+        if (!pushId) continue;
+        const callId = typeof receipt.call_id === 'string' ? receipt.call_id : undefined;
+        const provider = receipt.provider === 'apns' ? 'apns' : 'fcm';
+        const messageKind =
+          receipt.message_kind === 'missed_call' || receipt.message_kind === 'answered_elsewhere'
+            ? receipt.message_kind
+            : 'incoming_call';
+        await this.noteDelivered({
+          metadata: callId ? { call_id: callId } : null,
+          source: provider === 'apns' ? 'os_callback' : 'fcm_callback',
+          provider,
+          channel: receipt.channel || (provider === 'apns' ? 'apns_voip' : 'fcm_data'),
+          callbackEpochMs:
+            typeof receipt.received_at_ms === 'number' ? receipt.received_at_ms : undefined,
+          pushId,
+          messageKind,
+          appState: 'background',
+        });
+      }
+    }
+    await this.replayPendingCallCleanups();
+  }
+  /**
+   * Replays every durable call cleanup the native side recorded: the
+   * notification removal the missed_call / answered_elsewhere push performed,
+   * and the call_ended that closes the call — exactly once, under the push id
+   * and call id the native side persisted. The take is withheld until a
+   * reporting owner exists, like the receipts.
+   */
+  async replayPendingCallCleanups() {
+    const take = this.correlationSources.cleanupsTaker;
     if (!take || !this.owner) return;
-    let receipts;
+    let cleanups;
     try {
-      receipts = await take();
+      cleanups = await take();
     } catch {
       return;
     }
-    for (const receipt of receipts) {
-      const pushId = typeof receipt.push_id === 'string' ? receipt.push_id : undefined;
-      if (!pushId) continue;
-      const callId = typeof receipt.call_id === 'string' ? receipt.call_id : undefined;
-      const provider = receipt.provider === 'apns' ? 'apns' : 'fcm';
+    for (const cleanup of cleanups) {
+      const callId = typeof cleanup.call_id === 'string' ? cleanup.call_id : undefined;
+      if (!callId) continue;
       const messageKind =
-        receipt.message_kind === 'missed_call' || receipt.message_kind === 'answered_elsewhere'
-          ? receipt.message_kind
-          : 'incoming_call';
-      await this.noteDelivered({
-        metadata: callId ? { call_id: callId } : null,
-        source: provider === 'apns' ? 'os_callback' : 'fcm_callback',
-        provider,
-        channel: receipt.channel || (provider === 'apns' ? 'apns_voip' : 'fcm_data'),
-        callbackEpochMs:
-          typeof receipt.received_at_ms === 'number' ? receipt.received_at_ms : undefined,
-        pushId,
-        messageKind,
-        appState: 'background',
+        cleanup.message_kind === 'missed_call' || cleanup.message_kind === 'answered_elsewhere'
+          ? cleanup.message_kind
+          : undefined;
+      if (!messageKind) continue;
+      const provider = 'fcm';
+      const pushId = typeof cleanup.push_id === 'string' ? cleanup.push_id : undefined;
+      const removedAtMs =
+        typeof cleanup.removed_at_ms === 'number' ? cleanup.removed_at_ms : undefined;
+      const delivery = pushId
+        ? this.rememberDelivery({
+            metadata: { call_id: callId },
+            source: 'fcm_callback',
+            provider,
+            channel: 'fcm_data',
+            callbackEpochMs: removedAtMs,
+            pushId,
+            messageKind,
+          })
+        : undefined;
+      const push = delivery ? this.contextOf(delivery) : undefined;
+      const extra = delivery ? await this.extraForDelivery(delivery) : undefined;
+      await this.owner
+        .reportCallNotification({
+          observationSource: 'notification_api',
+          stage: 'removal_requested',
+          surface: react_native_1.Platform.OS === 'ios' ? 'ios_callkit' : 'android_notification',
+          uiOwner: react_native_1.Platform.OS === 'ios' ? 'system_callkit' : 'telnyx_common',
+          reason: messageKind === 'answered_elsewhere' ? 'answered_elsewhere' : 'call_missed',
+          ...(push ? { push } : {}),
+          ...(extra ? { extra } : {}),
+          ...(removedAtMs ? { timestamp: new Date(removedAtMs).toISOString() } : {}),
+        })
+        .catch(() => undefined);
+      await this.endMissedCall(callId, messageKind);
+    }
+  }
+  /**
+   * Closes a call the SDK never attached to (a missed or answered-elsewhere
+   * call) with one terminal `call_ended` under its call id, classified the way
+   * the JS SDK classifies a remote termination: the backend cancels an
+   * unanswered call remotely (ORIGINATOR_CANCEL / sip 487), and an
+   * answered-elsewhere end keeps that observation in the cause fields — the
+   * shared contract has no dedicated answered-elsewhere end reason.
+   */
+  async endMissedCall(callId, messageKind) {
+    const client = this.owner;
+    if (!client) return;
+    const answeredElsewhere = messageKind === 'answered_elsewhere';
+    try {
+      const callHandle = await client.beginCall(callId);
+      await client.reportCallEndedWithCause({
+        callHandle,
+        reason: 'remote_hangup',
+        lastState: 'ringing',
+        answered: false,
+        durationMs: 0,
+        cause: answeredElsewhere ? 'CALL_ANSWERED_ELSEWHERE' : 'ORIGINATOR_CANCEL',
+        causeCode: 487,
+        sipCode: 487,
+        sipReason: answeredElsewhere ? 'Answered Elsewhere' : 'Request Terminated',
       });
+    } catch {
+      // A missing native bridge or a rejected terminal fact degrades to no V2.
+      return;
     }
   }
   /** `push_notification.processing_started` when the SDK begins consuming a push payload. */

@@ -22,6 +22,20 @@ class VoicePnBridge {
     }
   }
   /**
+   * Call Report V2: takes (and deletes) every durable pending call cleanup so
+   * the SDK can replay each missed / answered-elsewhere close exactly once.
+   * Ids and timestamps only.
+   */
+  static async takePendingCallCleanups() {
+    try {
+      const raw = await NativeBridge.takePendingCallCleanups();
+      return parsePendingPushReceipts(raw);
+    } catch (error) {
+      console.error('VoicePnBridge: Error taking pending call cleanups:', error);
+      return [];
+    }
+  }
+  /**
    * Get any pending push notification action from native side
    */
   /**

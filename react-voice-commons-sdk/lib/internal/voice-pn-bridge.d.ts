@@ -13,8 +13,21 @@ export interface PendingPushReceiptRecord {
   provider?: string;
   received_at_ms?: number;
 }
+/**
+ * One durable call cleanup a missed_call / answered_elsewhere push performed
+ * while JS was not necessarily running: the incoming-call notification was
+ * removed, so the SDK replays the removal record and closes the call exactly
+ * once at its next start.
+ */
+export interface PendingCallCleanupRecord {
+  push_id?: string;
+  call_id?: string;
+  message_kind?: string;
+  removed_at_ms?: number;
+}
 interface VoicePnBridgeInterface {
   takePendingPushReceipts(): Promise<string | null>;
+  takePendingCallCleanups(): Promise<string | null>;
   getIncomingPushIdForCall(callId: string): Promise<string | null>;
   getPendingPushAction(): Promise<{
     action: string | null;
@@ -62,6 +75,12 @@ export declare class VoicePnBridge {
    * the SDK can replay each delivery exactly once. Ids and timestamps only.
    */
   static takePendingPushReceipts(): Promise<PendingPushReceiptRecord[]>;
+  /**
+   * Call Report V2: takes (and deletes) every durable pending call cleanup so
+   * the SDK can replay each missed / answered-elsewhere close exactly once.
+   * Ids and timestamps only.
+   */
+  static takePendingCallCleanups(): Promise<PendingCallCleanupRecord[]>;
   /**
    * Get any pending push notification action from native side
    */

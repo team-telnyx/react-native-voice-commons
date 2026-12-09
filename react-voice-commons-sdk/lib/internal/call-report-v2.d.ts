@@ -1,5 +1,7 @@
 import { CallReportV2Client } from '@telnyx/react-native-voice-sdk';
 import type { V2PushContext } from '@telnyx/react-native-voice-sdk';
+/** Exact hostname match for the DEV signaling server (no substring matching). */
+export declare function isDevSignalingHost(host: string | null | undefined): boolean;
 /**
  * Call Report V2 session + native push observations for the commons SDK.
  *
@@ -14,11 +16,16 @@ export type V2LoginType = 'sip_credentials' | 'gencred' | 'token';
 export type PendingPushReceiptsTaker = () => Promise<
   import('./voice-pn-bridge').PendingPushReceiptRecord[]
 >;
+/** Pulls every durable missed / answered-elsewhere call cleanup, taking them. */
+export type PendingCallCleanupsTaker = () => Promise<
+  import('./voice-pn-bridge').PendingCallCleanupRecord[]
+>;
 /** Resolves the recorded incoming push id for a call id, or null when unknown. */
 export type IncomingPushIdResolver = (callId: string) => Promise<string | null>;
 /** Sources of the durable push correlation state native persists. */
 export interface PushCorrelationSources {
   receiptsTaker?: PendingPushReceiptsTaker;
+  cleanupsTaker?: PendingCallCleanupsTaker;
   incomingPushIdResolver?: IncomingPushIdResolver;
 }
 export interface CallReportV2SessionConfig {
@@ -50,7 +57,6 @@ export type PushProcessingOutcome = 'accepted' | 'rejected' | 'ignored';
 export declare function newTelemetryId(): string;
 /** RFC 4122 v4 UUID; the telemetry proxy rejects any other sdk_instance_id (invalid_sdk_instance_id). */
 export declare function newSdkInstanceId(): string;
-/** Stable per-install telemetry identity for Call Report V2. */
 export declare function loadOrCreateSdkInstanceId(): Promise<string>;
 export declare class CallReportV2Telemetry {
   private owner;
@@ -96,8 +102,30 @@ export declare class CallReportV2Telemetry {
    * so a live relay observation for the same delivery dedupes. The take is
    * withheld until a reporting owner exists: a taken receipt can never be
    * replayed again, and an unreported delivery must stay replayable.
+   *
+   * After the deliveries, every recorded call cleanup (a missed_call /
+   * answered_elsewhere push that removed the incoming-call notification while
+   * JS was not running) replays its call_notification removal record and
+   * closes the call with one `call_ended` under the same call id.
    */
   replayPendingPushReceipts(): Promise<void>;
+  /**
+   * Replays every durable call cleanup the native side recorded: the
+   * notification removal the missed_call / answered_elsewhere push performed,
+   * and the call_ended that closes the call — exactly once, under the push id
+   * and call id the native side persisted. The take is withheld until a
+   * reporting owner exists, like the receipts.
+   */
+  private replayPendingCallCleanups;
+  /**
+   * Closes a call the SDK never attached to (a missed or answered-elsewhere
+   * call) with one terminal `call_ended` under its call id, classified the way
+   * the JS SDK classifies a remote termination: the backend cancels an
+   * unanswered call remotely (ORIGINATOR_CANCEL / sip 487), and an
+   * answered-elsewhere end keeps that observation in the cause fields — the
+   * shared contract has no dedicated answered-elsewhere end reason.
+   */
+  private endMissedCall;
   /** `push_notification.processing_started` when the SDK begins consuming a push payload. */
   noteProcessingStarted(payload: Record<string, any> | null | undefined): Promise<void>;
   /** `push_notification.processing_result` once the payload consumption resolves. */
