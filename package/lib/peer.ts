@@ -10,6 +10,7 @@ import type RTCIceCandidateEvent from 'react-native-webrtc/lib/typescript/RTCIce
 import type { RTCSessionDescriptionInit } from 'react-native-webrtc/lib/typescript/RTCSessionDescription';
 import type RTCTrackEvent from 'react-native-webrtc/lib/typescript/RTCTrackEvent';
 import type { CallOptions } from './call-options';
+import { redactSensitiveFields } from './redact';
 import type { DeferredPromise } from './promise';
 import { createDeferredPromise } from './promise';
 import type { WebRTCReporter } from './webrtc-reporter';
@@ -162,8 +163,38 @@ export class Peer {
     if (!this.instance) {
       throw new Error('[Peer] Peer connection not created');
     }
-    log.debug('[Peer] Setting remote description', session);
-    await this.instance.setRemoteDescription(new RTCSessionDescription(session));
+    // The log copy is derived from a materialized snapshot of the two
+    // dictionary members the description constructor reads, never from a
+    // fresh walk of the original: redactSensitiveFields walks enumerable
+    // own properties, so redacting `session` directly would evaluate every
+    // stateful own accessor BEFORE `new RTCSessionDescription(session)`
+    // reads it — a second read can throw (failing remote-description
+    // setup) or return an incrementing value (making the logged and applied
+    // SDP differ), even when debug logging is disabled. Materializing
+    // `type` and `sdp` exactly once — each read replacing the read the
+    // constructor itself would perform — keeps every accessor at one read
+    // total, and it keeps prototype-backed inits working (a bare
+    // JSON.stringify only covers own enumerable properties, so a
+    // prototype-getter init serializes to {} and would lose its SDP). The
+    // redacted log copy derives from the snapshot; a redaction failure
+    // fails closed to the marker and never gates setup.
+    const snapshot: Record<string, unknown> = {};
+    for (const member of ['type', 'sdp'] as const) {
+      if (member in session) {
+        snapshot[member] = (session as Record<string, unknown>)[member];
+      }
+    }
+    let logCopy: unknown = '[REDACTED]';
+    try {
+      logCopy = redactSensitiveFields(snapshot);
+    } catch (error) {
+      log.debug('Setting remote description (redaction failed)');
+    }
+
+    log.debug('[Peer] Setting remote description', logCopy);
+    await this.instance.setRemoteDescription(
+      new RTCSessionDescription(snapshot as RTCSessionDescriptionInit)
+    );
     await this.flushPendingRemoteCandidates();
     return this;
   };
@@ -498,7 +529,7 @@ export class Peer {
   };
 
   private onIceCandidate = (ev: RTCIceCandidateEvent<'icecandidate'>) => {
-    log.debug('[Peer] ICE candidate', ev);
+    log.debug('[Peer] ICE candidate', redactSensitiveFields(ev));
 
     if (ev.candidate) {
       // V2 telemetry observes every gathered candidate, signaled or not.
