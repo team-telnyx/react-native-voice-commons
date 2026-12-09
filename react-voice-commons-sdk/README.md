@@ -349,6 +349,13 @@ if (!success) {
 - Network reconnection after connectivity loss
 - App state changes (foreground/background transitions)
 
+**Incoming Calls During A Network Change**
+
+If the gateway re-offers a pending incoming call after a network change, the SDK
+replaces the disconnected signaling call and reuses its CallKit presentation.
+An incoming call that the SDK already saw end remotely is ignored if the same
+INVITE arrives again.
+
 **Demo App Note**: When using the library in a demo application, the `TelnyxLoginForm` component may do additional storage for UI convenience (pre-filling login forms). This is separate from the library's internal authentication storage and is not required for production apps.
 
 ### Manual Storage Management (Advanced Use Only)

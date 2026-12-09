@@ -447,6 +447,14 @@ export class Call {
   }
 
   /**
+   * Publish a remote hangup when the disconnected signaling call cannot.
+   * @internal
+   */
+  markRemoteEnded(): void {
+    this._callState.next(TelnyxCallState.ENDED);
+  }
+
+  /**
    * Clean up resources when the call is disposed
    */
   dispose(): void {
