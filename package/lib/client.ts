@@ -104,6 +104,8 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private credentialSessionConfig: any = null; // Store login credentials for reconnection
   private tokenSessionConfig: any = null; // Store login token for reconnection
   private reconnectionTimeoutHandle: any = null;
+  /** True only while onNetworkUnavailable() tears the signaling socket down. */
+  private networkLossTeardown = false;
   private reconnectionSessionId: string | null = null; // Store sessionId during reconnection
   private connectionGeneration: number = 0;
   private v2AppStateSubscription?: { remove(): void };
@@ -1116,7 +1118,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       log.warn('No connection exists.');
     } else {
       this.loginHandler?.cancelPendingLogin();
-      this.connection.close();
+      this.connection.close({ closedByNetwork: this.networkLossTeardown });
       this.connection = null;
     }
     this.loginHandler = null;
@@ -1881,8 +1883,15 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     // Start reconnection timeout timer
     this.startReconnectionTimer();
 
-    // Disconnect existing connection (this clears the connection and handlers)
-    this.disconnect(true);
+    // Disconnect existing connection (this clears the connection and handlers).
+    // The teardown is caused by connectivity loss, so the V2 socket_closed record
+    // reports closed_by network rather than client.
+    this.networkLossTeardown = true;
+    try {
+      this.disconnect(true);
+    } finally {
+      this.networkLossTeardown = false;
+    }
 
     // Dispose peer connections for all tracked calls
     // Use Array.from to avoid mutation during iteration

@@ -27,6 +27,7 @@ jest.mock('loglevel', () => ({
   info: jest.fn(),
   warn: jest.fn(),
   error: jest.fn(),
+  setLevel: jest.fn(),
 }));
 // Include extension to bypass the repository's ordinary Connection test double.
 const { Connection } = jest.requireActual('../lib/connection.ts');
@@ -116,4 +117,38 @@ test('failed writes do not claim a sent frame; malformed inbound remains native-
     outbound: false,
   });
   connection.close();
+});
+
+test('a NetInfo-forced teardown reports socket_closed as network, not client', () => {
+  const facts: V2Fact[] = [];
+  const owner = {
+    sdkInstanceId: 'instance',
+    submit: jest.fn(async (batch) => {
+      facts.push(...batch);
+    }),
+    updateSignalingContext: jest.fn().mockResolvedValue(undefined),
+  };
+  const connection = new Connection(undefined, 'production', owner);
+  mockCallbacks.open();
+  connection.close({ closedByNetwork: true });
+  connection.close({ closedByNetwork: true });
+  const closed = facts.filter((f) => f.kind === 'socketClosed');
+  expect(closed).toHaveLength(1);
+  expect(closed[0]).toMatchObject({ byClient: false, failed: true, code: null, reason: null });
+});
+
+test('onNetworkUnavailable closes the signaling connection as network-driven; explicit disconnect stays client', () => {
+  const { TelnyxRTC } = jest.requireActual('../lib/client.ts');
+  const client = new TelnyxRTC({ login_token: 'token' });
+  const close = jest.fn();
+  (client as any).connection = { close, removeAllListeners: jest.fn() };
+  (client as any).onNetworkUnavailable();
+  expect(close).toHaveBeenCalledWith({ closedByNetwork: true });
+  expect((client as any).networkLossTeardown).toBe(false);
+  (client as any).cancelReconnectionTimer();
+
+  const close2 = jest.fn();
+  (client as any).connection = { close: close2, removeAllListeners: jest.fn() };
+  client.disconnect();
+  expect(close2).toHaveBeenCalledWith({ closedByNetwork: false });
 });

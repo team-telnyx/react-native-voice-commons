@@ -259,8 +259,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     return deferred.promise;
   };
 
-  public close = () => {
-    if (!this.isClosed) this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: false, byClient: true, timestamp: new Date().toISOString() });
+  /**
+   * Closes the signaling socket. `closedByNetwork` marks a teardown forced by
+   * NetInfo reporting connectivity loss: the V2 `socket_closed` record then says
+   * `closed_by: network` (failed, not client-initiated) instead of `client`.
+   */
+  public close = (options: { closedByNetwork?: boolean } = {}) => {
+    const byNetwork = options.closedByNetwork === true;
+    if (!this.isClosed) this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: byNetwork, byClient: !byNetwork, timestamp: new Date().toISOString() });
     this.isClosed = true;
     this.isSocketConnected = false;
     this.reconnectEnabled = false;
