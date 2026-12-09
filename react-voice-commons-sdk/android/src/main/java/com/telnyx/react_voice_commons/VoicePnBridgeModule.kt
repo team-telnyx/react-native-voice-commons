@@ -59,6 +59,20 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     }
 
     /**
+     * Call Report V2: takes (and deletes) every durable pending call cleanup
+     * the missed_call / answered_elsewhere pushes recorded, so JS replays the
+     * notification removal and closes each call exactly once.
+     */
+    @ReactMethod
+    fun takePendingCallCleanups(promise: Promise) {
+        try {
+            promise.resolve(TelnyxPushReceiptStore.takeCallCleanups(reactApplicationContext))
+        } catch (e: Exception) {
+            promise.reject("TAKE_PENDING_CALL_CLEANUPS_ERROR", e.message, e)
+        }
+    }
+
+    /**
      * Call Report V2: the recorded incoming push id for a call id, or null when
      * unknown or expired. Never synthesized from the call id.
      */

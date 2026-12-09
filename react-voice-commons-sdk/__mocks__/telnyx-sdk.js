@@ -38,6 +38,8 @@ module.exports = {
     reportPushAttachmentStarted: jest.fn().mockResolvedValue('mock-attempt'),
     reportPushAttachmentResult: jest.fn().mockResolvedValue(undefined),
     reportCallAction: jest.fn().mockResolvedValue(undefined),
+    reportCallEndedWithCause: jest.fn().mockResolvedValue(undefined),
+    beginCall: jest.fn().mockResolvedValue('mock-call-handle'),
     reportPushDiagnostic: jest.fn().mockResolvedValue(undefined),
     suspendTelemetry: jest.fn().mockResolvedValue(undefined),
     resumeTelemetry: jest.fn().mockResolvedValue(undefined),

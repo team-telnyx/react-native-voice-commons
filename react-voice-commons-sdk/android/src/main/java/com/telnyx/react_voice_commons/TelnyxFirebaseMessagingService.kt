@@ -44,7 +44,7 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
                 isAnsweredElsewhere -> "answered_elsewhere"
                 else -> "incoming_call"
             }
-            TelnyxPushTelemetry.recordDelivery(
+            val telemetryPushId = TelnyxPushTelemetry.recordDelivery(
                 this,
                 metadataOrNull = remoteMessage.data["metadata"],
                 callId = remoteMessage.data["call_id"] ?: remoteMessage.data["telnyx_call_id"],
@@ -54,9 +54,9 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
 
             // Check if this is a missed call notification
             if (isMissedCall) {
-                handleTelnyxMissedCall(remoteMessage)
+                handleTelnyxMissedCall(remoteMessage, telemetryPushId)
             } else if (isAnsweredElsewhere) {
-                handleTelnyxAnsweredElsewhere(remoteMessage)
+                handleTelnyxAnsweredElsewhere(remoteMessage, telemetryPushId)
             } else {
                 handleTelnyxVoicePush(remoteMessage)
             }
@@ -85,14 +85,23 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
      * Handle Telnyx missed call notifications
      */
     protected open fun handleTelnyxMissedCall(remoteMessage: RemoteMessage) {
+        handleTelnyxMissedCall(remoteMessage, null)
+    }
+
+    /**
+     * Handle Telnyx missed call notifications, recording the cleanup the push
+     * performed so the next SDK start replays the notification removal and
+     * closes the call exactly once.
+     */
+    protected open fun handleTelnyxMissedCall(remoteMessage: RemoteMessage, telemetryPushId: String?) {
         try {
             Log.d(tag, "Processing Telnyx missed call notification")
-            
+
             // Extract caller information from metadata or top-level data
             var callId = "unknown"
             var callerName = "Unknown Caller"
             var callerNumber = ""
-            
+
             // First try to parse metadata JSON if it exists
             val metadataJson = remoteMessage.data["metadata"]
             if (metadataJson != null) {
@@ -107,7 +116,7 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
                     Log.e(tag, "Error parsing missed call metadata JSON", e)
                 }
             }
-            
+
             // Fallback to top-level data if metadata parsing failed or doesn't exist
             if (callId == "unknown") {
                 callId = remoteMessage.data["call_id"] ?: remoteMessage.data["telnyx_call_id"] ?: "unknown"
@@ -115,11 +124,18 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
                 callerNumber = remoteMessage.data["caller_id_number"] ?: remoteMessage.data["caller_number"] ?: ""
                 Log.d(tag, "Using top-level data for missed call - callId: $callId, callerName: $callerName, callerNumber: $callerNumber")
             }
-            
+
             // Show missed call notification (this will hide any existing incoming call notification)
             val notificationHelper = TelnyxNotificationHelper(this)
             notificationHelper.hideIncomingCallNotification()
             notificationHelper.hideOngoingCallNotification()
+
+            // Call Report V2: durably record that the missed-call push removed
+            // the incoming-call notification, so the SDK replays the removal
+            // and closes the call exactly once at its next start.
+            if (callId != "unknown") {
+                TelnyxPushTelemetry.recordCallCleanup(this, telemetryPushId, callId, "missed_call")
+            }
 
             try {
                 stopService(Intent(this, CallForegroundService::class.java))
@@ -132,7 +148,7 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
             } else {
                 Log.d(tag, "Missed call notification display disabled")
             }
-            
+
             Log.d(tag, "Telnyx missed call notification processed successfully")
         } catch (e: Exception) {
             Log.e(tag, "Error handling Telnyx missed call notification", e)
@@ -144,12 +160,28 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
      * experience without presenting a missed-call entry.
      */
     protected open fun handleTelnyxAnsweredElsewhere(remoteMessage: RemoteMessage) {
+        handleTelnyxAnsweredElsewhere(remoteMessage, null)
+    }
+
+    /**
+     * Handle Telnyx answered-elsewhere notifications, recording the cleanup
+     * the push performed so the next SDK start replays the notification
+     * removal and closes the call exactly once.
+     */
+    protected open fun handleTelnyxAnsweredElsewhere(remoteMessage: RemoteMessage, telemetryPushId: String?) {
         try {
             Log.d(tag, "Processing Telnyx answered-elsewhere notification")
+
+            val callId = cleanupCallId(remoteMessage)
 
             val notificationHelper = TelnyxNotificationHelper(this)
             notificationHelper.hideIncomingCallNotification()
             notificationHelper.hideOngoingCallNotification()
+
+            // Call Report V2: durably record that the answered-elsewhere push
+            // removed the incoming-call notification, so the SDK replays the
+            // removal and closes the call exactly once at its next start.
+            TelnyxPushTelemetry.recordCallCleanup(this, telemetryPushId, callId, "answered_elsewhere")
 
             try {
                 stopService(Intent(this, CallForegroundService::class.java))
@@ -161,6 +193,23 @@ open class TelnyxFirebaseMessagingService : FirebaseMessagingService() {
         } catch (e: Exception) {
             Log.e(tag, "Error handling Telnyx answered-elsewhere notification", e)
         }
+    }
+
+    /**
+     * The call id a cleanup push names: metadata first, then top-level data.
+     * Unknown stays unknown; the SDK never synthesizes one from other fields.
+     */
+    private fun cleanupCallId(remoteMessage: RemoteMessage): String? {
+        remoteMessage.data["metadata"]?.let { metadataJson ->
+            try {
+                val metadata = org.json.JSONObject(metadataJson)
+                val callId = metadata.optString("call_id", "")
+                if (callId.isNotEmpty()) return callId
+            } catch (e: Exception) {
+                Log.e(tag, "Error parsing cleanup metadata JSON", e)
+            }
+        }
+        return remoteMessage.data["call_id"] ?: remoteMessage.data["telnyx_call_id"]
     }
 
     /**

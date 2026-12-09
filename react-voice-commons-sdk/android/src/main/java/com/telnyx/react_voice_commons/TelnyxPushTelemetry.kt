@@ -20,20 +20,23 @@ object TelnyxPushTelemetry {
     const val EVENT_PUSH_DELIVERED = "TelnyxPushDelivered"
     const val EVENT_FCM_MESSAGES_DELETED = "TelnyxPushDiagnostic"
 
+    /** One delivery per push message; returns the correlation id every observation of it reuses. */
     fun recordDelivery(
         context: Context,
         metadataOrNull: String?,
         callId: String?,
         messageKind: String?,
         channel: String
-    ) {
+    ): String {
+        var pushId = ""
         try {
             val metadata = metadataOrNull?.let {
                 runCatching { JSONObject(it) }.getOrNull()
             }
             val resolvedCallId = callId ?: metadata?.optString("call_id", "")?.takeIf { it.isNotEmpty() }
             val telemetryPushId = metadata?.optString("telnyx_telemetry_push_id", "")?.takeIf { it.isNotEmpty() }
-            val pushId = telemetryPushId ?: newPushId()
+            val resolvedPushId = telemetryPushId ?: newPushId()
+            pushId = resolvedPushId
             val callbackAtMs = System.currentTimeMillis()
 
             // Durable receipt: when JS is not running the relay is lost, so the
@@ -41,7 +44,7 @@ object TelnyxPushTelemetry {
             // push handling — exactly once, with the same correlation id.
             TelnyxPushReceiptStore.recordReceipt(
                 context,
-                pushId = pushId,
+                pushId = resolvedPushId,
                 callId = resolvedCallId,
                 messageKind = messageKind,
                 channel = channel,
@@ -52,14 +55,14 @@ object TelnyxPushTelemetry {
             // The incoming delivery's push id is the correlation target for any
             // later missed_call / answered_elsewhere cleanup push of this call.
             if (messageKind == "incoming_call") {
-                TelnyxPushReceiptStore.rememberIncomingPushId(context, resolvedCallId, pushId, callbackAtMs)
+                TelnyxPushReceiptStore.rememberIncomingPushId(context, resolvedCallId, resolvedPushId, callbackAtMs)
             }
 
-            VoicePnManager.setPendingPushTelemetry(context, telemetryJson(pushId, callbackAtMs, messageKind, channel))
+            VoicePnManager.setPendingPushTelemetry(context, telemetryJson(resolvedPushId, callbackAtMs, messageKind, channel))
 
             val params = Arguments.createMap()
             params.putString("callId", resolvedCallId)
-            params.putString("pushId", pushId)
+            params.putString("pushId", resolvedPushId)
             params.putString("messageKind", messageKind)
             params.putString("channel", channel)
             params.putString("provider", "fcm")
@@ -67,6 +70,32 @@ object TelnyxPushTelemetry {
             emit(context, EVENT_PUSH_DELIVERED, params)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to record push delivery", e)
+        }
+        return pushId
+    }
+
+    /**
+     * Records what the missed_call / answered_elsewhere push did to the call
+     * while JS was not necessarily running: the incoming-call notification was
+     * removed, so the SDK replays the removal and closes the call exactly once
+     * at its next start. The delivery's push id keeps the replay correlated.
+     */
+    fun recordCallCleanup(
+        context: Context,
+        pushId: String?,
+        callId: String?,
+        messageKind: String?
+    ) {
+        try {
+            TelnyxPushReceiptStore.recordCallCleanup(
+                context,
+                pushId = pushId,
+                callId = callId,
+                messageKind = messageKind,
+                removedAtMs = System.currentTimeMillis()
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to record call cleanup", e)
         }
     }
 

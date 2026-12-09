@@ -8,6 +8,9 @@ RCT_EXTERN_METHOD(getPendingPushAction:(RCTPromiseResolveBlock)resolve
 RCT_EXTERN_METHOD(takePendingPushReceipts:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(takePendingCallCleanups:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 RCT_EXTERN_METHOD(getIncomingPushIdForCall:(NSString *)callId
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)

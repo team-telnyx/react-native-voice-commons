@@ -1168,6 +1168,16 @@ import React
                     provider: "apns",
                     receivedAtMs: telemetry["callback_at_ms"] as? Double ?? 0
                 )
+                // Call Report V2: durably record that this cleanup push removed
+                // the incoming-call notification and ended the call, so the SDK
+                // replays the removal and the call_ended exactly once at its
+                // next start.
+                TelnyxPushReceiptStore.recordCallCleanup(
+                    pushId: pushId,
+                    callId: callId,
+                    messageKind: telemetry["message_kind"] as? String,
+                    removedAtMs: Date().timeIntervalSince1970 * 1000
+                )
             }
 
             let finishMissedCall = {

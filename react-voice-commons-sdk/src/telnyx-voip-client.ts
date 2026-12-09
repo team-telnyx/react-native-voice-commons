@@ -209,6 +209,7 @@ export class TelnyxVoipClient {
     this._observeNativePushEvents();
     this._callReportV2.setPushCorrelationSources({
       receiptsTaker: () => VoicePnBridge.takePendingPushReceipts(),
+      cleanupsTaker: () => VoicePnBridge.takePendingCallCleanups(),
       incomingPushIdResolver: (callId) => VoicePnBridge.getIncomingPushIdForCall(callId),
     });
 

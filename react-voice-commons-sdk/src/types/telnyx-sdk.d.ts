@@ -192,6 +192,25 @@ declare module '@telnyx/react-native-voice-sdk' {
       input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>
     ): Promise<void>;
     reportCallNotification(input: Omit<V2CallNotificationObservation, 'kind'>): Promise<void>;
+    /**
+     * Opens the native call lease for a call id the SDK owns no call object
+     * for (for example a missed call closed from its push), for reports that
+     * name the same call handle.
+     */
+    beginCall(callId: string): Promise<string>;
+    reportCallEndedWithCause(input: {
+      callHandle: string;
+      reason: string;
+      lastState: string;
+      answered: boolean;
+      durationMs: number;
+      cause?: string;
+      causeCode?: number;
+      sipCode?: number;
+      sipReason?: string;
+      initiator?: string;
+      timestamp?: string;
+    }): Promise<void>;
     reportPushAttachmentStarted(
       input: Omit<V2PushAttachmentObservation, 'kind' | 'stage' | 'outcome' | 'durationMs'>
     ): Promise<string>;

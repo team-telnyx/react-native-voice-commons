@@ -16,7 +16,10 @@ import Foundation
 @objc public class TelnyxPushReceiptStore: NSObject {
     private static let receiptsKey = "telnyx_pending_push_receipts"
     private static let incomingIdsKey = "telnyx_incoming_push_ids"
+    private static let cleanupsKey = "telnyx_pending_call_cleanups"
     private static let kindIncomingCall = "incoming_call"
+    private static let kindMissedCall = "missed_call"
+    private static let kindAnsweredElsewhere = "answered_elsewhere"
     private static let propertyPushId = "push_id"
     private static let propertyCallId = "call_id"
     private static let propertyMessageKind = "message_kind"
@@ -24,6 +27,7 @@ import Foundation
     private static let propertyProvider = "provider"
     private static let propertyReceivedAtMs = "received_at_ms"
     private static let propertyRecordedAtMs = "recorded_at_ms"
+    private static let propertyRemovedAtMs = "removed_at_ms"
 
     /// How many pending receipts are retained at most.
     @objc public static let maxReceipts: Int = 8
@@ -90,6 +94,71 @@ import Foundation
         defaults.removeObject(forKey: receiptsKey)
         return (try? JSONSerialization.data(withJSONObject: kept))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+    }
+
+    /// Records one call cleanup the missed_call / answered_elsewhere push
+    /// performed while JS was not necessarily running: the incoming-call
+    /// notification was removed at `removedAtMs`, so the SDK replays it as the
+    /// call_notification removal record and closes the call under that call id
+    /// exactly once. A push id without a call id still records: the correlation
+    /// stays absent, never invented.
+    @objc public static func recordCallCleanup(
+        pushId: String?,
+        callId: String?,
+        messageKind: String?,
+        removedAtMs: Double
+    ) {
+        if (pushId ?? "").isEmpty && (callId ?? "").isEmpty { return }
+        if messageKind != kindMissedCall && messageKind != kindAnsweredElsewhere { return }
+        let defaults = UserDefaults.standard
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        var cleanups = storedCleanups()
+        cleanups.removeAll { entry in
+            nowMs - (entry[propertyRemovedAtMs] as? Double ?? 0) > cleanupTtlMs
+        }
+        if let pushId = pushId, !pushId.isEmpty {
+            cleanups.removeAll { entry in
+                (entry[propertyPushId] as? String ?? "") == pushId
+            }
+        }
+        var record: [String: Any] = [propertyRemovedAtMs: removedAtMs]
+        if let pushId = pushId, !pushId.isEmpty { record[propertyPushId] = pushId }
+        if let callId = callId, !callId.isEmpty { record[propertyCallId] = callId }
+        if let messageKind = messageKind, !messageKind.isEmpty {
+            record[propertyMessageKind] = messageKind
+        }
+        cleanups.append(record)
+        while cleanups.count > maxReceipts {
+            cleanups.removeFirst()
+        }
+        if let json = try? JSONSerialization.data(withJSONObject: cleanups) {
+            defaults.set(String(data: json, encoding: .utf8) ?? "[]", forKey: cleanupsKey)
+        }
+    }
+
+    /// Takes (and deletes) every non-expired pending call cleanup. Returns a JSON array string.
+    @objc public static func takeCallCleanups() -> String {
+        let defaults = UserDefaults.standard
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let kept = storedCleanups().filter { entry in
+            let removedAtMs = entry[propertyRemovedAtMs] as? Double ?? 0
+            return nowMs - removedAtMs <= cleanupTtlMs
+        }
+        defaults.removeObject(forKey: cleanupsKey)
+        return (try? JSONSerialization.data(withJSONObject: kept))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+    }
+
+    private static func storedCleanups() -> [[String: Any]] {
+        guard
+            let raw = UserDefaults.standard.string(forKey: cleanupsKey),
+            let data = raw.data(using: .utf8),
+            let decoded = try? JSONSerialization.jsonObject(with: data),
+            let entries = decoded as? [[String: Any]]
+        else {
+            return []
+        }
+        return entries
     }
 
     /// Remembers which push id delivered the incoming-call push for `callId`,

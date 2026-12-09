@@ -30,12 +30,18 @@ export type PendingPushReceiptsTaker = () => Promise<
   import('./voice-pn-bridge').PendingPushReceiptRecord[]
 >;
 
+/** Pulls every durable missed / answered-elsewhere call cleanup, taking them. */
+export type PendingCallCleanupsTaker = () => Promise<
+  import('./voice-pn-bridge').PendingCallCleanupRecord[]
+>;
+
 /** Resolves the recorded incoming push id for a call id, or null when unknown. */
 export type IncomingPushIdResolver = (callId: string) => Promise<string | null>;
 
 /** Sources of the durable push correlation state native persists. */
 export interface PushCorrelationSources {
   receiptsTaker?: PendingPushReceiptsTaker;
+  cleanupsTaker?: PendingCallCleanupsTaker;
   incomingPushIdResolver?: IncomingPushIdResolver;
 }
 
@@ -345,36 +351,136 @@ export class CallReportV2Telemetry {
    * so a live relay observation for the same delivery dedupes. The take is
    * withheld until a reporting owner exists: a taken receipt can never be
    * replayed again, and an unreported delivery must stay replayable.
+   *
+   * After the deliveries, every recorded call cleanup (a missed_call /
+   * answered_elsewhere push that removed the incoming-call notification while
+   * JS was not running) replays its call_notification removal record and
+   * closes the call with one `call_ended` under the same call id.
    */
   async replayPendingPushReceipts(): Promise<void> {
+    const owner = this.owner;
+    if (!owner) return;
     const take = this.correlationSources.receiptsTaker;
+    if (take) {
+      let receipts: import('./voice-pn-bridge').PendingPushReceiptRecord[];
+      try {
+        receipts = await take();
+      } catch {
+        receipts = [];
+      }
+      for (const receipt of receipts) {
+        const pushId = typeof receipt.push_id === 'string' ? receipt.push_id : undefined;
+        if (!pushId) continue;
+        const callId = typeof receipt.call_id === 'string' ? receipt.call_id : undefined;
+        const provider = receipt.provider === 'apns' ? 'apns' : 'fcm';
+        const messageKind =
+          receipt.message_kind === 'missed_call' || receipt.message_kind === 'answered_elsewhere'
+            ? receipt.message_kind
+            : 'incoming_call';
+        await this.noteDelivered({
+          metadata: callId ? { call_id: callId } : null,
+          source: provider === 'apns' ? 'os_callback' : 'fcm_callback',
+          provider,
+          channel: receipt.channel || (provider === 'apns' ? 'apns_voip' : 'fcm_data'),
+          callbackEpochMs:
+            typeof receipt.received_at_ms === 'number' ? receipt.received_at_ms : undefined,
+          pushId,
+          messageKind,
+          appState: 'background',
+        });
+      }
+    }
+    await this.replayPendingCallCleanups();
+  }
+
+  /**
+   * Replays every durable call cleanup the native side recorded: the
+   * notification removal the missed_call / answered_elsewhere push performed,
+   * and the call_ended that closes the call — exactly once, under the push id
+   * and call id the native side persisted. The take is withheld until a
+   * reporting owner exists, like the receipts.
+   */
+  private async replayPendingCallCleanups(): Promise<void> {
+    const take = this.correlationSources.cleanupsTaker;
     if (!take || !this.owner) return;
-    let receipts: import('./voice-pn-bridge').PendingPushReceiptRecord[];
+    let cleanups: import('./voice-pn-bridge').PendingCallCleanupRecord[];
     try {
-      receipts = await take();
+      cleanups = await take();
     } catch {
       return;
     }
-    for (const receipt of receipts) {
-      const pushId = typeof receipt.push_id === 'string' ? receipt.push_id : undefined;
-      if (!pushId) continue;
-      const callId = typeof receipt.call_id === 'string' ? receipt.call_id : undefined;
-      const provider = receipt.provider === 'apns' ? 'apns' : 'fcm';
+    for (const cleanup of cleanups) {
+      const callId = typeof cleanup.call_id === 'string' ? cleanup.call_id : undefined;
+      if (!callId) continue;
       const messageKind =
-        receipt.message_kind === 'missed_call' || receipt.message_kind === 'answered_elsewhere'
-          ? receipt.message_kind
-          : 'incoming_call';
-      await this.noteDelivered({
-        metadata: callId ? { call_id: callId } : null,
-        source: provider === 'apns' ? 'os_callback' : 'fcm_callback',
-        provider,
-        channel: receipt.channel || (provider === 'apns' ? 'apns_voip' : 'fcm_data'),
-        callbackEpochMs:
-          typeof receipt.received_at_ms === 'number' ? receipt.received_at_ms : undefined,
-        pushId,
-        messageKind,
-        appState: 'background',
+        cleanup.message_kind === 'missed_call' || cleanup.message_kind === 'answered_elsewhere'
+          ? cleanup.message_kind
+          : undefined;
+      if (!messageKind) continue;
+      const provider = 'fcm';
+      const pushId = typeof cleanup.push_id === 'string' ? cleanup.push_id : undefined;
+      const removedAtMs =
+        typeof cleanup.removed_at_ms === 'number' ? cleanup.removed_at_ms : undefined;
+      const delivery = pushId
+        ? this.rememberDelivery({
+            metadata: { call_id: callId },
+            source: 'fcm_callback',
+            provider,
+            channel: 'fcm_data',
+            callbackEpochMs: removedAtMs,
+            pushId,
+            messageKind,
+          })
+        : undefined;
+      const push = delivery ? this.contextOf(delivery) : undefined;
+      const extra = delivery ? await this.extraForDelivery(delivery) : undefined;
+      await this.owner
+        .reportCallNotification({
+          observationSource: 'notification_api',
+          stage: 'removal_requested',
+          surface: Platform.OS === 'ios' ? 'ios_callkit' : 'android_notification',
+          uiOwner: Platform.OS === 'ios' ? 'system_callkit' : 'telnyx_common',
+          reason: messageKind === 'answered_elsewhere' ? 'answered_elsewhere' : 'call_missed',
+          ...(push ? { push } : {}),
+          ...(extra ? { extra } : {}),
+          ...(removedAtMs ? { timestamp: new Date(removedAtMs).toISOString() } : {}),
+        })
+        .catch(() => undefined);
+      await this.endMissedCall(callId, messageKind);
+    }
+  }
+
+  /**
+   * Closes a call the SDK never attached to (a missed or answered-elsewhere
+   * call) with one terminal `call_ended` under its call id, classified the way
+   * the JS SDK classifies a remote termination: the backend cancels an
+   * unanswered call remotely (ORIGINATOR_CANCEL / sip 487), and an
+   * answered-elsewhere end keeps that observation in the cause fields — the
+   * shared contract has no dedicated answered-elsewhere end reason.
+   */
+  private async endMissedCall(
+    callId: string,
+    messageKind: 'missed_call' | 'answered_elsewhere'
+  ): Promise<void> {
+    const client = this.owner;
+    if (!client) return;
+    const answeredElsewhere = messageKind === 'answered_elsewhere';
+    try {
+      const callHandle = await client.beginCall(callId);
+      await client.reportCallEndedWithCause({
+        callHandle,
+        reason: 'remote_hangup',
+        lastState: 'ringing',
+        answered: false,
+        durationMs: 0,
+        cause: answeredElsewhere ? 'CALL_ANSWERED_ELSEWHERE' : 'ORIGINATOR_CANCEL',
+        causeCode: 487,
+        sipCode: 487,
+        sipReason: answeredElsewhere ? 'Answered Elsewhere' : 'Request Terminated',
       });
+    } catch {
+      // A missing native bridge or a rejected terminal fact degrades to no V2.
+      return;
     }
   }
 

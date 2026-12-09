@@ -24,11 +24,14 @@ object TelnyxPushReceiptStore {
     private const val TAG = "TelnyxPushReceiptStore"
     private const val RECEIPTS_KEY = "telnyx_pending_push_receipts"
     private const val INCOMING_IDS_KEY = "telnyx_incoming_push_ids"
+    private const val CLEANUPS_KEY = "telnyx_pending_call_cleanups"
     private const val MAX_RECEIPTS = 8
     private const val MAX_INCOMING_IDS = 32
     private const val INCOMING_TTL_MS = 120_000L
     private const val CLEANUP_TTL_MS = 24L * 60 * 60 * 1000
     private const val KIND_INCOMING_CALL = "incoming_call"
+    private const val KIND_MISSED_CALL = "missed_call"
+    private const val KIND_ANSWERED_ELSEWHERE = "answered_elsewhere"
     private const val PROPERTY_PUSH_ID = "push_id"
     private const val PROPERTY_CALL_ID = "call_id"
     private const val PROPERTY_MESSAGE_KIND = "message_kind"
@@ -36,6 +39,7 @@ object TelnyxPushReceiptStore {
     private const val PROPERTY_PROVIDER = "provider"
     private const val PROPERTY_RECEIVED_AT_MS = "received_at_ms"
     private const val PROPERTY_RECORDED_AT_MS = "recorded_at_ms"
+    private const val PROPERTY_REMOVED_AT_MS = "removed_at_ms"
 
     /**
      * Remembers which push id delivered the incoming-call push for [callId], so a
@@ -151,6 +155,71 @@ object TelnyxPushReceiptStore {
         }
     }
 
+    /**
+     * Records one call cleanup the missed_call / answered_elsewhere push performed
+     * while JS was not necessarily running: the incoming-call notification was
+     * removed at [removedAtMs], so the SDK replays it as the call_notification
+     * removal record and closes the call under that call id exactly once. A push
+     * id without a call id still records: the correlation stays absent, never
+     * invented.
+     */
+    fun recordCallCleanup(
+        context: Context,
+        pushId: String?,
+        callId: String?,
+        messageKind: String?,
+        removedAtMs: Long
+    ) {
+        if (pushId.isNullOrEmpty() && callId.isNullOrEmpty()) return
+        if (messageKind != KIND_MISSED_CALL && messageKind != KIND_ANSWERED_ELSEWHERE) return
+        try {
+            val prefs = prefs(context)
+            val nowMs = System.currentTimeMillis()
+            val cleanups = receipts(prefs.getString(CLEANUPS_KEY, null))
+            val kept = JSONArray()
+            for (i in 0 until cleanups.length()) {
+                val entry = cleanups.optJSONObject(i) ?: continue
+                if (nowMs - entry.optLong(PROPERTY_REMOVED_AT_MS, 0L) > CLEANUP_TTL_MS) continue
+                if (!pushId.isNullOrEmpty() &&
+                    entry.optString(PROPERTY_PUSH_ID) == pushId
+                ) continue
+                kept.put(entry)
+            }
+            val record = JSONObject()
+            if (!pushId.isNullOrEmpty()) record.put(PROPERTY_PUSH_ID, pushId)
+            if (!callId.isNullOrEmpty()) record.put(PROPERTY_CALL_ID, callId)
+            if (!messageKind.isNullOrEmpty()) record.put(PROPERTY_MESSAGE_KIND, messageKind)
+            record.put(PROPERTY_REMOVED_AT_MS, removedAtMs)
+            kept.put(record)
+            while (kept.length() > MAX_RECEIPTS) {
+                kept.remove(oldestRemovedIndex(kept))
+            }
+            prefs.edit().putString(CLEANUPS_KEY, kept.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to record call cleanup", e)
+        }
+    }
+
+    /** Takes (and deletes) every non-expired pending call cleanup. Returns a JSON array string. */
+    fun takeCallCleanups(context: Context): String {
+        try {
+            val prefs = prefs(context)
+            val nowMs = System.currentTimeMillis()
+            val cleanups = receipts(prefs.getString(CLEANUPS_KEY, null))
+            val kept = JSONArray()
+            for (i in 0 until cleanups.length()) {
+                val entry = cleanups.optJSONObject(i) ?: continue
+                if (nowMs - entry.optLong(PROPERTY_REMOVED_AT_MS, 0L) > CLEANUP_TTL_MS) continue
+                kept.put(entry)
+            }
+            prefs.edit().remove(CLEANUPS_KEY).apply()
+            return kept.toString()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to take pending call cleanups", e)
+            return "[]"
+        }
+    }
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences("telnyx_voice_prefs", Context.MODE_PRIVATE)
 
@@ -175,6 +244,19 @@ object TelnyxPushReceiptStore {
         var oldestAt = Long.MAX_VALUE
         for (i in 0 until receipts.length()) {
             val at = receipts.optJSONObject(i)?.optLong(PROPERTY_RECEIVED_AT_MS, 0L) ?: continue
+            if (at < oldestAt) {
+                oldestAt = at
+                oldest = i
+            }
+        }
+        return oldest
+    }
+
+    private fun oldestRemovedIndex(entries: JSONArray): Int {
+        var oldest = 0
+        var oldestAt = Long.MAX_VALUE
+        for (i in 0 until entries.length()) {
+            val at = entries.optJSONObject(i)?.optLong(PROPERTY_REMOVED_AT_MS, 0L) ?: continue
             if (at < oldestAt) {
                 oldestAt = at
                 oldest = i

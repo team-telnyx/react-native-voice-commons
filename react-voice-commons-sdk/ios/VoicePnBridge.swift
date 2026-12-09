@@ -23,6 +23,16 @@ class VoicePnBridge: NSObject {
         resolve(receipts)
     }
 
+    /// Takes (and deletes) every durable pending call cleanup the missed_call /
+    /// answered_elsewhere pushes recorded, so JS replays the notification
+    /// removal and closes each call exactly once. Returns a JSON array string.
+    @objc
+    func takePendingCallCleanups(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        let cleanups = TelnyxPushReceiptStore.takeCallCleanups()
+        NSLog("[VoicePnBridge] takePendingCallCleanups returned \(cleanups)")
+        resolve(cleanups)
+    }
+
     /// The recorded incoming push id for a call id, or nil when unknown or
     /// expired. Never synthesized from the call id.
     @objc
