@@ -41,6 +41,7 @@ export declare class TelnyxVoipClient {
   private readonly _callStateController;
   private readonly _options;
   private readonly _pendingCallKitAnswers;
+  private _pendingPushCallKitUUID;
   private readonly _callReportV2;
   private _callReportV2Instance;
   private _nativePushSubscriptions;
@@ -287,6 +288,10 @@ export declare class TelnyxVoipClient {
   /**
    * Associate the next push-delivered INVITE with its app-facing CallKit UUID.
    * The underlying signaling call ID remains unchanged.
+   * On a cold start there is no TelnyxRTC client yet (SessionManager rebuilds it for
+   * every push), so the UUID is queued here and flushed into the fresh client at
+   * onClientReady — otherwise it is silently lost and the inbound Call never inherits
+   * the app-facing identity.
    * @internal
    */
   setPushNotificationCallKitUUID(callKitUUID: string | null): void;
@@ -305,6 +310,12 @@ export declare class TelnyxVoipClient {
    * arrives.
    */
   private _flushPendingCallKitAnswers;
+  /**
+   * Forward a CallKit UUID captured before the TelnyxRTC client existed (cold
+   * start) into the freshly created client. SessionManager invokes its ready
+   * callback before connect(), so the UUID is in place before the INVITE.
+   */
+  private _flushPendingPushCallKitUUID;
   /**
    * Prefer an explicitly supplied token, otherwise hydrate it from PushKit's
    * native storage. PushKit registration starts in AppDelegate before React
