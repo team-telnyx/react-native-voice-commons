@@ -522,6 +522,34 @@ class TelnyxNotificationHelper(private val context: Context) {
     }
 
     /**
+     * Replaces the ongoing-call notification with a silent "call ended" one for the
+     * bounded window in which the service stays up so the Call Report V2 records can
+     * flush: the channel is importance-low and the notification is silent, so there
+     * is no new prompt, sound or vibration. Hang-up UX is unchanged.
+     */
+    fun showCallEndingNotification() {
+        val notification = NotificationCompat.Builder(context, ONGOING_CALL_CHANNEL_ID)
+            .setContentTitle("Call ended")
+            .setSmallIcon(android.R.drawable.ic_menu_call)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .build()
+        val blockReason = notifyIfPermitted(
+            ONGOING_CALL_NOTIFICATION_ID,
+            notification,
+            ONGOING_CALL_CHANNEL_ID,
+        )
+        if (blockReason == null) {
+            Log.d(TAG, "Showed silent call-ended notification")
+        } else {
+            Log.w(TAG, "Skipped call-ended notification because $blockReason")
+        }
+    }
+
+    /**
      * Create ongoing call notification (for foreground services)
      * Returns the notification object instead of showing it directly
      */

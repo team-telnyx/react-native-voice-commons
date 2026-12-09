@@ -63,5 +63,14 @@ export * from './callkit';
 // Native push notification helpers
 export { VoicePnBridge } from './internal/voice-pn-bridge';
 
+// Call Report V2 flush (t057): awaited before the Android call service stops
+export type { CallReportV2FlushOptions } from './internal/call-report-v2';
+export {
+  CALL_REPORT_V2_FLUSH_TIMEOUT_MS,
+  CALL_REPORT_V2_FLUSH_LINGER_MS,
+  CALL_REPORT_V2_FGS_FLUSH_MAX_MS,
+  CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS,
+} from './internal/call-report-v2';
+
 // Export hooks
 export { useAppReadyNotifier } from './hooks/useAppReadyNotifier';

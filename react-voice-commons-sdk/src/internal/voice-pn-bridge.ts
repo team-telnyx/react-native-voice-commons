@@ -60,6 +60,8 @@ interface VoicePnBridgeInterface {
 
   // Call control methods (Android specific)
   endCall(callId: string | null): Promise<boolean>;
+  deferCallServiceStopForFlush(callId: string | null): Promise<boolean>;
+  signalCallServiceFlushDone(): Promise<boolean>;
   showOngoingCallNotification(
     callerName: string | null,
     callerNumber: string | null,
@@ -86,7 +88,12 @@ interface VoicePnBridgeInterface {
   isSpeakerEnabled(): Promise<boolean>;
 }
 
-const NativeBridge: VoicePnBridgeInterface = NativeModules.VoicePnBridge;
+/**
+ * The native bridge may be absent in plain Node test environments (or when the
+ * host has not registered the module); every accessor keeps guarding for that.
+ */
+const NativeBridge: VoicePnBridgeInterface = (NativeModules?.VoicePnBridge ??
+  {}) as VoicePnBridgeInterface;
 
 /**
  * Enhanced VoicePnBridge with call control and event handling capabilities
@@ -252,6 +259,37 @@ export class VoicePnBridge {
       return await NativeBridge.endCall(callId || null);
     } catch (error) {
       console.error('VoicePnBridge: Error ending call:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Call Report V2: defer the Android call foreground service stop until the JS
+   * layer finishes its bounded flush. Resolves true when the service runs and the
+   * stop is now deferred; false when no service runs so the caller may proceed
+   * with the immediate cleanup. The native side replaces the ongoing-call
+   * notification with a silent "call ended" one immediately and stops the service
+   * at the hard cap even when JS is suspended.
+   */
+  static async deferCallServiceStopForFlush(callId?: string): Promise<boolean> {
+    try {
+      return (await NativeBridge.deferCallServiceStopForFlush(callId || null)) || false;
+    } catch (error) {
+      console.error('VoicePnBridge: Error deferring the call service stop:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Call Report V2: signal the pending deferred call service stop that the flush
+   * finished (any outcome). The service then stops unless a new call superseded
+   * the wait. Best effort; never throws.
+   */
+  static async signalCallServiceFlushDone(): Promise<boolean> {
+    try {
+      return (await NativeBridge.signalCallServiceFlushDone()) || false;
+    } catch (error) {
+      console.error('VoicePnBridge: Error signalling the call service flush done:', error);
       return false;
     }
   }

@@ -53,6 +53,58 @@ export interface PushCorrelationSources {
   callStartedMarker?: CallStartedMarker;
 }
 
+/**
+ * Hard cap for awaiting a full Call Report V2 flush, mirroring Android's
+ * `CALL_REPORT_V2_FLUSH_TIMEOUT_MS`.
+ */
+export const CALL_REPORT_V2_FLUSH_TIMEOUT_MS = 4000;
+
+/**
+ * Proxy-forwarding linger after the local queue is handed off, mirroring Android's
+ * `CALL_REPORT_V2_DISCONNECTED_PUSH_LINGER_MS`.
+ */
+export const CALL_REPORT_V2_FLUSH_LINGER_MS = 2000;
+
+/**
+ * Hard cap for the deferred Android call foreground service stop (settle + flush),
+ * mirroring Android's `CALL_REPORT_V2_FGS_FLUSH_MAX_MS`.
+ */
+export const CALL_REPORT_V2_FGS_FLUSH_MAX_MS = 4000;
+
+/**
+ * Settle window that lets the terminal records enqueue before the flush: the peer's
+ * final stats capture runs within 250 ms of the hang-up, so the `call_ended`/summary
+ * records exist by then, mirroring Android's `CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS`.
+ */
+export const CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS = 500;
+
+/** Options for `awaitCallReportV2Flush`. */
+export interface CallReportV2FlushOptions {
+  /** Overall cap in milliseconds, clamped to `CALL_REPORT_V2_FLUSH_TIMEOUT_MS`. */
+  timeoutMs?: number;
+}
+
+/** Resolves after `ms` milliseconds. */
+export function v2FlushDelay(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+/** Resolves with `false` when `promise` is still pending after `ms` milliseconds. */
+export function v2FlushRacedTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutValue: T
+): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((resolve) => {
+      const timer = setTimeout(() => resolve(timeoutValue), ms);
+      // A settled racing promise must not keep the event loop alive on its own.
+      (timer as unknown as { unref?: () => void }).unref?.();
+    }),
+  ]);
+}
+
 export interface CallReportV2SessionConfig {
   /** Explicit telemetry environment; only a non-default value wins over host derivation. */
   environment?: V2Environment;
@@ -850,6 +902,49 @@ export class CallReportV2Telemetry {
     this.owner = null;
     this.ownerConfig = null;
     if (previous) await previous.shutdown().catch(() => undefined);
+  }
+
+  /**
+   * Waits at most `timeoutMs` (hard cap `CALL_REPORT_V2_FLUSH_TIMEOUT_MS`) for every
+   * locally recorded Call Report V2 record to leave this JS runtime: pending reports
+   * settle in the native bridge (records handed to the shared runtime), then a linger
+   * lets the proxy forward the handed frames before the transport is closed or the
+   * network is blocked again. The linger runs regardless of the drain outcome so
+   * partially handed frames still get forwarded, mirroring Android's flush contract.
+   *
+   * This is a handoff plus linger, not an acknowledged flush: the shared reporting
+   * runtime exposes no acknowledgement or in-flight count through this bridge, and
+   * the transport-ws protocol has no per-frame acks, so a returned true means the
+   * records left the local queues, never that the server received them.
+   *
+   * Returns promptly (true, nothing to wait for) when no reporting owner exists —
+   * reporting is disabled, capture-only, or the session never started. Best effort
+   * only; never intended to block a call's critical path: run it off the app UI
+   * flow, e.g. before a call foreground service stops.
+   */
+  async awaitCallReportV2Flush(options: CallReportV2FlushOptions = {}): Promise<boolean> {
+    const requestedMs = Math.floor(
+      typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+        ? options.timeoutMs
+        : CALL_REPORT_V2_FLUSH_TIMEOUT_MS
+    );
+    const timeoutMs = Math.min(Math.max(0, requestedMs), CALL_REPORT_V2_FLUSH_TIMEOUT_MS);
+    const owner = this.owner;
+    if (!owner) return true;
+    const lingerMs = Math.min(CALL_REPORT_V2_FLUSH_LINGER_MS, timeoutMs);
+    const drainBudgetMs = Math.max(0, timeoutMs - lingerMs);
+    let drained = true;
+    try {
+      drained = await v2FlushRacedTimeout(
+        owner.awaitNativeHandoff().then(() => true),
+        drainBudgetMs,
+        false
+      );
+    } catch {
+      drained = false;
+    }
+    if (lingerMs > 0) await v2FlushDelay(lingerMs);
+    return drained;
   }
 }
 

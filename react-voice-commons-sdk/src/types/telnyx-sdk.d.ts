@@ -220,6 +220,12 @@ declare module '@telnyx/react-native-voice-sdk' {
     reportCallAction(input: Omit<V2CallActionObservation, 'kind'>): Promise<void>;
     reportPushDiagnostic(input: Omit<V2PushDiagnosticObservation, 'kind'>): Promise<void>;
     /**
+     * Resolves once every operation already issued through this owner has settled in
+     * the native bridge (records handed to the shared runtime). Best effort: it is not
+     * a server acknowledgement — the transport-ws protocol has no per-frame acks.
+     */
+    awaitNativeHandoff(): Promise<void>;
+    /**
      * Registers the host's push-delivery correlation. Observations that name a call
      * id borrow that delivery's push context; unknown stays absent.
      */

@@ -581,6 +581,21 @@ export class CallReportV2Client {
   suspendTelemetry(): Promise<void> { return this.send('suspend'); }
   resumeTelemetry(): Promise<void> { return this.send('resume'); }
 
+  /**
+   * Resolves once every operation already issued through this owner has settled in the
+   * native bridge (records handed to the shared runtime). Best effort: never rejects, and
+   * it is not a server acknowledgement — the transport-ws protocol has no per-frame acks,
+   * so callers that must keep a transport alive pair this with their own linger.
+   */
+  async awaitNativeHandoff(): Promise<void> {
+    // send() registers each operation into nativeTail synchronously, so awaiting the
+    // tail repeatedly until inFlight returns to zero drains everything enqueued so far.
+    for (let round = 0; round < 128; round++) {
+      await this.nativeTail;
+      if (this.inFlight === 0) return;
+    }
+  }
+
   // ---- 0.2.7 host facts (callEndedWithCause, callWarning, iceCandidate, ----
   // ---- mediaSnapshot, error, logEntry, networkChanged)                 ----
   // Each method validates exactly like the Dart facade factory and emits the

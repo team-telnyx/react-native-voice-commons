@@ -217,3 +217,43 @@ test('failed authentication fences queued observations before old credentials ca
   const operations = mockExecute.mock.calls.map(([text]) => JSON.parse(text).operation);
   expect(operations).toEqual(['configure', 'capturedFrames', 'token', 'shutdown']);
 });
+
+describe('awaitNativeHandoff', () => {
+  test('resolves once every issued operation has settled in the native bridge', async () => {
+    let release!: (value: string) => void;
+    mockExecute.mockImplementation(async (text) =>
+      JSON.parse(text).operation === 'configure'
+        ? JSON.stringify('opaque-generation-handle')
+        : new Promise<string>((resolve) => {
+            release = resolve;
+          })
+    );
+    const client = new CallReportV2Client(options);
+    const submitted = client.submit([{ kind: 'sdkCreated', durationMs: 1 }]);
+
+    let handed = false;
+    const handoff = client.awaitNativeHandoff().then(() => {
+      handed = true;
+    });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(handed).toBe(false);
+
+    release(JSON.stringify(null));
+    await submitted;
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await handoff;
+    expect(handed).toBe(true);
+  });
+
+  test('never rejects when a queued operation fails', async () => {
+    mockExecute.mockImplementation(async (text) => {
+      if (JSON.parse(text).operation === 'configure')
+        return JSON.stringify('opaque-generation-handle');
+      throw new Error('native rejected');
+    });
+    const client = new CallReportV2Client(options);
+    const queued = client.submit([{ kind: 'sdkCreated', durationMs: 1 }]);
+    await expect(queued).rejects.toThrow('native rejected');
+    await expect(client.awaitNativeHandoff()).resolves.toBeUndefined();
+  });
+});
