@@ -83,6 +83,10 @@ class CallReportV2Telemetry {
     /** Delivery correlation keyed by push id, bounded so bursts cannot grow without limit. */
     this.deliveries = new Map();
     this.callIndex = new Map();
+    /** Genuine push arrival epoch ms per push id, bounded like the delivery registry. */
+    this.pushArrivals = new Map();
+    /** Call ids whose call_started this session already emitted or observed, bounded. */
+    this.startedCalls = new Map();
     /** The attach attempt awaiting its result; one at a time, like the runtime's leases. */
     this.pendingAttachment = null;
     /** Capability statements are declared once per owner, not per push. */
@@ -93,6 +97,36 @@ class CallReportV2Telemetry {
   /** Installs the durable push correlation sources (native receipts). */
   setPushCorrelationSources(sources) {
     this.correlationSources = { ...this.correlationSources, ...sources };
+  }
+  /** Remembers a push's genuine OS-callback arrival time, bounded like the deliveries. */
+  rememberPushArrival(pushId, callbackEpochMs) {
+    if (typeof callbackEpochMs !== 'number') return;
+    if (!this.pushArrivals.has(pushId) && this.pushArrivals.size >= 16) {
+      this.pushArrivals.delete(this.pushArrivals.keys().next().value);
+    }
+    this.pushArrivals.set(pushId, callbackEpochMs);
+  }
+  /** Remembers a call whose call_started was emitted or observed, bounded. */
+  rememberStartedCall(callId) {
+    if (!this.startedCalls.has(callId) && this.startedCalls.size >= 64) {
+      this.startedCalls.delete(this.startedCalls.keys().next().value);
+    }
+    this.startedCalls.set(callId, Date.now());
+  }
+  /**
+   * Notes that a real call began under this call id (the package emitted its
+   * `call_started` fact). Kept in memory for this launch and marked durably in
+   * the native stores, so a later replay of a missed / answered-elsewhere
+   * cleanup for the same call never emits a second `call_started`.
+   */
+  async noteCallStarted(callId) {
+    if (!callId) return;
+    this.rememberStartedCall(callId);
+    try {
+      await this.correlationSources.callStartedMarker?.(callId);
+    } catch {
+      // A failed native write only risks a later duplicate start record.
+    }
   }
   /**
    * The extra a cleanup delivery's observation carries: the correlated
@@ -251,6 +285,12 @@ class CallReportV2Telemetry {
     const delivery = input.pushId
       ? (byPushId ?? this.rememberDelivery(input))
       : (this.deliveryForCallId(callId) ?? this.rememberDelivery(input));
+    // The genuine OS callback time belongs to the delivery the native side
+    // named, or to a delivery this observation minted; a delivery an earlier
+    // observation of the same call already owned keeps its own arrival.
+    if (input.pushId !== undefined || this.deliveryForCallId(callId) === undefined) {
+      this.rememberPushArrival(delivery.pushId, input.callbackEpochMs);
+    }
     const client = this.owner;
     if (!client || delivery.delivered) return;
     delivery.delivered = true;
@@ -354,6 +394,7 @@ class CallReportV2Telemetry {
         : undefined;
       const push = delivery ? this.contextOf(delivery) : undefined;
       const extra = delivery ? await this.extraForDelivery(delivery) : undefined;
+      await this.beginMissedCallStart(callId, pushId);
       await this.owner
         .reportCallNotification({
           observationSource: 'notification_api',
@@ -367,6 +408,65 @@ class CallReportV2Telemetry {
         })
         .catch(() => undefined);
       await this.endMissedCall(callId, messageKind);
+    }
+  }
+  /**
+   * Emits the inbound `call_started` and `call_state: new` for a call the SDK
+   * never attached to (a missed / answered-elsewhere push-only call), so the
+   * backend can derive direction — exactly once per call id, before the removal
+   * and end records, with the push arrival time from the receipt as the
+   * observation timestamps when it is known. A call that already produced
+   * `call_started` — a real call in this or a previous launch, tracked by the
+   * durable native marker — never gets a second one.
+   */
+  async beginMissedCallStart(callId, pushId) {
+    if (this.startedCalls.has(callId)) return;
+    let alreadyStarted = false;
+    try {
+      alreadyStarted = (await this.correlationSources.callStartedChecker?.(callId)) === true;
+    } catch {
+      alreadyStarted = false;
+    }
+    if (alreadyStarted) {
+      this.rememberStartedCall(callId);
+      return;
+    }
+    const client = this.owner;
+    if (!client) return;
+    const arrivalMs = pushId == null ? undefined : this.pushArrivals.get(pushId);
+    const timestamp = typeof arrivalMs === 'number' ? new Date(arrivalMs).toISOString() : undefined;
+    try {
+      const callHandle = await client.beginCall(callId);
+      await client.submit([
+        {
+          kind: 'callStarted',
+          callHandle,
+          direction: 'inbound',
+          trickleIce: false,
+          forceRelay: false,
+          isReattach: false,
+          audioEnabled: true,
+          videoEnabled: false,
+          iceServersCount: 0,
+          customIceServers: false,
+          ...(timestamp !== undefined ? { timestamp } : {}),
+        },
+        {
+          kind: 'callState',
+          callHandle,
+          state: 'new',
+          ...(timestamp !== undefined ? { timestamp } : {}),
+        },
+      ]);
+      this.rememberStartedCall(callId);
+      try {
+        await this.correlationSources.callStartedMarker?.(callId);
+      } catch {
+        // Best effort; a failed marker write only risks a later duplicate.
+      }
+    } catch {
+      // A missing native bridge or a rejected start fact degrades to no V2.
+      return;
     }
   }
   /**

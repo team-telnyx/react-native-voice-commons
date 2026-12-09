@@ -29,6 +29,9 @@ class CallStateController {
         telnyxCall.callId,
         'succeeded'
       );
+      // A real call began here: the package emitted its call_started fact for it,
+      // so a missed / answered-elsewhere cleanup replay must never emit a second one.
+      void this._sessionManager.callReportV2?.noteCallStarted(telnyxCall.callId);
       this._handleIncomingCall(telnyxCall, msg, false);
     };
     this._handleTelnyxReattachedCall = (telnyxCall, msg) => {
@@ -38,6 +41,7 @@ class CallStateController {
         'succeeded',
         'reattached_call_matches_pushed_invite'
       );
+      void this._sessionManager.callReportV2?.noteCallStarted(telnyxCall.callId);
       this._handleIncomingCall(telnyxCall, msg, true);
     };
     this._handleRemoteCallEnded = (callId, reason) => {

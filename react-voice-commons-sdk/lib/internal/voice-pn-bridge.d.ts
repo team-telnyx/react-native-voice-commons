@@ -29,6 +29,8 @@ interface VoicePnBridgeInterface {
   takePendingPushReceipts(): Promise<string | null>;
   takePendingCallCleanups(): Promise<string | null>;
   getIncomingPushIdForCall(callId: string): Promise<string | null>;
+  markCallStarted(callId: string): Promise<boolean>;
+  hasCallStarted(callId: string): Promise<boolean>;
   getPendingPushAction(): Promise<{
     action: string | null;
     metadata: string | null;
@@ -82,13 +84,22 @@ export declare class VoicePnBridge {
    */
   static takePendingCallCleanups(): Promise<PendingCallCleanupRecord[]>;
   /**
-   * Get any pending push notification action from native side
-   */
-  /**
    * The recorded incoming push id for a call id, or null when unknown or
    * expired. Unknown mappings are never synthesized from the call id.
    */
   static getIncomingPushIdForCall(callId: string): Promise<string | null>;
+  /**
+   * Call Report V2: marks that a call already produced a `call_started`, in the
+   * durable native store, so a later missed / answered-elsewhere cleanup replay
+   * for the same call never emits a second start record. Best effort.
+   */
+  static markCallStarted(callId: string): Promise<boolean>;
+  /**
+   * Call Report V2: resolves whether a call already produced a `call_started`
+   * in this or a previous launch, per the durable native store. Unknown is
+   * never synthesized from the call id.
+   */
+  static hasCallStarted(callId: string): Promise<boolean>;
   /**
    * Get any pending push notification action from native side
    */

@@ -202,6 +202,8 @@ class TelnyxVoipClient {
       cleanupsTaker: () => voice_pn_bridge_1.VoicePnBridge.takePendingCallCleanups(),
       incomingPushIdResolver: (callId) =>
         voice_pn_bridge_1.VoicePnBridge.getIncomingPushIdForCall(callId),
+      callStartedChecker: (callId) => voice_pn_bridge_1.VoicePnBridge.hasCallStarted(callId),
+      callStartedMarker: (callId) => voice_pn_bridge_1.VoicePnBridge.markCallStarted(callId),
     });
     // Clear any tracked calls when the session disconnects, so ghosts
     // don't accumulate across background → foreground reconnect cycles.

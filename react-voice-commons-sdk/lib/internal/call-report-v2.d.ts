@@ -22,11 +22,17 @@ export type PendingCallCleanupsTaker = () => Promise<
 >;
 /** Resolves the recorded incoming push id for a call id, or null when unknown. */
 export type IncomingPushIdResolver = (callId: string) => Promise<string | null>;
+/** Resolves whether a call already produced a `call_started` in an earlier launch. */
+export type CallStartedChecker = (callId: string) => Promise<boolean>;
+/** Persists the durable per-call `call_started` marker in the native stores. */
+export type CallStartedMarker = (callId: string) => void | Promise<unknown>;
 /** Sources of the durable push correlation state native persists. */
 export interface PushCorrelationSources {
   receiptsTaker?: PendingPushReceiptsTaker;
   cleanupsTaker?: PendingCallCleanupsTaker;
   incomingPushIdResolver?: IncomingPushIdResolver;
+  callStartedChecker?: CallStartedChecker;
+  callStartedMarker?: CallStartedMarker;
 }
 export interface CallReportV2SessionConfig {
   /** Explicit telemetry environment; only a non-default value wins over host derivation. */
@@ -64,6 +70,10 @@ export declare class CallReportV2Telemetry {
   /** Delivery correlation keyed by push id, bounded so bursts cannot grow without limit. */
   private deliveries;
   private callIndex;
+  /** Genuine push arrival epoch ms per push id, bounded like the delivery registry. */
+  private pushArrivals;
+  /** Call ids whose call_started this session already emitted or observed, bounded. */
+  private startedCalls;
   /** The attach attempt awaiting its result; one at a time, like the runtime's leases. */
   private pendingAttachment;
   /** Capability statements are declared once per owner, not per push. */
@@ -72,6 +82,17 @@ export declare class CallReportV2Telemetry {
   private correlationSources;
   /** Installs the durable push correlation sources (native receipts). */
   setPushCorrelationSources(sources: PushCorrelationSources): void;
+  /** Remembers a push's genuine OS-callback arrival time, bounded like the deliveries. */
+  private rememberPushArrival;
+  /** Remembers a call whose call_started was emitted or observed, bounded. */
+  private rememberStartedCall;
+  /**
+   * Notes that a real call began under this call id (the package emitted its
+   * `call_started` fact). Kept in memory for this launch and marked durably in
+   * the native stores, so a later replay of a missed / answered-elsewhere
+   * cleanup for the same call never emits a second `call_started`.
+   */
+  noteCallStarted(callId: string | undefined | null): Promise<void>;
   /**
    * The extra a cleanup delivery's observation carries: the correlated
    * incoming delivery's push id, merged into any existing extra. The key is
@@ -117,6 +138,16 @@ export declare class CallReportV2Telemetry {
    * reporting owner exists, like the receipts.
    */
   private replayPendingCallCleanups;
+  /**
+   * Emits the inbound `call_started` and `call_state: new` for a call the SDK
+   * never attached to (a missed / answered-elsewhere push-only call), so the
+   * backend can derive direction — exactly once per call id, before the removal
+   * and end records, with the push arrival time from the receipt as the
+   * observation timestamps when it is known. A call that already produced
+   * `call_started` — a real call in this or a previous launch, tracked by the
+   * durable native marker — never gets a second one.
+   */
+  private beginMissedCallStart;
   /**
    * Closes a call the SDK never attached to (a missed or answered-elsewhere
    * call) with one terminal `call_ended` under its call id, classified the way
