@@ -216,3 +216,238 @@ describe('Missed / answered-elsewhere call cleanup replay', () => {
     expect(owner.beginCall).not.toHaveBeenCalled();
   });
 });
+
+describe('Inbound direction for push-only calls', () => {
+  const missedReceipt = (): Record<string, unknown> => ({
+    push_id: 'push-cleanup-1',
+    call_id: 'call-1',
+    message_kind: 'missed_call',
+    channel: 'fcm_data',
+    provider: 'fcm',
+    received_at_ms: 1733600090000,
+  });
+
+  const startSubmissions = (owner: Record<string, any>): any[][] =>
+    owner.submit.mock.calls
+      .map((call: any[]) => call[0])
+      .filter((facts: any[]) => facts.some((fact: any) => fact.kind === 'callStarted'));
+
+  const startFacts = (owner: Record<string, any>): any[] | undefined => startSubmissions(owner)[0];
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('emits the inbound call_started and call_state new before the removal and end records', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    telemetry.setPushCorrelationSources({
+      receiptsTaker: async () => [missedReceipt()] as any,
+      cleanupsTaker: async () => [cleanup()] as any,
+    });
+    await session(telemetry);
+
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    const submissions = startSubmissions(owner);
+    expect(submissions).toHaveLength(1);
+    const [started, state] = submissions[0];
+    expect(started).toMatchObject({
+      kind: 'callStarted',
+      callHandle: 'mock-call-handle',
+      direction: 'inbound',
+      trickleIce: false,
+      forceRelay: false,
+      isReattach: false,
+      audioEnabled: true,
+      videoEnabled: false,
+      iceServersCount: 0,
+      customIceServers: false,
+      timestamp: new Date(1733600090000).toISOString(),
+    });
+    expect(state).toMatchObject({
+      kind: 'callState',
+      callHandle: 'mock-call-handle',
+      state: 'new',
+      timestamp: new Date(1733600090000).toISOString(),
+    });
+
+    const removalIndex = owner.reportCallNotification.mock.calls.findIndex(
+      (call: any[]) => call[0].stage === 'removal_requested'
+    );
+    expect(removalIndex).toBeGreaterThan(-1);
+    expect(owner.submit.mock.invocationCallOrder[0]).toBeLessThan(
+      owner.reportCallNotification.mock.invocationCallOrder[removalIndex]
+    );
+    expect(owner.reportCallNotification.mock.invocationCallOrder[removalIndex]).toBeLessThan(
+      owner.reportCallEndedWithCause.mock.invocationCallOrder[0]
+    );
+
+    const ended = owner.reportCallEndedWithCause.mock.calls.map((call: any[]) => call[0]);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({
+      reason: 'remote_hangup',
+      lastState: 'ringing',
+      answered: false,
+      durationMs: 0,
+      cause: 'ORIGINATOR_CANCEL',
+      causeCode: 487,
+      sipCode: 487,
+      sipReason: 'Request Terminated',
+    });
+  });
+
+  it('emits the same inbound start records for an answered-elsewhere call', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    telemetry.setPushCorrelationSources({
+      receiptsTaker: async () =>
+        [{ ...missedReceipt(), message_kind: 'answered_elsewhere' }] as any,
+      cleanupsTaker: async () => [cleanup({ message_kind: 'answered_elsewhere' })] as any,
+    });
+    await session(telemetry);
+
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    const submissions = startSubmissions(owner);
+    expect(submissions).toHaveLength(1);
+    const [started, state] = submissions[0];
+    expect(started).toMatchObject({
+      kind: 'callStarted',
+      direction: 'inbound',
+      timestamp: new Date(1733600090000).toISOString(),
+    });
+    expect(state).toMatchObject({ kind: 'callState', state: 'new' });
+
+    const ended = owner.reportCallEndedWithCause.mock.calls.map((call: any[]) => call[0]);
+    expect(ended[0]).toMatchObject({ cause: 'CALL_ANSWERED_ELSEWHERE' });
+  });
+
+  it('emits the start records without an invented timestamp when no receipt arrival is known', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    telemetry.setPushCorrelationSources({
+      cleanupsTaker: async () => [cleanup({ push_id: undefined })] as any,
+    });
+    await session(telemetry);
+
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    const facts = startFacts(owner);
+    expect(facts).toHaveLength(2);
+    expect(facts![0]).toMatchObject({ kind: 'callStarted', direction: 'inbound' });
+    expect(facts![0].timestamp).toBeUndefined();
+    expect(facts![1]).toMatchObject({ kind: 'callState', state: 'new' });
+    expect(facts![1].timestamp).toBeUndefined();
+    expect(owner.reportCallEndedWithCause).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips the call_started when the durable store already marked the call started', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    const checker = jest.fn().mockResolvedValue(true);
+    const marker = jest.fn().mockResolvedValue(true);
+    telemetry.setPushCorrelationSources({
+      cleanupsTaker: async () => [cleanup()] as any,
+      callStartedChecker: checker,
+      callStartedMarker: marker,
+    });
+    await session(telemetry);
+
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    expect(checker).toHaveBeenCalledWith('call-1');
+    expect(startSubmissions(owner)).toHaveLength(0);
+    expect(owner.reportCallEndedWithCause).toHaveBeenCalledTimes(1);
+    expect(removalObservations(owner)).toHaveLength(1);
+    expect(marker).not.toHaveBeenCalled();
+  });
+
+  it('skips the call_started when a real call already began in this launch', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    telemetry.setPushCorrelationSources({
+      cleanupsTaker: async () => [cleanup()] as any,
+    });
+    await session(telemetry);
+    await telemetry.noteCallStarted('call-1');
+
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    expect(startSubmissions(owner)).toHaveLength(0);
+    expect(owner.reportCallEndedWithCause).toHaveBeenCalledTimes(1);
+  });
+
+  it('never duplicates call_started across two replays of the same records', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    telemetry.setPushCorrelationSources({
+      cleanupsTaker: async () => [cleanup()] as any,
+    });
+    await session(telemetry);
+
+    await telemetry.replayPendingPushReceipts();
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    expect(startSubmissions(owner)).toHaveLength(1);
+  });
+
+  it('marks the durable store once the start records are submitted', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    const marker = jest.fn().mockResolvedValue(true);
+    telemetry.setPushCorrelationSources({
+      cleanupsTaker: async () => [cleanup()] as any,
+      callStartedMarker: marker,
+    });
+    await session(telemetry);
+
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    expect(startSubmissions(owner)).toHaveLength(1);
+    expect(marker).toHaveBeenCalledWith('call-1');
+  });
+
+  it('treats a failed checker as unknown and still emits the start records', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    telemetry.setPushCorrelationSources({
+      cleanupsTaker: async () => [cleanup()] as any,
+      callStartedChecker: jest.fn().mockRejectedValue(new Error('bridge down')),
+    });
+    await session(telemetry);
+
+    await telemetry.replayPendingPushReceipts();
+
+    const owner = lastOwner();
+    expect(startSubmissions(owner)).toHaveLength(1);
+    expect(owner.reportCallEndedWithCause).toHaveBeenCalledTimes(1);
+  });
+
+  it('notes a real call start through the durable marker', async () => {
+    const telemetry = new CallReportV2Telemetry();
+    const marker = jest.fn().mockResolvedValue(true);
+    telemetry.setPushCorrelationSources({
+      callStartedMarker: marker,
+    });
+
+    await telemetry.noteCallStarted('call-1');
+
+    expect(marker).toHaveBeenCalledWith('call-1');
+    // A later cleanup replay for the same call skips its own call_started.
+    telemetry.setPushCorrelationSources({
+      cleanupsTaker: async () => [cleanup()] as any,
+    });
+    await session(telemetry);
+    await telemetry.replayPendingPushReceipts();
+    const owner = lastOwner();
+    expect(startSubmissions(owner)).toHaveLength(0);
+    expect(owner.reportCallEndedWithCause).toHaveBeenCalledTimes(1);
+  });
+});

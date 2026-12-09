@@ -73,6 +73,34 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     }
 
     /**
+     * Call Report V2: marks that a call already produced a `call_started` fact,
+     * so a later missed / answered-elsewhere cleanup replay for the same call
+     * never emits a second start record.
+     */
+    @ReactMethod
+    fun markCallStarted(callId: String, promise: Promise) {
+        try {
+            TelnyxPushReceiptStore.markCallStarted(reactApplicationContext, callId, System.currentTimeMillis())
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("MARK_CALL_STARTED_ERROR", e.message, e)
+        }
+    }
+
+    /**
+     * Call Report V2: resolves whether a call already produced a `call_started`
+     * fact in this or a previous launch.
+     */
+    @ReactMethod
+    fun hasCallStarted(callId: String, promise: Promise) {
+        try {
+            promise.resolve(TelnyxPushReceiptStore.hasCallStarted(reactApplicationContext, callId, System.currentTimeMillis()))
+        } catch (e: Exception) {
+            promise.reject("HAS_CALL_STARTED_ERROR", e.message, e)
+        }
+    }
+
+    /**
      * Call Report V2: the recorded incoming push id for a call id, or null when
      * unknown or expired. Never synthesized from the call id.
      */

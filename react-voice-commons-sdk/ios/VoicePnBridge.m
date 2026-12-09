@@ -15,6 +15,14 @@ RCT_EXTERN_METHOD(getIncomingPushIdForCall:(NSString *)callId
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(markCallStarted:(NSString *)callId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(hasCallStarted:(NSString *)callId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 RCT_EXTERN_METHOD(setPendingPushAction:(NSString *)action
                   metadata:(NSString *)metadata
                   resolver:(RCTPromiseResolveBlock)resolve

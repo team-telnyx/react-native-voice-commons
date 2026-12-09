@@ -40,6 +40,22 @@ class VoicePnBridge: NSObject {
         resolve(TelnyxPushReceiptStore.incomingPushId(forCallId: callId))
     }
 
+    /// Call Report V2: marks that a call already produced a `call_started` fact,
+    /// so a later missed / answered-elsewhere cleanup replay for the same call
+    /// never emits a second start record.
+    @objc
+    func markCallStarted(_ callId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        TelnyxPushReceiptStore.markCallStarted(callId, recordedAtMs: Date().timeIntervalSince1970 * 1000)
+        resolve(true)
+    }
+
+    /// Call Report V2: resolves whether a call already produced a
+    /// `call_started` fact in this or a previous launch.
+    @objc
+    func hasCallStarted(_ callId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        resolve(TelnyxPushReceiptStore.hasCallStarted(callId))
+    }
+
     @objc
     func getPendingPushAction(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
         let action = UserDefaults.standard.string(forKey: "pending_push_action")

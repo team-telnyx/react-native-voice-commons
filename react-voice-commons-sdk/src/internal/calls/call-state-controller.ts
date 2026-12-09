@@ -397,6 +397,9 @@ export class CallStateController {
   private _handleTelnyxIncomingCall = (telnyxCall: TelnyxCall, msg: any): void => {
     console.log('CallStateController: Incoming call received:', telnyxCall.callId);
     void this._sessionManager.callReportV2?.noteAttachmentResolved(telnyxCall.callId, 'succeeded');
+    // A real call began here: the package emitted its call_started fact for it,
+    // so a missed / answered-elsewhere cleanup replay must never emit a second one.
+    void this._sessionManager.callReportV2?.noteCallStarted(telnyxCall.callId);
     this._handleIncomingCall(telnyxCall, msg, false);
   };
 
@@ -407,6 +410,7 @@ export class CallStateController {
       'succeeded',
       'reattached_call_matches_pushed_invite'
     );
+    void this._sessionManager.callReportV2?.noteCallStarted(telnyxCall.callId);
     this._handleIncomingCall(telnyxCall, msg, true);
   };
 

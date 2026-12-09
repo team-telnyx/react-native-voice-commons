@@ -17,6 +17,7 @@ import Foundation
     private static let receiptsKey = "telnyx_pending_push_receipts"
     private static let incomingIdsKey = "telnyx_incoming_push_ids"
     private static let cleanupsKey = "telnyx_pending_call_cleanups"
+    private static let startedCallsKey = "telnyx_call_started_ids"
     private static let kindIncomingCall = "incoming_call"
     private static let kindMissedCall = "missed_call"
     private static let kindAnsweredElsewhere = "answered_elsewhere"
@@ -212,6 +213,65 @@ import Foundation
     private static func storedIncomingIds() -> [[String: Any]] {
         guard
             let raw = UserDefaults.standard.string(forKey: incomingIdsKey),
+            let data = raw.data(using: .utf8),
+            let decoded = try? JSONSerialization.jsonObject(with: data),
+            let entries = decoded as? [[String: Any]]
+        else {
+            return []
+        }
+        return entries
+    }
+
+    /// Remembers that a call already produced a `call_started` fact, so a later
+    /// replay of a missed / answered-elsewhere cleanup for the same call never
+    /// emits a second one. Expired like the other persisted sets; only ids and
+    /// timestamps are stored.
+    @objc public static func markCallStarted(_ callId: String?, recordedAtMs: Double) {
+        guard let callId = callId, !callId.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        var entries = storedStartedCalls()
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        entries = entries.filter { entry in
+            nowMs - (entry[propertyRecordedAtMs] as? Double ?? 0) <= cleanupTtlMs
+        }
+        if let index = entries.firstIndex(where: { $0[propertyCallId] as? String == callId }) {
+            entries[index][propertyRecordedAtMs] = recordedAtMs
+        } else {
+            entries.append([
+                propertyCallId: callId,
+                propertyRecordedAtMs: recordedAtMs,
+            ])
+        }
+        while entries.count > maxIncomingIds {
+            if let oldestIndex = entries.indices.min(by: {
+                (entries[$0][propertyRecordedAtMs] as? Double ?? 0)
+                    < (entries[$1][propertyRecordedAtMs] as? Double ?? 0)
+            }) {
+                entries.remove(at: oldestIndex)
+            } else {
+                entries.removeFirst()
+            }
+        }
+        if let json = try? JSONSerialization.data(withJSONObject: entries) {
+            defaults.set(String(data: json, encoding: .utf8) ?? "[]", forKey: startedCallsKey)
+        }
+    }
+
+    /// Whether `callId` already produced a `call_started` recently. Unknown
+    /// mappings are never synthesized from the call id.
+    @objc public static func hasCallStarted(_ callId: String?) -> Bool {
+        guard let callId = callId, !callId.isEmpty else { return false }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        for entry in storedStartedCalls() {
+            guard entry[propertyCallId] as? String == callId else { continue }
+            return nowMs - (entry[propertyRecordedAtMs] as? Double ?? 0) <= cleanupTtlMs
+        }
+        return false
+    }
+
+    private static func storedStartedCalls() -> [[String: Any]] {
+        guard
+            let raw = UserDefaults.standard.string(forKey: startedCallsKey),
             let data = raw.data(using: .utf8),
             let decoded = try? JSONSerialization.jsonObject(with: data),
             let entries = decoded as? [[String: Any]]

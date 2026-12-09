@@ -109,6 +109,58 @@ describe('CallStateController', () => {
     );
   });
 
+  it('notes a real call started in the V2 telemetry when a call arrives', () => {
+    const noteCallStarted = jest.fn().mockResolvedValue(undefined);
+    const noteAttachmentResolved = jest.fn().mockResolvedValue(undefined);
+    const listeners = new Map<string, (...args: any[]) => void>();
+    const telnyxClient = {
+      on: jest.fn((event: string, listener: (...args: any[]) => void) => {
+        listeners.set(event, listener);
+      }),
+      off: jest.fn(),
+      listenerCount: jest.fn(() => 1),
+    };
+
+    controller.dispose();
+    controller = new CallStateController({
+      telnyxClient,
+      useTrickleIce: false,
+      callReportV2: { noteCallStarted, noteAttachmentResolved },
+    } as any);
+    controller.initializeClientListeners();
+
+    const { call } = createMockTelnyxCall('call-real-1');
+    listeners.get('telnyx.call.incoming')?.(call, { params: {} });
+
+    expect(noteCallStarted).toHaveBeenCalledWith('call-real-1');
+  });
+
+  it('notes a real call started for a reattached call too', () => {
+    const noteCallStarted = jest.fn().mockResolvedValue(undefined);
+    const noteAttachmentResolved = jest.fn().mockResolvedValue(undefined);
+    const listeners = new Map<string, (...args: any[]) => void>();
+    const telnyxClient = {
+      on: jest.fn((event: string, listener: (...args: any[]) => void) => {
+        listeners.set(event, listener);
+      }),
+      off: jest.fn(),
+      listenerCount: jest.fn(() => 1),
+    };
+
+    controller.dispose();
+    controller = new CallStateController({
+      telnyxClient,
+      useTrinkleIce: false,
+      callReportV2: { noteCallStarted, noteAttachmentResolved },
+    } as any);
+    controller.initializeClientListeners();
+
+    const { call } = createMockTelnyxCall('call-real-2');
+    listeners.get('telnyx.call.reattached')?.(call, { params: {} });
+
+    expect(noteCallStarted).toHaveBeenCalledWith('call-real-2');
+  });
+
   describe('calls$ re-emission on call state change (VSDK-345)', () => {
     it('should re-emit calls$ when a tracked call transitions to CONNECTING', () => {
       const { call: mockCall, triggerState } = createMockTelnyxCall('call-1');

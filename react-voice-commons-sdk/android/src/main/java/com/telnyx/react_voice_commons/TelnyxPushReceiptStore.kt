@@ -25,6 +25,7 @@ object TelnyxPushReceiptStore {
     private const val RECEIPTS_KEY = "telnyx_pending_push_receipts"
     private const val INCOMING_IDS_KEY = "telnyx_incoming_push_ids"
     private const val CLEANUPS_KEY = "telnyx_pending_call_cleanups"
+    private const val STARTED_CALLS_KEY = "telnyx_call_started_ids"
     private const val MAX_RECEIPTS = 8
     private const val MAX_INCOMING_IDS = 32
     private const val INCOMING_TTL_MS = 120_000L
@@ -220,6 +221,61 @@ object TelnyxPushReceiptStore {
         }
     }
 
+    /**
+     * Remembers that a call already produced a `call_started` fact, so a later
+     * replay of a missed / answered-elsewhere cleanup for the same call never
+     * emits a second one. Expired like the other persisted sets; only ids and
+     * timestamps are stored.
+     */
+    fun markCallStarted(context: Context, callId: String?, nowMs: Long) {
+        if (callId.isNullOrEmpty()) return
+        try {
+            val prefs = prefs(context)
+            val entries = startedCalls(prefs.getString(STARTED_CALLS_KEY, null))
+            val kept = JSONArray()
+            for (i in 0 until entries.length()) {
+                val entry = entries.optJSONObject(i) ?: continue
+                if (nowMs - entry.optLong(PROPERTY_RECORDED_AT_MS, 0L) > CLEANUP_TTL_MS) continue
+                kept.put(entry)
+            }
+            for (i in 0 until kept.length()) {
+                val entry = kept.optJSONObject(i) ?: continue
+                if (entry.optString(PROPERTY_CALL_ID) == callId) {
+                    entry.put(PROPERTY_RECORDED_AT_MS, nowMs)
+                    prefs.edit().putString(STARTED_CALLS_KEY, kept.toString()).apply()
+                    return
+                }
+            }
+            kept.put(
+                JSONObject()
+                    .put(PROPERTY_CALL_ID, callId)
+                    .put(PROPERTY_RECORDED_AT_MS, nowMs)
+            )
+            while (kept.length() > MAX_INCOMING_IDS) {
+                kept.remove(oldestRecordedIndex(kept))
+            }
+            prefs.edit().putString(STARTED_CALLS_KEY, kept.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to record the call started marker", e)
+        }
+    }
+
+    /** Whether [callId] already produced a `call_started` fact recently. */
+    fun hasCallStarted(context: Context, callId: String?, nowMs: Long): Boolean {
+        if (callId.isNullOrEmpty()) return false
+        try {
+            val entries = startedCalls(prefs(context).getString(STARTED_CALLS_KEY, null))
+            for (i in 0 until entries.length()) {
+                val entry = entries.optJSONObject(i) ?: continue
+                if (entry.optString(PROPERTY_CALL_ID) != callId) continue
+                return nowMs - entry.optLong(PROPERTY_RECORDED_AT_MS, 0L) <= CLEANUP_TTL_MS
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read the call started marker", e)
+        }
+        return false
+    }
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences("telnyx_voice_prefs", Context.MODE_PRIVATE)
 
@@ -232,6 +288,14 @@ object TelnyxPushReceiptStore {
     }
 
     private fun incomingIds(raw: String?): JSONArray {
+        return try {
+            if (raw.isNullOrBlank()) JSONArray() else JSONArray(raw)
+        } catch (e: Exception) {
+            JSONArray()
+        }
+    }
+
+    private fun startedCalls(raw: String?): JSONArray {
         return try {
             if (raw.isNullOrBlank()) JSONArray() else JSONArray(raw)
         } catch (e: Exception) {
