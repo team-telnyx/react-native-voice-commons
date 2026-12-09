@@ -84,22 +84,32 @@ export function newSdkInstanceId(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
 const V2_SDK_INSTANCE_KEY = '@telnyx_v2_sdk_instance_id';
 
-/** Stable per-install telemetry identity for Call Report V2. */
+/**
+ * Per-runtime telemetry identity for Call Report V2: minted once per JS
+ * runtime and never persisted. The KMP runtime sequences facts per process, so
+ * a per-install id would repeat the same (sdk_instance_id, sequence) pair
+ * across launches; like native Android/iOS and Flutter, every runtime mints a
+ * fresh UUID v4.
+ */
+let runtimeSdkInstanceId: string | null = null;
+let staleInstanceKeyRemoved = false;
+
 export async function loadOrCreateSdkInstanceId(): Promise<string> {
-  try {
-    const AsyncStorage = require('@react-native-async-storage/async-storage').default;
-    const stored = await AsyncStorage.getItem(V2_SDK_INSTANCE_KEY);
-    if (typeof stored === 'string' && UUID_RE.test(stored)) return stored;
-    const created = newSdkInstanceId();
-    await AsyncStorage.setItem(V2_SDK_INSTANCE_KEY, created);
-    return created;
-  } catch {
-    return newSdkInstanceId();
+  if (!runtimeSdkInstanceId) runtimeSdkInstanceId = newSdkInstanceId();
+  if (!staleInstanceKeyRemoved) {
+    staleInstanceKeyRemoved = true;
+    // The per-install key of earlier builds is stale: ids are never carried
+    // across launches. Removal is best effort and never blocks reporting.
+    try {
+      const AsyncStorage = require('@react-native-async-storage/async-storage').default;
+      await AsyncStorage.removeItem(V2_SDK_INSTANCE_KEY);
+    } catch {
+      // A missing AsyncStorage only leaves the stale key in place.
+    }
   }
+  return runtimeSdkInstanceId;
 }
 
 function callIdFromMetadata(metadata: Record<string, any> | null | undefined): string | undefined {
