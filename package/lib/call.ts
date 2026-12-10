@@ -1141,6 +1141,10 @@ export class Call extends EventEmitter<CallEvents> {
     // Store the custom headers we're sending with the invite
     this.inviteCustomHeaders = this.options.customHeaders || null;
 
+    // JS E1 parity: the outbound path is new -> requesting -> trying -> hangup ->
+    // destroy. `requesting` is emitted when the invite is about to be sent and
+    // `trying` on the CALL CREATED reply; the public call state stays untouched.
+    this.observeV2State('requesting');
     try {
       const msg = await this.connection.sendAndWait(
         createInviteMessage({
@@ -1156,6 +1160,7 @@ export class Call extends EventEmitter<CallEvents> {
         throw new Error(`[Call] Invalid invite ACK message received: ${JSON.stringify(msg)}`);
       }
       this.callId = msg.result.callID;
+      this.observeV2State('trying');
 
       if (this.isTrickleIceEnabled()) {
         this.peer.flushPendingLocalCandidates();
@@ -1164,6 +1169,17 @@ export class Call extends EventEmitter<CallEvents> {
       this.peer.clearPendingLocalCandidates();
       throw error;
     }
+  };
+
+  /**
+   * Emits one V2 `call_state` without changing the public call state. Used for
+   * the JS-parity dialing states (`requesting`, `trying`) that the RN public
+   * state machine has no member for.
+   */
+  private observeV2State = (state: import('./call-report-v2').V2CallState) => {
+    const observedAt = new Date().toISOString();
+    if (state !== 'hangup' && state !== 'destroy' && state !== 'purge') this.v2LastState = state;
+    this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state, timestamp: observedAt }]));
   };
 
   private isTrickleIceEnabled = () => Boolean(this.options.peerConnectionOptions?.useTrickleIce);
