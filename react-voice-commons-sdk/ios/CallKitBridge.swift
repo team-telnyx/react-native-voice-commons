@@ -83,10 +83,36 @@ import React
 
         override func startObserving() {
             hasListeners = true
+            replayBufferedEvents()
         }
 
         override func stopObserving() {
             hasListeners = false
+        }
+
+        // CallKit actions can be performed before the RN bridge finishes loading
+        // (killed-app push launch). Events emitted without listeners are lost
+        // otherwise; buffer them and replay on startObserving — the same pattern
+        // as RNVoipPushNotificationManager.sendEventWithNameWrapper.
+        private var bufferedEvents: [[String: Any]] = []
+
+        private func sendOrBufferEvent(withName name: String, body: [String: Any]) {
+            if hasListeners {
+                sendEvent(withName: name, body: body)
+            } else {
+                bufferedEvents.append(["name": name, "body": body])
+            }
+        }
+
+        private func replayBufferedEvents() {
+            let events = bufferedEvents
+            bufferedEvents.removeAll()
+            for event in events {
+                guard let name = event["name"] as? String, let body = event["body"] else {
+                    continue
+                }
+                sendEvent(withName: name, body: body)
+            }
         }
 
         // Helper to get the CallKit manager
@@ -97,37 +123,44 @@ import React
         // Direct event emission methods called by TelnyxVoiceAppDelegate
         @discardableResult
         public func emitCallEvent(_ eventName: String, callUUID: UUID, callData: [String: Any]?) -> Bool {
-            guard hasListeners else { return false }
-
             let eventData: [String: Any] = [
                 "callUUID": callUUID.uuidString,
                 "callData": callData ?? [:],
             ]
 
-            sendEvent(withName: eventName, body: eventData)
-            return true
+            if hasListeners {
+                sendEvent(withName: eventName, body: eventData)
+                return true
+            }
+
+            // Buffer for replay when JS subscribes. Returning false preserves the
+            // existing native persistence fallbacks (e.g. pending_callkit_answer).
+            bufferedEvents.append(["name": eventName, "body": eventData])
+            return false
         }
 
         @discardableResult
         public func emitHeldCallEvent(
             callUUID: UUID, isOnHold: Bool, callData: [String: Any]?
         ) -> Bool {
-            guard hasListeners else { return false }
-
             let eventData: [String: Any] = [
                 "callUUID": callUUID.uuidString,
                 "isOnHold": isOnHold,
                 "callData": callData ?? [:],
             ]
-            sendEvent(withName: "CallKitDidPerformHeldCallAction", body: eventData)
-            return true
+
+            if hasListeners {
+                sendEvent(withName: "CallKitDidPerformHeldCallAction", body: eventData)
+                return true
+            }
+
+            bufferedEvents.append(["name": "CallKitDidPerformHeldCallAction", "body": eventData])
+            return false
         }
 
         // Event emission method for audio session changes
         public func emitAudioSessionEvent(_ eventName: String, data: [String: Any]) {
-            guard hasListeners else { return }
-
-            sendEvent(withName: eventName, body: data)
+            sendOrBufferEvent(withName: eventName, body: data)
         }
 
         // MARK: - React Native Exported Methods

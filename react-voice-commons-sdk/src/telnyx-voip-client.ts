@@ -89,6 +89,7 @@ export class TelnyxVoipClient {
   private readonly _callStateController: CallStateController;
   private readonly _options: Required<TelnyxVoipClientOptions>;
   private readonly _pendingCallKitAnswers = new Map<string, PendingCallKitAnswer>();
+  private _pendingPushCallKitUUID: string | null = null;
   private readonly _callReportV2 = new CallReportV2Telemetry();
   private _callReportV2Instance: string | null = null;
   private _nativePushSubscriptions: EmitterSubscription[] = [];
@@ -222,6 +223,7 @@ export class TelnyxVoipClient {
         '🔧 TelnyxVoipClient: Client ready, initializing call state controller listeners'
       );
       this._flushPendingCallKitAnswers();
+      this._flushPendingPushCallKitUUID();
       this._callStateController.initializeClientListeners();
     });
 
@@ -807,6 +809,10 @@ export class TelnyxVoipClient {
   /**
    * Associate the next push-delivered INVITE with its app-facing CallKit UUID.
    * The underlying signaling call ID remains unchanged.
+   * On a cold start there is no TelnyxRTC client yet (SessionManager rebuilds it for
+   * every push), so the UUID is queued here and flushed into the fresh client at
+   * onClientReady — otherwise it is silently lost and the inbound Call never inherits
+   * the app-facing identity.
    * @internal
    */
   setPushNotificationCallKitUUID(callKitUUID: string | null): void {
@@ -816,7 +822,10 @@ export class TelnyxVoipClient {
       typeof (telnyxClient as any).setPushNotificationCallKitUUID === 'function'
     ) {
       (telnyxClient as any).setPushNotificationCallKitUUID(callKitUUID);
+      this._pendingPushCallKitUUID = callKitUUID;
+      return;
     }
+    this._pendingPushCallKitUUID = callKitUUID;
   }
 
   // ========== Lifecycle Methods ==========
@@ -843,6 +852,7 @@ export class TelnyxVoipClient {
         await this._sessionManager.dispose();
       } finally {
         this._pendingCallKitAnswers.clear();
+        this._pendingPushCallKitUUID = null;
         this._callStateController.dispose();
         for (const subscription of this._nativePushSubscriptions) {
           try {
@@ -886,6 +896,28 @@ export class TelnyxVoipClient {
           error,
         });
       }
+    }
+  }
+
+  /**
+   * Forward a CallKit UUID captured before the TelnyxRTC client existed (cold
+   * start) into the freshly created client. SessionManager invokes its ready
+   * callback before connect(), so the UUID is in place before the INVITE.
+   */
+  private _flushPendingPushCallKitUUID(): void {
+    const telnyxClient = this._sessionManager.telnyxClient;
+    if (
+      !telnyxClient ||
+      !this._pendingPushCallKitUUID ||
+      typeof (telnyxClient as any).setPushNotificationCallKitUUID !== 'function'
+    ) {
+      return;
+    }
+    try {
+      (telnyxClient as any).setPushNotificationCallKitUUID(this._pendingPushCallKitUUID);
+      this._pendingPushCallKitUUID = null;
+    } catch (error) {
+      console.error('TelnyxVoipClient: Failed to restore pending push CallKit UUID', error);
     }
   }
 
