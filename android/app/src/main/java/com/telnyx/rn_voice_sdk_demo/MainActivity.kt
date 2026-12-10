@@ -20,7 +20,9 @@ class MainActivity : TelnyxMainActivity() {
     // @generated begin expo-splashscreen - expo prebuild (DO NOT MODIFY) sync-f3ff59a738c56c9a6119210cb55f0b613eb8b6af
     SplashScreenManager.registerOnActivity(this)
     // @generated end expo-splashscreen
-    super.onCreate(savedInstanceState)
+    // react-native-screens: state restoration into a fresh process crashes ScreenStackFragment (Fragment$InstantiationException)
+    // during killed-app push cold starts; the library requires passing null here.
+    super.onCreate(null)
   }
 
   /**
