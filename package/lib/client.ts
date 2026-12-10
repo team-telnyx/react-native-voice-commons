@@ -1982,10 +1982,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       return;
     }
     log.warn(`[TelnyxRTC] Recovery fallback exhausted for call ${callId}`);
-    call.setDropped();
     if (this.calls.get(callId) === call) {
       this.removeCall(callId);
     }
+    call.endForReconnectionTimeout();
     this.emit('telnyx.client.error', new Error(`Recovery reattach failed for call ${callId}`));
   }
 
@@ -2121,10 +2121,13 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         log.error('[TelnyxRTC] Reconnection timeout reached');
         this.reconnecting = false;
 
-        // Update all non-ended calls state to indicate timeout
-        // Use Array.from to avoid mutation during iteration
+        // Calls still reconnecting now end (JS/Android parity: the recovery
+        // give-up is network_lost RECOVERY_ON_TIMER_EXPIRE/102), and calls that
+        // never saw a reattach during the window end the same way.
         for (const call of Array.from(this.calls.values())) {
-          if (call.state !== 'ended' && call.state !== 'dropped') {
+          if (call.state === 'dropped') {
+            call.endForReconnectionTimeout();
+          } else if (call.state !== 'ended') {
             log.debug(`[TelnyxRTC] Call ${call.callId} failed due to reconnection timeout`);
             call.setDropped();
           }

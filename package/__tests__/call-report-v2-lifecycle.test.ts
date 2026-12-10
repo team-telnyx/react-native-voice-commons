@@ -271,7 +271,7 @@ test('terminals carry the JS-vocabulary initiator and the raw cause evidence', a
   await flush();
   await flush();
   expect(facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
-    initiator: 'app:hangup',
+    initiator: 'app:call.hangup',
     cause: 'USER_BUSY',
     cause_code: 17,
   });
@@ -290,7 +290,7 @@ test('terminals carry the JS-vocabulary initiator and the raw cause evidence', a
   await flush();
   await flush();
   expect(remote.facts.find((f) => f.kind === 'callEndedWithCause')).toMatchObject({
-    initiator: 'remote:bye',
+    initiator: 'remote:telnyx_rtc.bye',
     cause: 'NORMAL_CLEARING',
     cause_code: 16,
     sip_code: 200,
@@ -324,7 +324,7 @@ test('terminal fact carries remote BYE evidence and classifies busy versus norma
     cause_code: 17,
     sip_code: 486,
     sip_reason: 'Busy Here',
-    initiator: 'remote:bye',
+    initiator: 'remote:telnyx_rtc.bye',
   });
 
   const normal = buildCall(jest.fn().mockResolvedValue(new Map()));

@@ -324,6 +324,9 @@ export class Call extends EventEmitter<CallEvents> {
   private v2RemoteCandidateLine?: string;
   private readonly v2QualityMonitor: QualityWarningMonitor | null;
   private v2QualitySampleCounter = 0;
+  private v2TerminalInitiator?: string;
+  private v2TerminalRecovering = false;
+  private v2TerminalFlush?: Promise<void>;
   private callReportCollector: CallReportCollector | null = null;
   private callReportConfig: CallReportConfig;
   private callReportPostingStarted = false;
@@ -1238,7 +1241,12 @@ export class Call extends EventEmitter<CallEvents> {
       : state === 'dropped' ? 'recovering' : state === 'ended' ? 'hangup' : state;
     if (state !== 'ended') this.v2LastState = mapped;
     if (state === 'active') { this.v2Answered = true; this.startV2Stats(); }
-    this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state: mapped, timestamp: observedAt }]));
+    // A recovery give-up keeps the report in `recovering` (JS: hangup({isRecovering})
+    // ends from State.Recovering with no Hangup call_state), so the terminal
+    // `hangup` call_state is emitted only for the other terminal paths.
+    if (state !== 'ended' || !this.v2TerminalRecovering) {
+      this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state: mapped, timestamp: observedAt }]));
+    }
     const prevState = this.state;
     this.state = state;
 
@@ -1293,6 +1301,29 @@ export class Call extends EventEmitter<CallEvents> {
   public setDropped = () => {
     log.debug('[Call] Setting state to dropped due to network loss');
     this.setState('dropped');
+  };
+
+  /**
+   * @internal
+   * Ends a call whose reconnection has given up (the client reconnection
+   * timeout, or the reattach fallback exhausting). JS/Android parity: the
+   * recovering state is not terminal on its own, and the give-up terminal is
+   * `network_lost` with Q.850 102 (RECOVERY_ON_TIMER_EXPIRE) and
+   * `sdk:reconnection-timeout`. No BYE is sent — the session is already lost.
+   */
+  public endForReconnectionTimeout = (): void => {
+    if (this.state === 'ended') {
+      return;
+    }
+    log.debug(`[Call] Ending call ${this.callId}: reconnection gave up`);
+    this.v2Cause = 'RECOVERY_ON_TIMER_EXPIRE';
+    this.v2CauseCode = 102;
+    this.v2TerminalInitiator = 'sdk:reconnection-timeout';
+    this.v2TerminalRecovering = true;
+    this.stopDebugStats();
+    this.stopQualityMetrics();
+    this.closePeerAfterCallReport('done');
+    this.setState('ended');
   };
 
   /**
@@ -2010,32 +2041,46 @@ export class Call extends EventEmitter<CallEvents> {
     const v2 = (endingPeer ? this.sampleV2(endingPeer, true) : Promise.resolve()).then(() => {
       // 0.2.7 bridge fact: the raw BYE/hangup cause evidence travels with the
       // classified reason, and `initiator` carries the JS-vocabulary hangup
-      // initiator (RN terminals are always app:hangup or remote:bye — there is
-      // no sdk-error terminal in this SDK; dropped calls are tracked for
-      // reattach instead of ending).
-      this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callEndedWithCause', call_handle: callHandle,
-        reason: v2EndReason({
-          initiator: this.v2LocalEnd ? 'app:hangup' : 'remote:bye',
-          execute: true,
-          answered: this.v2Answered,
-          direction: this.direction,
-          cause: this.v2Cause,
-          sipCode: this.v2SipCode,
-        }),
-        last_state: this.v2LastState,
-        answered: this.v2Answered, duration_ms: durationMs,
-        ...(this.v2Cause != null && { cause: this.v2Cause }),
-        ...(this.v2CauseCode != null && { cause_code: this.v2CauseCode }),
-        ...(this.v2SipCode != null && { sip_code: this.v2SipCode }),
-        ...(this.v2SipReason != null && { sip_reason: this.v2SipReason }),
-        initiator: this.v2LocalEnd ? 'app:hangup' : 'remote:bye',
-        timestamp }]), true);
+      // initiator (app:call.hangup for local ends, remote:telnyx_rtc.bye for the
+      // server BYE, sdk:* for SDK-initiated terminals; dropped calls are tracked
+      // for reattach instead of ending). JS also emits the `destroy` call_state
+      // before call_ended (setState(Destroy) -> _finalize), and a recovery
+      // give-up is classified through `recovering` -> network_lost.
+      const initiator = this.v2TerminalInitiator ?? (this.v2LocalEnd ? 'app:call.hangup' : 'remote:telnyx_rtc.bye');
+      this.queueV2(async (owner, callHandle) => {
+        // JS emits the `destroy` call_state before call_ended (setState(Destroy) ->
+        // _finalize) except on a recovery give-up, where the call stays `recovering`
+        // with no hangup/destroy state between the drop and call_ended.
+        const terminalBatch = [
+          ...(this.v2TerminalRecovering ? [] : [{ kind: 'callState' as const, callHandle, state: 'destroy' as const, timestamp }]),
+          { kind: 'callEndedWithCause' as const, call_handle: callHandle,
+          reason: v2EndReason({
+            initiator,
+            execute: true,
+            recovering: this.v2TerminalRecovering,
+            answered: this.v2Answered,
+            direction: this.direction,
+            cause: this.v2Cause,
+            sipCode: this.v2SipCode,
+          }),
+          last_state: this.v2LastState,
+          answered: this.v2Answered, duration_ms: durationMs,
+          ...(this.v2Cause != null && { cause: this.v2Cause }),
+          ...(this.v2CauseCode != null && { cause_code: this.v2CauseCode }),
+          ...(this.v2SipCode != null && { sip_code: this.v2SipCode }),
+          ...(this.v2SipReason != null && { sip_reason: this.v2SipReason }),
+          initiator,
+          timestamp },
+        ];
+        await owner.submit(terminalBatch);
+      }, true);
       return this.v2Chain;
     });
     let bridgeDeadline: ReturnType<typeof setTimeout>;
     const boundedV2 = Promise.race([v2, new Promise<void>((resolve) => {
       bridgeDeadline = setTimeout(() => { log.warn('[CallReportV2] Final observation deadline exceeded'); void this.connection.callReportV2?.shutdown?.().catch(() => {}); resolve(); }, 2000);
     })]).finally(() => clearTimeout(bridgeDeadline!));
+    this.v2TerminalFlush = boundedV2;
     void Promise.allSettled([v1, boundedV2]).finally(() => endingPeer?.close());
   }
 
