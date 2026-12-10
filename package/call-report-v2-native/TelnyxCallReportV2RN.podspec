@@ -38,8 +38,8 @@ Pod::Spec.new do |s|
     end
     s.vendored_frameworks = relative
   else
-    # Published shared module 0.2.8 is the default V2 source.
-    s.dependency 'TelnyxSharedModule', '0.2.8'
+    # Published shared module 0.2.10 is the default V2 source.
+    s.dependency 'TelnyxSharedModule', '0.2.10'
   end
   s.dependency 'NitroModules', '= 0.16.0'
   if respond_to?(:install_modules_dependencies, true)

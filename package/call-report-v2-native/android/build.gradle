@@ -52,8 +52,8 @@ dependencies {
   implementation "com.facebook.react:react-android"
   implementation "com.facebook.fbjni:fbjni:0.7.0"
   implementation project(":react-native-nitro-modules")
-  implementation "com.github.team-telnyx.telnyx-shared-module:observability-api:0.2.8"
-  implementation "com.github.team-telnyx.telnyx-shared-module:observability-contract:0.2.8"
+  implementation "com.github.team-telnyx.telnyx-shared-module:observability-api:0.2.10"
+  implementation "com.github.team-telnyx.telnyx-shared-module:observability-contract:0.2.10"
   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4"
   implementation "org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3"
 }
