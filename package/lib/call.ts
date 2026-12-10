@@ -54,9 +54,27 @@ type CallEvents = {
 export const V2_SDK_ERROR_CODES = {
   SDP_CREATE_ANSWER_FAILED: '40002',
   SDP_SET_REMOTE_DESCRIPTION_FAILED: '40004',
+  MEDIA_MICROPHONE_PERMISSION_DENIED: '42001',
+  MEDIA_DEVICE_NOT_FOUND: '42002',
   MEDIA_GET_USER_MEDIA_FAILED: '42003',
   ICE_RESTART_FAILED: '47001',
 } as const;
+
+/**
+ * JS-parity getUserMedia classification (js-errors registry): the permission
+ * denial is 42001, a missing/overconstrained device is 42002, and every other
+ * getUserMedia failure keeps 42003.
+ */
+function classifyGetUserMediaError(error: unknown): { code: string; name: string } {
+  const errorName = error instanceof Error ? (error as { name?: string }).name : undefined;
+  if (errorName === 'NotAllowedError' || errorName === 'SecurityError' || errorName === 'PermissionDeniedError') {
+    return { code: V2_SDK_ERROR_CODES.MEDIA_MICROPHONE_PERMISSION_DENIED, name: 'MEDIA_MICROPHONE_PERMISSION_DENIED' };
+  }
+  if (errorName === 'NotFoundError' || errorName === 'DevicesNotFoundError' || errorName === 'OverconstrainedError') {
+    return { code: V2_SDK_ERROR_CODES.MEDIA_DEVICE_NOT_FOUND, name: 'MEDIA_DEVICE_NOT_FOUND' };
+  }
+  return { code: V2_SDK_ERROR_CODES.MEDIA_GET_USER_MEDIA_FAILED, name: 'MEDIA_GET_USER_MEDIA_FAILED' };
+}
 
 const GET_USER_MEDIA_ERROR_NAMES = new Set([
   'NotAllowedError',
@@ -67,6 +85,9 @@ const GET_USER_MEDIA_ERROR_NAMES = new Set([
   'SecurityError',
   'DOMException',
 ]);
+
+const isGetUserMediaError = (error: unknown): boolean =>
+  error instanceof Error && GET_USER_MEDIA_ERROR_NAMES.has((error as any).name);
 
 /**
  * Possible states a call can be in.
@@ -687,8 +708,8 @@ export class Call extends EventEmitter<CallEvents> {
     try {
       attachedPeer = await this.peer.attachLocalStream({ audio: true, video: false });
     } catch (error) {
-      if (error instanceof Error && GET_USER_MEDIA_ERROR_NAMES.has((error as any).name)) {
-        this.observeV2CodedError(V2_SDK_ERROR_CODES.MEDIA_GET_USER_MEDIA_FAILED, 'MEDIA_GET_USER_MEDIA_FAILED', error);
+      if (isGetUserMediaError(error)) {
+        this.observeV2MediaFailure(error);
       }
       throw error;
     }
@@ -752,8 +773,8 @@ export class Call extends EventEmitter<CallEvents> {
       try {
         attachedPeer = await this.peer.attachLocalStream({ audio: true, video: false });
       } catch (error) {
-        if (error instanceof Error && GET_USER_MEDIA_ERROR_NAMES.has((error as any).name)) {
-          this.observeV2CodedError(V2_SDK_ERROR_CODES.MEDIA_GET_USER_MEDIA_FAILED, 'MEDIA_GET_USER_MEDIA_FAILED', error);
+        if (isGetUserMediaError(error)) {
+          this.observeV2MediaFailure(error);
         }
         throw error;
       }
@@ -1128,7 +1149,14 @@ export class Call extends EventEmitter<CallEvents> {
     };
   }
   public invite = async () => {
-    this.peer = await Peer.createOffer(this.options);
+    try {
+      this.peer = await Peer.createOffer(this.options);
+    } catch (error) {
+      if (isGetUserMediaError(error)) {
+        this.observeV2MediaFailure(error);
+      }
+      throw error;
+    }
     this.noteV2PeerCreated();
     this.setupTrickleIceCallbacks();
     this.wireIceRecovery();
@@ -1886,6 +1914,28 @@ export class Call extends EventEmitter<CallEvents> {
       code,
       isFatal,
     }));
+  }
+
+  /**
+   * JS-parity media failure handling (E5): the failure is recorded on this
+   * call's V2 report with the JS-vocabulary code (42001 for a permission
+   * denial, 42002 for a missing device, 42003 otherwise) and the call ends
+   * cleanly with end_reason `failed` (JS `_onMediaError` ->
+   * `hangup({ initiator: 'sdk:media-error' }, false)`). The rejection the
+   * caller already receives is unchanged and the failure is not pushed to any
+   * app-facing error event, mirroring the Android E5 lesson.
+   */
+  private observeV2MediaFailure(error: unknown): void {
+    const classified = classifyGetUserMediaError(error);
+    this.observeV2CodedError(classified.code, classified.name, error, true);
+    if (this.state === 'ended') return;
+    this.v2Cause = this.state === 'new' || this.state === 'ringing' || this.state === 'connecting' ? 'USER_BUSY' : 'NORMAL_CLEARING';
+    this.v2CauseCode = this.v2Cause === 'USER_BUSY' ? 17 : 16;
+    this.v2TerminalInitiator = 'sdk:media-error';
+    this.stopDebugStats();
+    this.stopQualityMetrics();
+    this.closePeerAfterCallReport('done');
+    this.setState('ended');
   }
 
   /**
