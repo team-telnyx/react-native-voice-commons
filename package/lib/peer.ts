@@ -1,3 +1,4 @@
+import { v2PeerConfiguration } from './call-report-v2-media';
 import { V2TimingMarks } from './v2-host-events';
 import log from 'loglevel';
 import {
@@ -44,6 +45,11 @@ export class Peer {
 
   public mediaConstraints: MediaConstraints;
   private instance: RTCPeerConnection | null;
+  private v2Configuration?: ReturnType<typeof v2PeerConfiguration>;
+
+  public get v2MediaConfiguration() {
+    return this.v2Configuration;
+  }
   private options: CallOptions;
   private iceGatheringComplete: DeferredPromise<boolean> | null;
   private reporter: WebRTCReporter | null = null;
@@ -229,13 +235,15 @@ export class Peer {
     log.debug('[Peer] Creating peer connection');
 
     this.iceGatheringComplete = createDeferredPromise(1000);
-    const instance = new RTCPeerConnection({
+    const configuration: NonNullable<ConstructorParameters<typeof RTCPeerConnection>[0]> = {
       bundlePolicy: this.options.peerConnectionOptions?.bundlePolicy || 'max-compat',
       iceServers: this.getIceServers(),
       iceTransportPolicy: this.options.peerConnectionOptions?.iceTransportPolicy || 'all',
       rtcpMuxPolicy: this.options.peerConnectionOptions?.rtcpMuxPolicy || 'require',
       iceCandidatePoolSize: this.options.peerConnectionOptions?.prefetchIceCandidates ? 10 : 0,
-    });
+    };
+    this.v2Configuration = v2PeerConfiguration(configuration);
+    const instance = new RTCPeerConnection(configuration);
 
     this.instance = instance;
     this.v2Marks.mark('new-peer');

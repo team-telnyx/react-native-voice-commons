@@ -1,3 +1,4 @@
+import { v2PeerConfiguration } from '../lib/call-report-v2-media';
 import { Call } from '../lib/call';
 import { V2MediaTracker, type V2Fact } from '../lib/call-report-v2';
 
@@ -261,6 +262,84 @@ describe('call media and ICE observations', () => {
     expect(await sample()).toEqual([expect.objectContaining({ pair_changes: 2 })]);
     (call as any).noteV2PeerCreated();
     expect(await sample()).toEqual([expect.objectContaining({ pair_changes: 3 })]);
+  });
+
+  test('peer snapshots report transport and connection state, transitions, and configuration', async () => {
+    const stats = audioStats();
+    const transport = stats.get('tr-1') as Record<string, unknown>;
+    Object.assign(transport, {
+      iceState: 'checking', dtlsState: 'connecting', tlsVersion: 'FEFD',
+      srtpCipher: 'AES_CM_128_HMAC_SHA1_80', dtlsCipher: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
+      dtlsRole: 'server', iceRole: 'controlling', localCertificateId: 'local-cert',
+      remoteCertificateId: 'remote-cert',
+    });
+    stats.set('local-cert', { id: 'local-cert', type: 'certificate', fingerprintAlgorithm: 'sha-256' });
+    stats.set('remote-cert', { id: 'remote-cert', type: 'certificate', fingerprintAlgorithm: 'sha-384' });
+    const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
+    const pc = {
+      ...peer.getPeerConnection(),
+      connectionState: 'connecting', iceConnectionState: 'new',
+      signalingState: 'stable', iceGatheringState: 'gathering',
+    };
+    peer.getPeerConnection = () => pc;
+    peer.v2MediaConfiguration = v2PeerConfiguration({
+      bundlePolicy: 'max-compat', iceCandidatePoolSize: 0, iceTransportPolicy: 'all',
+      rtcpMuxPolicy: 'require', sdpSemantics: 'unified-plan',
+      iceServers: [
+        { urls: 'stun:stun.example.test' },
+        { urls: ['turn:embedded:secret@turn.example.test', 'turns:turn.example.test'], credential: 'secret' },
+      ],
+    });
+    (call as any).options.localStream = sendingStream(true);
+
+    const sample = async () => {
+      owner.reportMediaSnapshot.mockClear();
+      await (call as any).sampleV2(peer);
+      await flush();
+      return owner.reportMediaSnapshot.mock.calls.map(([fact]) => fact.payload);
+    };
+    const configuration = {
+      changed: [],
+      extra: {
+        changed: ['configuration'],
+        peer_configuration: {
+          bundle_policy: 'max-compat', ice_candidate_pool_size: 0, ice_transport_policy: 'all',
+          rtcp_mux_policy: 'require', sdp_semantics: 'unified-plan', ice_server_count: 3,
+          ice_servers: [
+            { url: 'stun:stun.example.test', has_credential: false },
+            { url: 'turn:turn.example.test', has_credential: true },
+            { url: 'turns:turn.example.test', has_credential: true },
+          ],
+        },
+      },
+    };
+    const first = await sample();
+    expect(first[0]).toEqual({ changed: ['initial'], sending: true });
+    expect(first[1]).toEqual(configuration);
+    expect(first[4]).toEqual({
+      changed: ['ice_state', 'dtls_state'], ice_state: 'checking', dtls_state: 'connecting',
+      peer_connection_state: 'connecting', dtls_version: 'FEFD', srtp_cipher: 'AES_CM_128_HMAC_SHA1_80',
+      extra: {
+        dtls_cipher: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256', dtls_role: 'server', ice_role: 'controlling',
+        signaling_state: 'stable', ice_gathering_state: 'gathering',
+        local_certificate_algorithm: 'sha-256', remote_certificate_algorithm: 'sha-384',
+      },
+    });
+    delete transport.iceState;
+    transport.dtlsState = 'connected';
+    pc.iceConnectionState = pc.connectionState = 'connected';
+    expect(await sample()).toEqual([expect.objectContaining({
+      changed: ['ice_state', 'dtls_state'], ice_state: 'connected', dtls_state: 'connected',
+      peer_connection_state: 'connected', previous_ice_state: 'checking',
+      previous_dtls_state: 'connecting', previous_peer_connection_state: 'connecting',
+    })]);
+    pc.iceGatheringState = 'complete';
+    expect(await sample()).toEqual([expect.objectContaining({
+      changed: [], extra: expect.objectContaining({ changed: ['peer_state'], ice_gathering_state: 'complete' }),
+    })]);
+    expect(await sample()).toEqual([]);
+    (call as any).noteV2PeerCreated();
+    expect((await sample())[1]).toEqual(configuration);
   });
 
   test('unchanged intervals emit only the stats fact', async () => {

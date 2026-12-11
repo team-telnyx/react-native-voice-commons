@@ -1,4 +1,4 @@
-import { v2AudioTransceiver, v2CodecDetails, v2Defined } from './call-report-v2-media';
+import { v2AudioTransceiver, v2CodecDetails, v2Defined, v2PeerState } from './call-report-v2-media';
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
 import { V2TimingMarks, v2CallTimingsPayload, v2IceServerInfos, type V2JsonObject, type V2TimingMark } from './v2-host-events';
@@ -1968,7 +1968,9 @@ export class Call extends EventEmitter<CallEvents> {
   private emitV2InitialMediaSnapshot(): void {
     // Rule 2: the call's first media snapshot must carry `sending` when it is
     // measurable, so the initial record is emitted when the sampling loop arms.
-    for (const payload of this.v2MediaTracker.next({ sending: this.v2SendingState() })) {
+    for (const payload of this.v2MediaTracker.next({
+      sending: this.v2SendingState(), configuration: this.peer?.v2MediaConfiguration,
+    })) {
       this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
     }
   }
@@ -2025,10 +2027,10 @@ export class Call extends EventEmitter<CallEvents> {
       const codecIn = this.v2CodecObjectFor(inRow?.codecId, rows);
       const codecOut = this.v2CodecObjectFor(outRow?.codecId, rows);
       const codecDetails = v2CodecDetails(v2AudioTransceiver(pc), inRow, outRow);
-      const dtlsState = this.v2DtlsState(transport);
       const snapshots = this.v2MediaTracker.next({
         sending: this.v2SendingState(),
-        peerState: dtlsState == null ? undefined : { dtls_state: dtlsState },
+        peerState: v2PeerState(pc, transport, rows),
+        configuration: peer.v2MediaConfiguration,
         codec: codecIn || codecOut || codecDetails.target_bitrate_bps != null
           ? { ...v2Defined({ codec_in: codecIn, codec_out: codecOut }), ...codecDetails }
           : undefined,
@@ -2259,14 +2261,6 @@ export class Call extends EventEmitter<CallEvents> {
     const tracks = (stream.getTracks() as any[]).filter((track) => track?.kind === 'audio');
     if (tracks.length === 0) return null;
     return tracks[0].enabled !== false;
-  }
-
-  private v2DtlsState(transport: any): string | null {
-    const raw = transport?.dtlsState ?? transport?.dtls_state;
-    return typeof raw === 'string' &&
-      ['new', 'connecting', 'connected', 'closed', 'failed'].includes(raw)
-      ? raw
-      : null;
   }
 
   private v2StatsReportFor(rows: any[], reportId: unknown): any | null {

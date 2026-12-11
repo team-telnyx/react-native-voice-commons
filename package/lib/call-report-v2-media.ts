@@ -54,3 +54,64 @@ export function v2CodecDetails(transceiver: any, inbound: any, outbound: any) {
     extra: Object.keys(extra).length ? extra : undefined,
   });
 }
+
+const iceStates = ['new', 'checking', 'connected', 'completed', 'disconnected', 'failed', 'closed'];
+const dtlsStates = ['new', 'connecting', 'connected', 'closed', 'failed'];
+const connectionStates = [...dtlsStates, 'disconnected'];
+
+function v2String(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+export function v2PeerState(pc: any, transport: any, rows: any[]) {
+  const validState = (value: unknown, states: string[]) =>
+    typeof value === 'string' && states.includes(value) ? value : undefined;
+  const certificateAlgorithm = (id: unknown) => typeof id === 'string'
+    ? v2String(rows.find((row) => row.type === 'certificate' && row.id === id)?.fingerprintAlgorithm)
+    : undefined;
+  const extra = v2Defined({
+    dtls_cipher: v2String(transport?.dtlsCipher),
+    dtls_role: v2String(transport?.dtlsRole),
+    ice_role: v2String(transport?.iceRole),
+    ice_gathering_state: v2Read(() => v2String(pc.iceGatheringState)),
+    signaling_state: v2Read(() => v2String(pc.signalingState)),
+    local_certificate_algorithm: certificateAlgorithm(transport?.localCertificateId),
+    remote_certificate_algorithm: certificateAlgorithm(transport?.remoteCertificateId),
+  });
+  const fields = v2Defined({
+    ice_state: validState(transport?.iceState, iceStates) ??
+      v2Read(() => validState(pc.iceConnectionState, iceStates)),
+    dtls_state: validState(transport?.dtlsState ?? transport?.dtls_state, dtlsStates),
+    dtls_version: v2String(transport?.tlsVersion),
+    srtp_cipher: v2String(transport?.srtpCipher),
+    peer_connection_state: v2Read(() => validState(pc.connectionState, connectionStates)),
+    extra: Object.keys(extra).length ? extra : undefined,
+  });
+  return Object.keys(fields).length ? fields : undefined;
+}
+
+export function v2PeerConfiguration(config: {
+  bundlePolicy?: string;
+  iceCandidatePoolSize?: number;
+  iceServers?: ReadonlyArray<{ urls: string | string[]; credential?: unknown }>;
+  iceTransportPolicy?: string;
+  rtcpMuxPolicy?: string;
+  sdpSemantics?: string;
+}) {
+  const servers = config.iceServers?.flatMap((server) =>
+    [server.urls].flat().filter((url): url is string => typeof url === 'string' && url.length > 0)
+      .map((url) => ({
+        url: url.replace(/^((?:stuns?|turns?):(?:\/\/)?)\S*?@/i, '$1'),
+        has_credential: server.credential != null && server.credential !== '',
+      }))
+  );
+  return v2Defined({
+    bundle_policy: config.bundlePolicy,
+    ice_candidate_pool_size: config.iceCandidatePoolSize,
+    ice_server_count: servers?.length,
+    ice_servers: servers,
+    ice_transport_policy: config.iceTransportPolicy,
+    rtcp_mux_policy: config.rtcpMuxPolicy,
+    sdp_semantics: config.sdpSemantics,
+  });
+}

@@ -109,6 +109,7 @@ export class V2MediaTracker {
     codec?: MediaFields;
     candidatePair?: MediaFields;
     peerState?: MediaFields;
+    configuration?: MediaFields;
   }): MediaFields[] {
     const snapshots: MediaFields[] = [];
     const audio = input.sending == null ? undefined : { sending: input.sending };
@@ -118,17 +119,39 @@ export class V2MediaTracker {
       this.previous.set('sending', audio);
       snapshots.push({ changed: ['initial'], ...audio });
     }
+    if (input.configuration && !this.previous.has('configuration')) {
+      this.previous.set('configuration', input.configuration);
+      snapshots.push({ changed: [], extra: { changed: ['configuration'], peer_configuration: input.configuration } });
+    }
     for (const [group, fields] of [
       ['codec', input.codec],
       ['candidate_pair', input.candidatePair],
-      ['dtls_state', input.peerState],
+      ['peer_state', input.peerState],
       ['sending', audio],
     ] as const) {
-      if (!fields || stableJson(fields) === stableJson(this.previous.get(group))) continue;
+      const previous = this.previous.get(group);
+      if (!fields || stableJson(fields) === stableJson(previous)) continue;
       this.previous.set(group, fields);
-      snapshots.push({ changed: [group], ...fields });
+      snapshots.push(group === 'peer_state'
+        ? this.peerSnapshot(fields, previous)
+        : { changed: [group], ...fields });
     }
     return snapshots;
+  }
+
+  private peerSnapshot(fields: MediaFields, previous?: MediaFields): MediaFields {
+    const changed: string[] = [];
+    const previousStates: MediaFields = {};
+    for (const key of ['ice_state', 'dtls_state', 'peer_connection_state']) {
+      if (fields[key] == null || fields[key] === previous?.[key]) continue;
+      if (key !== 'peer_connection_state') changed.push(key);
+      if (previous?.[key] != null) previousStates['previous_' + key] = previous[key];
+    }
+    if (changed.length === 0) {
+      // The bridge uses this marker for peer snapshots without an ICE or DTLS transition.
+      return { changed, ...fields, ...previousStates, extra: { ...fields.extra as MediaFields, changed: ['peer_state'] } };
+    }
+    return { changed, ...fields, ...previousStates };
   }
 
   reset(): void {
@@ -926,7 +949,13 @@ function v2MediaSnapshotFact(input: V2MediaSnapshotInput): V2Fact {
   if (!isPlainObject(input.payload)) throw new Error('media_snapshot payload must be an object');
   if (Object.keys(input.payload).length === 0) throw new Error('media_snapshot payload is empty');
   const changed = input.payload['changed'];
-  if (!Array.isArray(changed) || changed.length === 0) throw new Error('media_snapshot.changed must be a non-empty list');
+  const extra = input.payload['extra'];
+  const marker = isPlainObject(extra) && Array.isArray(extra.changed) && extra.changed.length === 1
+    ? extra.changed[0]
+    : undefined;
+  if (!Array.isArray(changed) || (changed.length === 0 && marker !== 'configuration' && marker !== 'peer_state')) {
+    throw new Error('media_snapshot.changed must be a non-empty list unless extra identifies the peer group');
+  }
   const json = JSON.stringify(input.payload);
   if (v2Utf8Bytes(json) > 16 * 1024) throw new Error('media_snapshot payload exceeds 16 KiB');
   return v2WireFact({
