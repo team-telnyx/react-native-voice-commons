@@ -77,12 +77,26 @@ export const V2_SESSION_ERRORS = {
 export type V2SessionErrorCode = keyof typeof V2_SESSION_ERRORS;
 
 /**
+ * getUserMedia rejections are not always `Error`s: react-native-webrtc rejects
+ * with its own MediaStreamError, a plain `{ name, message, constraintName }`
+ * class (W3C MediaStreamError shape). Read name/message from any such object.
+ */
+function mediaErrorFields(error: unknown): { name?: string; message?: string } {
+  if (typeof error !== 'object' || error === null) return {};
+  const { name, message } = error as { name?: unknown; message?: unknown };
+  return {
+    ...(typeof name === 'string' && name ? { name } : {}),
+    ...(typeof message === 'string' ? { message } : {}),
+  };
+}
+
+/**
  * JS-parity getUserMedia classification (js-errors registry): the permission
  * denial is 42001, a missing/overconstrained device is 42002, and every other
  * getUserMedia failure keeps 42003.
  */
 function classifyGetUserMediaError(error: unknown): { code: string; name: string } {
-  const errorName = error instanceof Error ? (error as { name?: string }).name : undefined;
+  const errorName = mediaErrorFields(error).name;
   if (errorName === 'NotAllowedError' || errorName === 'SecurityError' || errorName === 'PermissionDeniedError') {
     return { code: V2_SDK_ERROR_CODES.MEDIA_MICROPHONE_PERMISSION_DENIED, name: 'MEDIA_MICROPHONE_PERMISSION_DENIED' };
   }
@@ -103,7 +117,7 @@ const GET_USER_MEDIA_ERROR_NAMES = new Set([
 ]);
 
 const isGetUserMediaError = (error: unknown): boolean =>
-  error instanceof Error && GET_USER_MEDIA_ERROR_NAMES.has((error as any).name);
+  GET_USER_MEDIA_ERROR_NAMES.has(mediaErrorFields(error).name ?? '');
 
 /**
  * Possible states a call can be in.
@@ -2012,8 +2026,9 @@ export class Call extends EventEmitter<CallEvents> {
       return;
     }
     const classified = classifyGetUserMediaError(error);
-    const name = error instanceof Error && error.name ? error.name : classified.name;
-    const message = error instanceof Error ? error.message : String(error);
+    const fields = mediaErrorFields(error);
+    const name = fields.name ?? classified.name;
+    const message = fields.message ?? String(error);
     this.queueV2(async (owner, callHandle) => owner.reportMediaPermission({
       callHandle, kind: 'microphone', granted: false, timestamp,
       error: { name, message: message || classified.name, code: classified.code },
@@ -2047,7 +2062,7 @@ export class Call extends EventEmitter<CallEvents> {
   /** One coded SDK error, attributed to this call. SDK-wide errors have no call lease and stay absent. */
   private observeV2CodedError(code: string, name: string, error: unknown, isFatal = false): void {
     if (this.v2Finished) return;
-    const message = error instanceof Error ? error.message : String(error);
+    const message = mediaErrorFields(error).message ?? String(error);
     this.queueV2(async (owner, callHandle) => owner.reportError({
       callHandle,
       ...(name ? { name } : {}),

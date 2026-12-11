@@ -95,6 +95,48 @@ describe('E5: a microphone permission denial is coded and ends the call cleanly'
     expect(states).toEqual(['ringing', 'requesting', 'hangup', 'destroy']);
   });
 
+  test('react-native-webrtc denial (MediaStreamError, not an Error) records 42001 and ends the call', async () => {
+    // react-native-webrtc's getUserMedia rejects with this plain class on a denied
+    // RECORD_AUDIO prompt (src/getUserMedia.ts, name 'SecurityError').
+    class MediaStreamError {
+      name = 'SecurityError';
+      message = 'Permission denied.';
+      constraintName = undefined;
+    }
+    const { call, facts, peer, owner } = buildCall('ringing');
+    const reportMediaPermission = jest.fn().mockResolvedValue(undefined);
+    (owner as any).reportMediaPermission = reportMediaPermission;
+    peer.attachLocalStream.mockRejectedValue(new MediaStreamError());
+
+    await expect(call.answer()).rejects.toBeInstanceOf(MediaStreamError);
+    await flush();
+    await flush();
+
+    expect(call.state).toBe('ended');
+    expect(reportMediaPermission).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'microphone',
+        granted: false,
+        error: {
+          name: 'SecurityError',
+          message: 'Permission denied.',
+          code: V2_SDK_ERROR_CODES.MEDIA_MICROPHONE_PERMISSION_DENIED,
+        },
+      })
+    );
+    const errors = facts.filter((fact) => fact.kind === 'error') as any[];
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({
+      code: V2_SDK_ERROR_CODES.MEDIA_MICROPHONE_PERMISSION_DENIED,
+      message: 'Permission denied.',
+      is_fatal: true,
+    });
+    expect(facts.find((fact) => fact.kind === 'callEndedWithCause')).toMatchObject({
+      reason: 'failed',
+      initiator: 'sdk:media-error',
+    });
+  });
+
   test('a missing device records 42002, an unknown getUserMedia failure keeps 42003', async () => {
     const { call, facts, peer } = buildCall('ringing');
     peer.attachLocalStream.mockRejectedValue(
