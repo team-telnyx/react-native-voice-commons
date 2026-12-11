@@ -20,6 +20,7 @@ function buildOutboundCall() {
   const facts: V2Fact[] = [];
   const owner = {
     beginCall: jest.fn().mockResolvedValue('opaque-call'),
+    reportIceCandidate: jest.fn(),
     submit: jest.fn(async (batch: V2Fact[]) => {
       facts.push(...batch);
     }),
@@ -74,6 +75,24 @@ describe('E1: server BYE before answer produces the JS dialing path', () => {
     expect(states).toEqual(['new', 'requesting', 'trying']);
     // The public call state stays untouched by the dialing states.
     expect(call.state).toBe('new');
+  });
+
+  test('observes local ICE while a non-trickle offer is still gathering', async () => {
+    const { call, facts, owner, peer } = buildOutboundCall();
+    const candidateLine = 'candidate:1 1 udp 100 192.0.2.5 5000 typ host';
+    (Peer.createOffer as jest.Mock).mockImplementationOnce(async (_options, onPeerReady) => {
+      onPeerReady(peer);
+      peer.onV2LocalCandidate({ candidate: candidateLine });
+      await flush();
+      expect(owner.reportIceCandidate).toHaveBeenCalledWith(
+        expect.objectContaining({ candidateLine, side: 'local' })
+      );
+      return peer;
+    });
+
+    await call.invite();
+    await flush();
+    expect(facts.filter((fact) => fact.kind === 'peerCreated')).toHaveLength(1);
   });
 
   test('a remote BYE after trying ends remote_hangup with last_state trying and no error', async () => {

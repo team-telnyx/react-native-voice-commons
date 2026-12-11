@@ -1,3 +1,5 @@
+import { v2LocalCandidateServer, v2ServerCandidateKey } from './call-report-v2-ice';
+import type { V2IceCandidateInput } from './call-report-v2';
 import { v2AddPairTotals, v2AudioDetails, v2AudioTransceiver, v2CodecDetails, v2Defined, v2PeerState, v2Read } from './call-report-v2-media';
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
@@ -375,6 +377,11 @@ export class Call extends EventEmitter<CallEvents> {
   private readonly v2MediaTracker = new V2MediaTracker();
   private v2SelectedPairId?: string;
   private v2PairChanges = 0;
+  private v2IceStatsTimer?: ReturnType<typeof setTimeout>;
+  private readonly v2PendingLocalIce = new Map<Omit<V2IceCandidateInput, 'callHandle'>, {
+    key: NonNullable<ReturnType<typeof v2ServerCandidateKey>>;
+    timeout: ReturnType<typeof setTimeout>;
+  }>();
   private v2RemoteCandidateLine?: string;
   private readonly v2QualityMonitor: QualityWarningMonitor | null;
   private v2QualitySampleCounter = 0;
@@ -1218,15 +1225,19 @@ export class Call extends EventEmitter<CallEvents> {
     };
   }
   public invite = async () => {
+    let reportedPeer: Peer | undefined;
     try {
-      this.peer = await Peer.createOffer(this.options);
+      this.peer = await Peer.createOffer(this.options, this.v2Handle ? (peer) => {
+        this.peer = reportedPeer = peer;
+        this.noteV2PeerCreated();
+      } : undefined);
     } catch (error) {
       if (isGetUserMediaError(error)) {
         this.observeV2MediaFailure(error);
       }
       throw error;
     }
-    this.noteV2PeerCreated();
+    if (this.peer !== reportedPeer) this.noteV2PeerCreated();
     this.observeV2MediaGranted();
     this.setupTrickleIceCallbacks();
     this.wireIceRecovery();
@@ -1953,8 +1964,12 @@ export class Call extends EventEmitter<CallEvents> {
     this.v2MediaTracker.reset();
     this.v2SelectedPairId = undefined;
     this.v2RemoteCandidateLine = undefined;
-    if (this.peer) {
-      this.peer.onV2LocalCandidate = (candidate) => this.reportV2LocalIceCandidate(candidate);
+    this.flushV2LocalIce();
+    const peer = this.peer;
+    if (peer && this.v2Handle) {
+      peer.onV2LocalCandidate = (candidate) => {
+        if (this.peer === peer) this.reportV2LocalIceCandidate(candidate, peer);
+      };
     }
     const timestamp = new Date().toISOString();
     this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'peerCreated', callHandle, timestamp }]));
@@ -1976,6 +1991,7 @@ export class Call extends EventEmitter<CallEvents> {
   }
   private sampleV2(peer: Peer, fresh = false): Promise<void> {
     if (this.v2StatsInFlight) return fresh ? this.v2StatsInFlight.then(() => this.sampleV2(peer)) : this.v2StatsInFlight;
+    const pendingIce = [...this.v2PendingLocalIce.keys()];
     let pc: ReturnType<Peer['getPeerConnection']>;
     let stats: Promise<any>;
     try {
@@ -1992,6 +2008,7 @@ export class Call extends EventEmitter<CallEvents> {
     })    ]).then((report: any) => {
       if (peer !== this.peer) return; // Late replaced-peer callbacks cannot contaminate the current baseline.
       const rows: any[] = []; report.forEach((row: any) => rows.push(row));
+      this.flushV2LocalIce(rows, pendingIce);
       const audio = (type: string) => rows.find((row) => row.type === type && (row.kind ?? row.mediaType) === 'audio');
       const inRow = audio('inbound-rtp');
       const outRow = audio('outbound-rtp');
@@ -2068,24 +2085,64 @@ export class Call extends EventEmitter<CallEvents> {
     return Number.isFinite(code) && code > 0 ? code : undefined;
   }
 
-  private reportV2LocalIceCandidate(candidate: TrickleIceCandidate): void {
+  private reportV2LocalIceCandidate(candidate: TrickleIceCandidate, peer: Peer): void {
     if (this.v2Finished) return;
     const line = candidate?.candidate;
     if (typeof line !== 'string' || line.length === 0) return;
-    const peer = this.peer;
-    if (!peer) return;
-    const sinceGatheringStartedMs = peer.sinceIceGatheringStartedMs ?? undefined;
-    const gatheringState = peer.iceGatheringStateName ?? undefined;
-    this.queueV2(async (owner, callHandle) => owner.reportIceCandidate({
-      callHandle,
+    const input: Omit<V2IceCandidateInput, 'callHandle'> = {
       candidateLine: line,
       side: 'local',
       signaled: true,
-      ...(sinceGatheringStartedMs != null && { sinceGatheringStartedMs }),
-      ...(typeof candidate.sdpMid === 'string' && candidate.sdpMid.length > 0 && { sdpMid: candidate.sdpMid }),
-      ...(typeof candidate.sdpMLineIndex === 'number' && candidate.sdpMLineIndex >= 0 && { sdpMLineIndex: candidate.sdpMLineIndex }),
-      ...(gatheringState != null && gatheringState.length > 0 && { iceGatheringState: gatheringState }),
-    }));
+      timestamp: new Date().toISOString(),
+      sinceGatheringStartedMs: peer.sinceIceGatheringStartedMs ?? undefined,
+      sdpMid: candidate.sdpMid || undefined,
+      sdpMLineIndex: candidate.sdpMLineIndex != null && candidate.sdpMLineIndex >= 0
+        ? candidate.sdpMLineIndex : undefined,
+      iceGatheringState: peer.iceGatheringStateName || undefined,
+    };
+    const key = v2ServerCandidateKey(line);
+    if (!key) {
+      this.queueV2(async (owner, callHandle) => owner.reportIceCandidate({ ...input, callHandle }));
+      return;
+    }
+
+    const timeout = setTimeout(() => this.flushV2LocalIce([], [input]), 1500);
+    this.v2PendingLocalIce.set(input, { key, timeout });
+    if (!this.v2Timer && !this.v2IceStatsTimer) {
+      // Gathering can finish before the call answers and arms regular media sampling.
+      this.v2IceStatsTimer = setTimeout(() => {
+        this.v2IceStatsTimer = undefined;
+        if (this.peer === peer && !this.v2Finished) void this.sampleV2LocalIce(peer);
+      }, 750);
+    }
+  }
+
+  private async sampleV2LocalIce(peer: Peer): Promise<void> {
+    const pending = [...this.v2PendingLocalIce.keys()];
+    try {
+      const report = await peer.getPeerConnection()?.getStats();
+      if (!report || this.peer !== peer || this.v2Finished) return;
+      const rows: any[] = [];
+      report.forEach((row) => rows.push(row));
+      this.flushV2LocalIce(rows, pending);
+    } catch {
+      // The per-candidate timeout reports the original observation if stats fail.
+    }
+  }
+
+  private flushV2LocalIce(rows: any[] = [], inputs = [...this.v2PendingLocalIce.keys()]): void {
+    for (const input of inputs) {
+      const pending = this.v2PendingLocalIce.get(input);
+      if (!pending) continue;
+      clearTimeout(pending.timeout);
+      this.v2PendingLocalIce.delete(input);
+      const server = v2LocalCandidateServer(pending.key, rows);
+      this.queueV2(async (owner, callHandle) => owner.reportIceCandidate({ ...input, ...server, callHandle }));
+    }
+    if (!this.v2PendingLocalIce.size) {
+      clearTimeout(this.v2IceStatsTimer);
+      this.v2IceStatsTimer = undefined;
+    }
   }
 
   private reportV2RemoteIceCandidate(line: string | null, sinceGatheringStartedMs?: number, gatheringState?: string): void {
@@ -2387,6 +2444,7 @@ export class Call extends EventEmitter<CallEvents> {
     clearInterval(this.v2Timer); this.v2Timer = undefined;
     const durationMs = Math.max(0, v2ObservationNow() - this.v2StartedAt), timestamp = new Date().toISOString();
     const v2 = (endingPeer ? this.sampleV2(endingPeer, true) : Promise.resolve()).then(() => {
+      this.flushV2LocalIce();
       // 0.2.7 bridge fact: the raw BYE/hangup cause evidence travels with the
       // classified reason, and `initiator` carries the JS-vocabulary hangup
       // initiator (app:call.hangup for local ends, remote:telnyx_rtc.bye for the

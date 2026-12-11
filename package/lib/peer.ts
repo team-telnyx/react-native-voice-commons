@@ -30,11 +30,12 @@ export type TrickleIceCandidate = {
 };
 
 export class Peer {
-  public static createOffer = async (callOptions: CallOptions) => {
+  public static createOffer = async (callOptions: CallOptions, onPeerReady?: (peer: Peer) => void) => {
     const peer = await new Peer(callOptions)
       .createPeerConnection()
-      .attachLocalStream({ audio: true, video: false })
-      .then((peer) => peer.createOffer());
+      .attachLocalStream({ audio: true, video: false });
+    onPeerReady?.(peer);
+    await peer.createOffer();
 
     if (!peer.useTrickleIce) {
       await peer.waitForIceGatheringComplete();

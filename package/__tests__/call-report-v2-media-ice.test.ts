@@ -438,24 +438,99 @@ describe('call media and ICE observations', () => {
     expect(fact?.numbers['pairs.currentRoundTripTime']).toBeUndefined();
   });
 
-  test('gathered local candidates report the iceCandidate fact on both ICE modes', async () => {
-    const { call, peer, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
+  test('host ICE reports immediately and server ICE enriches from the next sample', async () => {
+    const stats = new Map([
+      ['relay', {
+        type: 'local-candidate', candidateType: 'relay', foundation: 'different',
+        protocol: 'udp', address: '192.0.2.9', port: 5002,
+        url: 'turns:turn.example.test:443', relayProtocol: 'tls',
+      }],
+      ['remote', {
+        type: 'remote-candidate', candidateType: 'srflx', foundation: '3',
+        protocol: 'udp', address: '192.0.2.8', port: 5003,
+        url: 'stun:wrong.example.test',
+      }],
+      ['srflx', {
+        type: 'local-candidate', candidateType: 'srflx', foundation: '3',
+        url: 'stun:stun.example.test',
+      }],
+    ]);
+    const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
     (call as any).noteV2PeerCreated();
-    expect(typeof peer.onV2LocalCandidate).toBe('function');
+    peer.sinceIceGatheringStartedMs = 5;
+    peer.iceGatheringStateName = 'gathering';
     peer.onV2LocalCandidate({
       candidate: 'candidate:1 1 udp 100 192.0.2.5 5000 typ host',
       sdpMid: '0',
       sdpMLineIndex: 0,
     });
     peer.onV2LocalCandidate({
-      candidate: 'candidate:2 1 udp 101 192.0.2.9 5002 typ srflx',
+      candidate: 'candidate:2 1 UDP 101 192.0.2.9 5002 typ relay',
       sdpMLineIndex: -1,
     });
+    peer.onV2LocalCandidate({
+      candidate: 'candidate:3 1 udp 101 192.0.2.8 5003 typ srflx',
+    });
+    peer.sinceIceGatheringStartedMs = 800;
+    peer.iceGatheringStateName = 'complete';
     await flush();
-    const ice = facts.filter((f) => f.kind === 'iceCandidate') as Array<Record<string, any>>;
-    expect(ice).toHaveLength(2);
-    expect(ice[0]).toMatchObject({ side: 'local', signaled: true, sdpMid: '0', sdpMLineIndex: 0 });
-    expect(ice[1]['sdpMLineIndex']).toBeUndefined();
-    expect(ice[1]['candidateLine']).toContain('typ srflx');
+    expect(owner.reportIceCandidate).toHaveBeenCalledTimes(1);
+    expect(owner.reportIceCandidate.mock.calls[0][0]).toMatchObject({
+      side: 'local', signaled: true, sdpMid: '0', sdpMLineIndex: 0,
+    });
+
+    await (call as any).sampleV2(peer);
+    await flush();
+    expect(owner.reportIceCandidate.mock.calls.map(([fact]) => fact).slice(1)).toEqual([
+      expect.objectContaining({
+        side: 'local', sdpMLineIndex: undefined, url: 'turns:turn.example.test:443',
+        relayProtocol: 'tls', sinceGatheringStartedMs: 5, iceGatheringState: 'gathering',
+      }),
+      expect.objectContaining({ url: 'stun:stun.example.test', sinceGatheringStartedMs: 5 }),
+    ]);
+    await (call as any).sampleV2(peer);
+    await flush();
+    expect(owner.reportIceCandidate).toHaveBeenCalledTimes(3);
+  });
+
+  test('a candidate-only stats sample enriches ICE before the call answers', async () => {
+    jest.useFakeTimers();
+    try {
+      const row = {
+        type: 'local-candidate', candidateType: 'srflx', ip: '192.0.2.9',
+        port: 5002, protocol: 'udp', url: 'stun:preanswer.example.test',
+      };
+      const { call, peer, owner, facts } = buildCall(jest.fn().mockResolvedValue(new Map([['local', row]])));
+      (call as any).noteV2PeerCreated();
+      peer.onV2LocalCandidate({ candidate: 'candidate:1 1 udp 100 192.0.2.9 5002 typ srflx' });
+      await jest.advanceTimersByTimeAsync(1499);
+      expect(owner.reportIceCandidate).toHaveBeenCalledTimes(1);
+      expect(owner.reportIceCandidate.mock.calls[0][0]).toMatchObject({ url: row.url });
+      expect(facts.some((fact) => fact.kind === 'stats')).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('server candidates time out once when stats are unavailable', async () => {
+    jest.useFakeTimers();
+    try {
+      const { call, peer, owner } = buildCall(jest.fn().mockReturnValue(new Promise(() => {})));
+      (call as any).noteV2PeerCreated();
+      const candidateLine = 'candidate:2 1 udp 101 192.0.2.9 5002 typ relay';
+      peer.sinceIceGatheringStartedMs = 10;
+      peer.onV2LocalCandidate({ candidate: candidateLine });
+      await jest.advanceTimersByTimeAsync(1499);
+      expect(owner.reportIceCandidate).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(owner.reportIceCandidate).toHaveBeenCalledTimes(1);
+      expect(owner.reportIceCandidate.mock.calls[0][0]).toMatchObject({
+        candidateLine, sinceGatheringStartedMs: 10,
+      });
+      expect(owner.reportIceCandidate.mock.calls[0][0]).not.toHaveProperty('url');
+      expect(owner.reportIceCandidate.mock.calls[0][0]).not.toHaveProperty('relayProtocol');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
