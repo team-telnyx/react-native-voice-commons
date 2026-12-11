@@ -1,4 +1,4 @@
-import { v2AudioTransceiver, v2CodecDetails, v2Defined, v2PeerState } from './call-report-v2-media';
+import { v2AudioDetails, v2AudioTransceiver, v2CodecDetails, v2Defined, v2PeerState, v2Read } from './call-report-v2-media';
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
 import { V2TimingMarks, v2CallTimingsPayload, v2IceServerInfos, type V2JsonObject, type V2TimingMark } from './v2-host-events';
@@ -1969,7 +1969,7 @@ export class Call extends EventEmitter<CallEvents> {
     // Rule 2: the call's first media snapshot must carry `sending` when it is
     // measurable, so the initial record is emitted when the sampling loop arms.
     for (const payload of this.v2MediaTracker.next({
-      sending: this.v2SendingState(), configuration: this.peer?.v2MediaConfiguration,
+      sending: this.v2SendingState(this.v2LocalAudioTrack()), configuration: this.peer?.v2MediaConfiguration,
     })) {
       this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
     }
@@ -2026,9 +2026,12 @@ export class Call extends EventEmitter<CallEvents> {
       const remoteCandidate = this.v2CandidateObjectFor(remoteCandidateRow);
       const codecIn = this.v2CodecObjectFor(inRow?.codecId, rows);
       const codecOut = this.v2CodecObjectFor(outRow?.codecId, rows);
-      const codecDetails = v2CodecDetails(v2AudioTransceiver(pc), inRow, outRow);
+      const transceiver = v2AudioTransceiver(pc);
+      const inputTrack = v2Read(() => transceiver?.sender?.track) ?? this.v2LocalAudioTrack();
+      const codecDetails = v2CodecDetails(transceiver, inRow, outRow);
       const snapshots = this.v2MediaTracker.next({
-        sending: this.v2SendingState(),
+        sending: this.v2SendingState(inputTrack),
+        audioDetails: v2AudioDetails(transceiver, inputTrack),
         peerState: v2PeerState(pc, transport, rows),
         configuration: peer.v2MediaConfiguration,
         codec: codecIn || codecOut || codecDetails.target_bitrate_bps != null
@@ -2254,13 +2257,12 @@ export class Call extends EventEmitter<CallEvents> {
     });
   }
 
-  /** The measured microphone state: null when unmeasurable, otherwise whether audio is being sent. */
-  private v2SendingState(): boolean | null {
-    const stream = this.options.localStream;
-    if (!stream || typeof (stream as any).getTracks !== 'function') return null;
-    const tracks = (stream.getTracks() as any[]).filter((track) => track?.kind === 'audio');
-    if (tracks.length === 0) return null;
-    return tracks[0].enabled !== false;
+  private v2LocalAudioTrack() {
+    return v2Read(() => this.options.localStream?.getTracks?.().find((track) => track?.kind === 'audio'));
+  }
+
+  private v2SendingState(track?: { enabled: boolean }): boolean | undefined {
+    return v2Read(() => typeof track?.enabled === 'boolean' ? track.enabled : undefined);
   }
 
   private v2StatsReportFor(rows: any[], reportId: unknown): any | null {

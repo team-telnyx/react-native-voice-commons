@@ -115,3 +115,31 @@ export function v2PeerConfiguration(config: {
     sdp_semantics: config.sdpSemantics,
   });
 }
+
+export function v2AudioDetails(transceiver: any, input: any) {
+  const settings = v2Read(() => input?.getSettings?.());
+  const boolean = (value: unknown) => typeof value === 'boolean' ? value : undefined;
+  const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const inputSettings = v2Defined({
+    auto_gain_control: boolean(settings?.autoGainControl),
+    channel_count: number(settings?.channelCount),
+    echo_cancellation: boolean(settings?.echoCancellation),
+    noise_suppression: boolean(settings?.noiseSuppression),
+    sample_rate: number(settings?.sampleRate),
+  });
+  const remoteTrack = v2Read(() => transceiver?.receiver?.track);
+  const remote = v2Defined({
+    enabled: v2Read(() => boolean(remoteTrack?.enabled)),
+    ready_state: v2Read(() => v2String(remoteTrack?.readyState)),
+  });
+  const extra = v2Defined({
+    input_ready_state: v2Read(() => v2String(input?.readyState)),
+    requested_direction: v2Read(() => v2String(transceiver?.direction)),
+    remote_track: Object.keys(remote).length ? remote : undefined,
+  });
+  return v2Defined({
+    direction: v2Read(() => v2String(transceiver?.currentDirection)),
+    input_settings: Object.keys(inputSettings).length ? inputSettings : undefined,
+    extra: Object.keys(extra).length ? extra : undefined,
+  });
+}

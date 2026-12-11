@@ -106,6 +106,7 @@ export class V2MediaTracker {
 
   next(input: {
     sending?: boolean | null;
+    audioDetails?: MediaFields;
     codec?: MediaFields;
     candidatePair?: MediaFields;
     peerState?: MediaFields;
@@ -127,7 +128,7 @@ export class V2MediaTracker {
       ['codec', input.codec],
       ['candidate_pair', input.candidatePair],
       ['peer_state', input.peerState],
-      ['sending', audio],
+      ['sending', audio && { ...audio, ...input.audioDetails }],
     ] as const) {
       const previous = this.previous.get(group);
       if (!fields || stableJson(fields) === stableJson(previous)) continue;

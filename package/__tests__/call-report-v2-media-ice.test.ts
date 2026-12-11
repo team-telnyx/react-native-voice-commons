@@ -342,6 +342,56 @@ describe('call media and ICE observations', () => {
     expect((await sample())[1]).toEqual(configuration);
   });
 
+  test('audio snapshots report actual track settings and react to direction and track changes', async () => {
+    const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(audioStats()));
+    const getSettings = jest.fn(() => ({
+      autoGainControl: true, channelCount: 2, echoCancellation: false, noiseSuppression: true,
+      sampleRate: 48000, deviceId: 'private',
+    }));
+    const input = { kind: 'audio', enabled: true, readyState: 'live', getSettings };
+    const remote = { kind: 'audio', enabled: false, readyState: 'live' };
+    const transceiver = {
+      currentDirection: 'recvonly', direction: 'sendrecv',
+      sender: { track: input }, receiver: { track: remote },
+    };
+    const pc = { ...peer.getPeerConnection(), getTransceivers: () => [transceiver] };
+    peer.getPeerConnection = () => pc;
+
+    const sample = async () => {
+      owner.reportMediaSnapshot.mockClear();
+      await (call as any).sampleV2(peer);
+      await flush();
+      return owner.reportMediaSnapshot.mock.calls.map(([fact]) => fact.payload)
+        .filter((payload) => payload.changed[0] === 'sending' || payload.changed[0] === 'initial');
+    };
+    expect(await sample()).toEqual([
+      { changed: ['initial'], sending: true },
+      {
+        changed: ['sending'], sending: true, direction: 'recvonly',
+        input_settings: {
+          auto_gain_control: true, channel_count: 2, echo_cancellation: false,
+          noise_suppression: true, sample_rate: 48000,
+        },
+        extra: {
+          input_ready_state: 'live', requested_direction: 'sendrecv',
+          remote_track: { enabled: false, ready_state: 'live' },
+        },
+      },
+    ]);
+    expect(await sample()).toEqual([]);
+    transceiver.currentDirection = 'sendrecv';
+    remote.readyState = 'ended';
+    getSettings.mockImplementationOnce(() => { throw new Error('closed'); });
+    const [changed] = await sample();
+    expect(changed).toEqual({
+      changed: ['sending'], sending: true, direction: 'sendrecv',
+      extra: {
+        input_ready_state: 'live', requested_direction: 'sendrecv',
+        remote_track: { enabled: false, ready_state: 'ended' },
+      },
+    });
+  });
+
   test('unchanged intervals emit only the stats fact', async () => {
     const { call, facts } = buildCall(jest.fn().mockResolvedValue(audioStats()));
     (call as any).options.localStream = sendingStream(true);
