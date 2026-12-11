@@ -13,11 +13,20 @@ const callkit_coordinator_1 = require('../../callkit/callkit-coordinator');
  * and provides reactive streams for call-related state changes.
  */
 class CallStateController {
+  /**
+   * True while an outgoing call is being created and has no Call yet: the SDK is
+   * still in getUserMedia, whose Android permission dialog pauses the activity.
+   */
+  get isStartingCall() {
+    return this._startingCalls > 0;
+  }
   constructor(_sessionManager) {
     this._sessionManager = _sessionManager;
     this._calls = new rxjs_1.BehaviorSubject([]);
     this._callMap = new Map();
     this._disposed = false;
+    /** Outgoing calls whose SDK newCall (getUserMedia, which may show the OS mic prompt) is still pending. */
+    this._startingCalls = 0;
     // Explicitly-tracked active call ID for multi-call scenarios.
     // When set, activeCall$/currentActiveCall prefer this call over the
     // first-match heuristic. Cleared automatically when the call reaches
@@ -253,7 +262,9 @@ class CallStateController {
           useTrickleIce: this._sessionManager.useTrickleIce,
         },
       };
-      const telnyxCall = await this._sessionManager.telnyxClient.newCall(callOptions);
+      const telnyxCall = await this._startingCall(() =>
+        this._sessionManager.telnyxClient.newCall(callOptions)
+      );
       // Create our wrapper Call object
       const call = new call_1.Call(
         telnyxCall,
@@ -271,6 +282,14 @@ class CallStateController {
     } catch (error) {
       console.error('Failed to create new call:', error);
       throw error;
+    }
+  }
+  async _startingCall(start) {
+    this._startingCalls++;
+    try {
+      return await start();
+    } finally {
+      this._startingCalls--;
     }
   }
   /**

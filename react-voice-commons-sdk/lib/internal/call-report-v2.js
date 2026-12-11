@@ -136,6 +136,34 @@ class CallReportV2Telemetry {
     this.notedCallNotificationConfigured = false;
     /** Durable push state the native side persists for cold-start replays. */
     this.correlationSources = {};
+    /** B3: a microphone denial observed before the owner existed, reported once it does. */
+    this.pendingMicrophoneDenial = null;
+  }
+  /**
+   * B3: the Android RECORD_AUDIO gate refused the microphone, so the SDK never ran
+   * getUserMedia. Reported like JS `media_permission` for a refused request:
+   * microphone, granted false, NotAllowedError with the JS code 42001. No call
+   * exists yet, so the answer is SDK-wide.
+   */
+  async noteMicrophoneDenied() {
+    const timestamp = new Date().toISOString();
+    if (!this.owner) {
+      this.pendingMicrophoneDenial = timestamp;
+      return;
+    }
+    await this.reportMicrophoneDenied(this.owner, timestamp);
+  }
+  async reportMicrophoneDenied(owner, timestamp) {
+    try {
+      await owner.reportMediaPermission({
+        kind: 'microphone',
+        granted: false,
+        error: { name: 'NotAllowedError', message: 'Microphone permission denied', code: '42001' },
+        timestamp,
+      });
+    } catch {
+      // Reporting never affects the call flow.
+    }
   }
   /** Installs the durable push correlation sources (native receipts). */
   setPushCorrelationSources(sources) {
@@ -243,6 +271,9 @@ class CallReportV2Telemetry {
     await this.noteCallNotificationConfigured(
       react_native_1.Platform.OS === 'ios' ? 'apns' : 'fcm'
     );
+    const deniedAt = this.pendingMicrophoneDenial;
+    this.pendingMicrophoneDenial = null;
+    if (deniedAt) await this.reportMicrophoneDenied(replacement, deniedAt);
     return replacement;
   }
   current() {

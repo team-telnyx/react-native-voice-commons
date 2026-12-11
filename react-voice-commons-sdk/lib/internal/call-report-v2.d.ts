@@ -114,6 +114,16 @@ export declare class CallReportV2Telemetry {
   private notedCallNotificationConfigured;
   /** Durable push state the native side persists for cold-start replays. */
   private correlationSources;
+  /** B3: a microphone denial observed before the owner existed, reported once it does. */
+  private pendingMicrophoneDenial;
+  /**
+   * B3: the Android RECORD_AUDIO gate refused the microphone, so the SDK never ran
+   * getUserMedia. Reported like JS `media_permission` for a refused request:
+   * microphone, granted false, NotAllowedError with the JS code 42001. No call
+   * exists yet, so the answer is SDK-wide.
+   */
+  noteMicrophoneDenied(): Promise<void>;
+  private reportMicrophoneDenied;
   /** Installs the durable push correlation sources (native receipts). */
   setPushCorrelationSources(sources: PushCorrelationSources): void;
   /** Remembers a push's genuine OS-callback arrival time, bounded like the deliveries. */
