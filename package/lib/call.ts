@@ -58,7 +58,22 @@ export const V2_SDK_ERROR_CODES = {
   MEDIA_DEVICE_NOT_FOUND: '42002',
   MEDIA_GET_USER_MEDIA_FAILED: '42003',
   ICE_RESTART_FAILED: '47001',
+  WEBSOCKET_ERROR: '45002',
+  RECONNECTION_EXHAUSTED: '45003',
+  NETWORK_OFFLINE: '48001',
 } as const;
+
+/**
+ * B2: the JS error-registry entries (constants-errors.ts) of the session errors a
+ * network loss raises. They are recorded on every call with an open V2 report so
+ * the call's errors[] carries them, like the native Android netloss contract.
+ */
+export const V2_SESSION_ERRORS = {
+  '45002': { name: 'WEBSOCKET_ERROR', message: 'Connection to server lost', fatal: false },
+  '45003': { name: 'RECONNECTION_EXHAUSTED', message: 'Unable to reconnect to server', fatal: true },
+  '48001': { name: 'NETWORK_OFFLINE', message: 'Device is offline', fatal: false },
+} as const;
+export type V2SessionErrorCode = keyof typeof V2_SESSION_ERRORS;
 
 /**
  * JS-parity getUserMedia classification (js-errors registry): the permission
@@ -1360,6 +1375,9 @@ export class Call extends EventEmitter<CallEvents> {
       return;
     }
     log.debug(`[Call] Ending call ${this.callId}: reconnection gave up`);
+    // B2: the give-up is the JS RECONNECTION_EXHAUSTED (45003, fatal), recorded on
+    // the call before its terminal so the call's errors[] carries it.
+    this.observeV2SessionError(V2_SDK_ERROR_CODES.RECONNECTION_EXHAUSTED);
     this.v2Cause = 'RECOVERY_ON_TIMER_EXPIRE';
     this.v2CauseCode = 102;
     this.v2TerminalInitiator = 'sdk:reconnection-timeout';
@@ -1900,6 +1918,12 @@ export class Call extends EventEmitter<CallEvents> {
     if (!this.v2Handle || this.v2Finished) return false;
     this.queueV2(async (owner, callHandle) => owner.reportNetworkChanged({ ...input, callHandle }));
     return true;
+  }
+
+  /** B2: one coded session error (45002/45003/48001) recorded on this call's V2 report. */
+  public observeV2SessionError(code: V2SessionErrorCode): void {
+    const entry = V2_SESSION_ERRORS[code];
+    this.observeV2CodedError(code, entry.name, new Error(entry.message), entry.fatal);
   }
 
   private observeV2QualityWarning(warning: TelnyxQualityWarning): void {

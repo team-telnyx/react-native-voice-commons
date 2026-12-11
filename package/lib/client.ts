@@ -6,7 +6,7 @@ import log from 'loglevel';
 import uuid from 'uuid-random';
 import { AppState, Platform } from 'react-native';
 import { Call } from './call';
-import type { CallRecoveryHooks } from './call';
+import type { CallRecoveryHooks, V2SessionErrorCode } from './call';
 import { DEFAULT_SIGNALING_HEALTH_MONITOR_CONFIG } from './signaling-health-monitor';
 import type { CandidateEvidence } from './signaling-health-monitor';
 import type { CallOptions } from './call-options';
@@ -109,6 +109,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private reconnectionSessionId: string | null = null; // Store sessionId during reconnection
   private connectionGeneration: number = 0;
   private v2AppStateSubscription?: { remove(): void };
+  /** B2: the last NetInfo online state reported, so 48001 fires once per offline transition. */
+  private v2LastOnline: boolean | null = null;
+  /** B2: the connection whose loss was already recorded as 45002. */
+  private v2LostConnection: object | null = null;
 
   /**
    * Call Report V2: the answer/decline requested at the SDK boundary for a
@@ -930,9 +934,11 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     // `punt`-ed. Mid-call network changes are still handled by the NetInfo-
     // driven onNetworkUnavailable path. Pre-login failures are owned by the
     // initial connect() promise and ignored here.
+    const v2Connection = this.connection;
     this.connection.addListener('telnyx.socket.error', (error) => {
       log.error('[TelnyxRTC] WebSocket connection error:', error);
       if (this.sessionId) {
+        this.observeV2SocketLost(v2Connection);
         try {
           this.emit('telnyx.client.error', error as any);
         } catch {
@@ -943,6 +949,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     this.connection.addListener('telnyx.socket.close', () => {
       log.debug('[TelnyxRTC] WebSocket connection closed');
       if (this.sessionId) {
+        this.observeV2SocketLost(v2Connection);
         try {
           this.emit('telnyx.client.error', new Error('WebSocket closed'));
         } catch {
@@ -1803,8 +1810,36 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     for (const call of Array.from(this.calls.values())) {
       if (typeof call.observeV2NetworkChanged === 'function' && call.observeV2NetworkChanged(input)) scoped = true;
     }
+    // B2: the transition to offline is JS NETWORK_OFFLINE (48001), once per transition.
+    const wentOffline = !online && this.v2LastOnline !== false;
+    this.v2LastOnline = online;
+    if (wentOffline) this.observeV2SessionError('48001');
     if (scoped) return;
     void owner.reportNetworkChanged(input).catch(() => log.warn('[CallReportV2] Network fact rejected'));
+  }
+
+  /**
+   * B2: a coded session error (JS error registry) recorded on every call with an
+   * open V2 report, so each call's errors[] carries it like the native Android
+   * netloss contract. Without a live call nothing is reported: the bridge's
+   * error fact is call-scoped.
+   */
+  private observeV2SessionError(code: V2SessionErrorCode): void {
+    if (!this.options.callReportV2) return;
+    for (const call of Array.from(this.calls.values())) {
+      if (typeof call.observeV2SessionError === 'function') call.observeV2SessionError(code);
+    }
+  }
+
+  /**
+   * B2: an established signaling socket was lost (JS WEBSOCKET_ERROR, 45002):
+   * reported once per connection, whether the socket failed on its own or the
+   * network-loss teardown closed it.
+   */
+  private observeV2SocketLost(connection: object | null): void {
+    if (!connection || this.v2LostConnection === connection) return;
+    this.v2LostConnection = connection;
+    this.observeV2SessionError('45002');
   }
 
   private onNetInfoStateChange = (state: NetInfoState) => {
@@ -1878,6 +1913,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
     log.debug('[TelnyxRTC] Network unavailable - starting reconnection process');
     this.reconnecting = true;
+
+    // B2: the teardown below drops an established socket (45002), recorded before
+    // the calls go recovering, like the Android drop (socket_closed + 45002).
+    if (this.connection?.isConnected) this.observeV2SocketLost(this.connection);
 
     // Disconnect active calls (similar to Android SDK)
     // Update all active calls to dropped state due to network loss
