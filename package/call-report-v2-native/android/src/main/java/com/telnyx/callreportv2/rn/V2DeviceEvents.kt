@@ -1,10 +1,14 @@
-@file:Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
-
 package com.margelo.nitro.telnyx.callreportv2
 
 import com.telnyx.webrtc.mobile.shared.observability.api.v2.V2BridgeFact
-import com.telnyx.webrtc.mobile.shared.observability.contract.v2.*
+import com.telnyx.webrtc.mobile.shared.observability.api.v2.V2BridgeFacts
+import kotlinx.serialization.json.*
 
+/**
+ * Native #903 device events through the public KMP 0.2.12 factories: device_list_changed and
+ * output_device_changed SDK-wide, the per-call initial input/output_device_changed and the
+ * per-call call_media_changed output_device record (JS shapes; strict contract decode).
+ */
 internal class V2DeviceEvents {
     private var inventory: List<V2AudioDevice>? = null
     private var output: V2AudioDevice? = null
@@ -21,9 +25,12 @@ internal class V2DeviceEvents {
         val added = next.filter { it.id !in before }
         val removed = inventory.orEmpty().filter { it.id !in after }
         inventory = next
-        val payload = DeviceListChangedPayload(next.map(::listed), added.map(::listed), removed.map(::listed))
-        val bytes = next.sumOf(::deviceBytes) + added.sumOf(::deviceBytes) + removed.sumOf(::deviceBytes)
-        return listOf(V2BridgeFact.HostEvent(EventPayload.DeviceListChanged(payload), null, ts, bytes))
+        val payload = buildJsonObject {
+            put("devices", JsonArray(next.map(::listed)))
+            put("added", JsonArray(added.map(::listed)))
+            put("removed", JsonArray(removed.map(::listed)))
+        }
+        return listOf(V2BridgeFacts.hostEvent("device_list_changed", payload.toString(), ts))
     }
 
     @Synchronized
@@ -31,17 +38,14 @@ internal class V2DeviceEvents {
         if (output == device) return emptyList()
         output = device
         val count = deviceCount(input = false)
-        val changed = EventPayload.OutputDeviceChanged(deviceChanged(device, count))
-        val media = EventPayload.CallMediaChanged(CallMediaChangedPayload(
-            changed = listOf(MediaChange.OUTPUT_DEVICE),
-            output_device_label = device.label,
-            output_device_count = count
-        ))
+        val media = buildJsonObject {
+            put("changed", JsonArray(listOf(JsonPrimitive("output_device"))))
+            put("output_device_label", device.label)
+            count?.let { put("output_device_count", it) }
+        }.toString()
         return buildList {
-            add(V2BridgeFact.HostEvent(changed, null, ts, deviceBytes(device)))
-            for (handle in activeCalls) {
-                add(V2BridgeFact.HostEvent(media, handle, ts, device.label.encodeToByteArray().size))
-            }
+            add(V2BridgeFacts.hostEvent("output_device_changed", deviceChanged(device, count), ts))
+            for (handle in activeCalls) add(V2BridgeFacts.mediaSnapshot(handle, media, ts))
         }
     }
 
@@ -50,13 +54,14 @@ internal class V2DeviceEvents {
         if (!activeCalls.add(handle)) return emptyList()
         return buildList {
             output?.let { device ->
-                val payload = deviceChanged(device, deviceCount(input = false), initial = true)
-                add(V2BridgeFact.HostEvent(EventPayload.OutputDeviceChanged(payload), handle, ts, deviceBytes(device)))
+                add(V2BridgeFacts.hostEventForCall("output_device_changed",
+                    deviceChanged(device, deviceCount(input = false), initial = true), handle, ts))
             }
             if (announcedInput.add(handle)) {
+                // Native #903: the call's own microphone (Android exposes no per-call input id).
                 val mic = V2AudioDevice("call-microphone", "microphone", input = true)
-                val payload = deviceChanged(mic, deviceCount(input = true), initial = true)
-                add(V2BridgeFact.HostEvent(EventPayload.InputDeviceChanged(payload), handle, ts, deviceBytes(mic)))
+                add(V2BridgeFacts.hostEventForCall("input_device_changed",
+                    deviceChanged(mic, deviceCount(input = true), initial = true), handle, ts))
             }
         }
     }
@@ -77,12 +82,15 @@ internal class V2DeviceEvents {
 
     private fun deviceCount(input: Boolean): Double? = inventory?.count { it.input == input }?.toDouble()
 
-    private fun listed(device: V2AudioDevice) =
-        ListedDevice(device.id, device.label, if (device.input) DeviceKind.AUDIOINPUT else DeviceKind.AUDIOOUTPUT)
+    private fun listed(device: V2AudioDevice) = buildJsonObject {
+        put("id", device.id)
+        put("label", device.label)
+        put("kind", if (device.input) "audioinput" else "audiooutput")
+    }
 
-    private fun deviceChanged(device: V2AudioDevice, count: Double?, initial: Boolean? = null) =
-        DeviceChangedPayload(DeviceInfo(device.id, device.label), device_count = count, initial = initial)
-
-    private fun deviceBytes(device: V2AudioDevice) =
-        device.id.encodeToByteArray().size + device.label.encodeToByteArray().size
+    private fun deviceChanged(device: V2AudioDevice, count: Double?, initial: Boolean? = null) = buildJsonObject {
+        put("device", buildJsonObject { put("id", device.id); put("label", device.label) })
+        count?.let { put("device_count", it) }
+        initial?.let { put("initial", it) }
+    }.toString()
 }
