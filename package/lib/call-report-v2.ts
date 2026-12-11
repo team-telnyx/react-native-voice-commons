@@ -62,7 +62,7 @@ export type V2Fact = (
   | { kind: 'mediaSnapshot'; call_handle: V2CallHandle; payload: string }
   | { kind: 'error'; call_handle: V2CallHandle; name?: string; message: string; code?: string; is_fatal?: boolean; details?: string }
   | { kind: 'logEntry'; level: V2LogLevel; message: string }
-  | { kind: 'networkChanged'; network_type: string; online: boolean; initial?: boolean; effective_type?: string; downlink_mbps?: number; trigger?: string; connection_type?: string }
+  | { kind: 'networkChanged'; call_handle?: V2CallHandle; network_type: string; online: boolean; initial?: boolean; effective_type?: string; downlink_mbps?: number; trigger?: string; connection_type?: string }
   | V2PushNotificationFact
   | V2CallNotificationFact
   | V2PushAttachmentFact
@@ -394,6 +394,11 @@ export interface V2LogEntryInput {
 }
 
 export interface V2NetworkChangedInput {
+  /**
+   * The live call this change is attributed to. JS stamps `network_changed` with
+   * every active call (one record each); without a call it is SDK-wide.
+   */
+  callHandle?: V2CallHandle;
   networkType: string;
   online: boolean;
   initial?: boolean;
@@ -895,6 +900,7 @@ function v2NetworkChangedFact(input: V2NetworkChangedInput): V2Fact {
   v2FiniteNumber('network_changed.downlink_mbps', input.downlinkMbps);
   return v2WireFact({
     kind: 'networkChanged',
+    ...(input.callHandle != null && { call_handle: input.callHandle }),
     network_type: input.networkType,
     online: input.online,
     initial: input.initial ?? false,

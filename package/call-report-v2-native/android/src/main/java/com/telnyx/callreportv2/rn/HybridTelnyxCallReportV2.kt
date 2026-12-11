@@ -111,10 +111,10 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
                 message = value.textOrNull("message") ?: "", code = value.textOrNull("code"),
                 isFatal = value.boolOrFalse("is_fatal"), details = value.stringOrNull("details"), timestamp = timestamp)
             "logEntry" -> V2BridgeFacts.logEntry(value.string("level"), value.string("message"), timestamp)
-            "networkChanged" -> V2BridgeFacts.networkChanged(value.string("network_type"), value.boolean("online"),
+            "networkChanged" -> V2HostEvents.scoped(V2BridgeFacts.networkChanged(value.string("network_type"), value.boolean("online"),
                 initial = value.boolOrFalse("initial"), effectiveType = value.textOrNull("effective_type"),
                 downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
-                connectionType = value.textOrNull("connection_type"), timestamp = timestamp)
+                connectionType = value.textOrNull("connection_type"), timestamp = timestamp), value.optional("call_handle"))
             "nativePush" -> V2BridgeFacts.nativePush(value.string("family"),
                 Json.encodeToString(JsonObject.serializer(), value.getValue("payload").jsonObject), timestamp)
             else -> error("Unsupported V2 fact")

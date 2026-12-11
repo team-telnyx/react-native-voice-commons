@@ -1789,13 +1789,22 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     const networkType = online
       ? (typeof state.type === 'string' && canonical.has(state.type) ? state.type : 'unknown')
       : 'none';
-    void owner.reportNetworkChanged({
+    const input = {
       networkType,
       online,
       ...(initial ? { initial: true } : {}),
       ...(online && typeof state.type === 'string' && state.type.length > 0 ? { connectionType: state.type } : {}),
       trigger: 'netinfo',
-    }).catch(() => log.warn('[CallReportV2] Network fact rejected'));
+      timestamp: new Date().toISOString(),
+    };
+    // B1 (JS parity): while calls are up the change is call-scoped, one record
+    // per call with an open V2 report; otherwise it is SDK-wide.
+    let scoped = false;
+    for (const call of Array.from(this.calls.values())) {
+      if (typeof call.observeV2NetworkChanged === 'function' && call.observeV2NetworkChanged(input)) scoped = true;
+    }
+    if (scoped) return;
+    void owner.reportNetworkChanged(input).catch(() => log.warn('[CallReportV2] Network fact rejected'));
   }
 
   private onNetInfoStateChange = (state: NetInfoState) => {

@@ -1890,6 +1890,18 @@ export class Call extends EventEmitter<CallEvents> {
     }));
   }
 
+  /**
+   * B1: a network change while this call's V2 report is open is attributed to
+   * the call, like JS (`network_changed` goes to every active call, one record
+   * each). Queued on the call's own chain so it stays ordered with the call's
+   * state changes. Returns false when the call has no open V2 report.
+   */
+  public observeV2NetworkChanged(input: Omit<import('./call-report-v2').V2NetworkChangedInput, 'callHandle'>): boolean {
+    if (!this.v2Handle || this.v2Finished) return false;
+    this.queueV2(async (owner, callHandle) => owner.reportNetworkChanged({ ...input, callHandle }));
+    return true;
+  }
+
   private observeV2QualityWarning(warning: TelnyxQualityWarning): void {
     if (this.v2Finished) return;
     this.queueV2(async (owner, callHandle) => owner.reportCallWarning({
