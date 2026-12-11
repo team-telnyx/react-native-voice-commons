@@ -362,6 +362,8 @@ export class Call extends EventEmitter<CallEvents> {
   private v2QualitySampleCounter = 0;
   private v2TerminalInitiator?: string;
   private v2TerminalRecovering = false;
+  // Gap #3: a reattach leg reports `recovering` (not `requesting`) until it is active.
+  private v2Reattaching = false;
   private v2TerminalFlush?: Promise<void>;
   private callReportCollector: CallReportCollector | null = null;
   private callReportConfig: CallReportConfig;
@@ -423,7 +425,11 @@ export class Call extends EventEmitter<CallEvents> {
     this.v2LastState = callState === 'connecting' ? 'requesting' : callState === 'dropped' ? 'recovering' : callState === 'ended' ? 'hangup' : callState;
     this.v2Answered = callState === 'active';
     const initialTimestamp = new Date().toISOString();
-    const initialV2State = this.v2LastState;
+    // Gap #3 (JS BaseCall: a call built with recoveredCallId starts in State.Recovering).
+    // JS never records `recovering` as last_state, so the reattach leg's stays `new`.
+    this.v2Reattaching = isReattach && callState !== 'active';
+    if (this.v2Reattaching) this.v2LastState = 'new';
+    const initialV2State = this.v2Reattaching ? 'recovering' : this.v2LastState;
     const customIceServers = !!options.peerConnectionOptions?.iceServers?.length;
     const iceServersCount = customIceServers ? options.peerConnectionOptions!.iceServers!.length : DEFAULT_PROD_ICE_SERVERS.length;
     this.queueV2(async (owner, callHandle) => owner.submit([
@@ -1224,7 +1230,8 @@ export class Call extends EventEmitter<CallEvents> {
    */
   private observeV2State = (state: import('./call-report-v2').V2CallState) => {
     const observedAt = new Date().toISOString();
-    if (state !== 'hangup' && state !== 'destroy' && state !== 'purge') this.v2LastState = state;
+    // JS: last_state never records hangup/destroy/purge/recovering.
+    if (!['hangup', 'destroy', 'purge', 'recovering'].includes(state)) this.v2LastState = state;
     this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state, timestamp: observedAt }]));
   };
 
@@ -1301,12 +1308,17 @@ export class Call extends EventEmitter<CallEvents> {
     const observedAt = new Date().toISOString();
     const mapped: import('./call-report-v2').V2CallState = state === 'connecting' ? 'requesting'
       : state === 'dropped' ? 'recovering' : state === 'ended' ? 'hangup' : state;
-    if (state !== 'ended') this.v2LastState = mapped;
+    // Gap #3 (JS parity): JS keeps a leg `active` while offline and moves it to `recovering`
+    // only when the reattach replaces it (endV2ForAttachRecovery) or recovery gives up, so
+    // `dropped` emits no V2 state. A reattach leg stays `recovering` (no `requesting`) until
+    // active. A recovery give-up (JS hangup({isRecovering})) ends from `recovering` with no
+    // Hangup call_state.
+    const v2Silent = state === 'dropped' || (state === 'connecting' && this.v2Reattaching)
+      || (state === 'ended' && this.v2TerminalRecovering);
+    if (state === 'active') this.v2Reattaching = false;
+    if (state !== 'ended' && !v2Silent) this.v2LastState = mapped;
     if (state === 'active') { this.v2Answered = true; this.startV2Stats(); }
-    // A recovery give-up keeps the report in `recovering` (JS: hangup({isRecovering})
-    // ends from State.Recovering with no Hangup call_state), so the terminal
-    // `hangup` call_state is emitted only for the other terminal paths.
-    if (state !== 'ended' || !this.v2TerminalRecovering) {
+    if (!v2Silent) {
       this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state: mapped, timestamp: observedAt }]));
     }
     const prevState = this.state;
@@ -1385,10 +1397,29 @@ export class Call extends EventEmitter<CallEvents> {
     this.v2CauseCode = 102;
     this.v2TerminalInitiator = 'sdk:reconnection-timeout';
     this.v2TerminalRecovering = true;
+    // Gap #3: the drop itself left the report `active`; the give-up ends it from `recovering`.
+    if (!this.v2Finished) this.observeV2State('recovering');
     this.stopDebugStats();
     this.stopQualityMetrics();
     this.closePeerAfterCallReport('done');
     this.setState('ended');
+  };
+
+  /**
+   * @internal
+   * Gap #3: the backend attach replaced this leg. JS (VertoHandler attach recovery:
+   * `matchedCall.hangup({isRecovering: true, initiator: 'sdk:attach-recovery'})`) moves the
+   * old leg `active -> recovering` and ends it network_lost with no BYE and no
+   * hangup/destroy. Only the V2 report ends here: the public state, the peer and the v1
+   * report are untouched. Resolves once the terminal batch reached the owner, so the
+   * replacement leg's beginCall (which retires same-id handles) is ordered after it.
+   */
+  public endV2ForAttachRecovery = (): Promise<void> => {
+    if (!this.v2Handle || this.v2Finished) return this.v2TerminalFlush ?? Promise.resolve();
+    this.v2TerminalInitiator = 'sdk:attach-recovery';
+    this.v2TerminalRecovering = true;
+    this.observeV2State('recovering');
+    return this.finishV2Report(this.peer);
   };
 
   /**
@@ -2168,6 +2199,12 @@ export class Call extends EventEmitter<CallEvents> {
     }) : Promise.resolve();
     if (!this.v2Handle) { if (this.callReportCollector) void v1.finally(() => endingPeer?.close()); else endingPeer?.close(); return; }
     if (this.v2Finished) return;
+    const boundedV2 = this.finishV2Report(endingPeer);
+    void Promise.allSettled([v1, boundedV2]).finally(() => endingPeer?.close());
+  }
+
+  /** Emits the V2 terminal batch once; resolves when it reached the owner (or the deadline). */
+  private finishV2Report(endingPeer: Peer | null): Promise<void> {
     this.v2Finished = true;
     this.v2QualityMonitor?.close();
     clearInterval(this.v2Timer); this.v2Timer = undefined;
@@ -2215,7 +2252,7 @@ export class Call extends EventEmitter<CallEvents> {
       bridgeDeadline = setTimeout(() => { log.warn('[CallReportV2] Final observation deadline exceeded'); void this.connection.callReportV2?.shutdown?.().catch(() => {}); resolve(); }, 2000);
     })]).finally(() => clearTimeout(bridgeDeadline!));
     this.v2TerminalFlush = boundedV2;
-    void Promise.allSettled([v1, boundedV2]).finally(() => endingPeer?.close());
+    return boundedV2;
   }
 
   private async stopAndPostCallReport(finalState: 'active' | 'done' | 'dropped'): Promise<void> {

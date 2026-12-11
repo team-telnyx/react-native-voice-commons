@@ -1579,6 +1579,14 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     this.reconnecting = false;
     this.cancelReconnectionTimer();
 
+    // Gap #3 (JS attach recovery): the replaced leg goes `recovering` and ends network_lost
+    // (sdk:attach-recovery) before the replacement leg opens its report for the same call id.
+    const replaced = this.calls.get(msg.params.callID);
+    if (replaced && typeof replaced.endV2ForAttachRecovery === 'function') {
+      await replaced.endV2ForAttachRecovery().catch(() => undefined);
+      if (!this.connection || !this.sessionId) return;
+    }
+
     log.debug('[TelnyxRTC] Creating new call object from attach message');
 
     // Create new inbound call from attach message (like Android SDK)

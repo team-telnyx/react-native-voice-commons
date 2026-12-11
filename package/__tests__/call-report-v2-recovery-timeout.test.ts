@@ -63,7 +63,7 @@ async function flush() {
 }
 
 describe('B4: a recovering call is not terminal and the give-up ends network_lost', () => {
-  test('setDropped keeps the call recovering without a call_ended', async () => {
+  test('setDropped keeps the call report active without a call_ended (gap #3)', async () => {
     const { call, facts } = buildCall('active');
     call.setDropped();
     await flush();
@@ -73,7 +73,7 @@ describe('B4: a recovering call is not terminal and the give-up ends network_los
       facts.some((fact) => fact.kind === 'callEnded' || fact.kind === 'callEndedWithCause')
     ).toBe(false);
     const state = facts.filter((fact) => fact.kind === 'callState').pop() as any;
-    expect(state.state).toBe('recovering');
+    expect(state.state).toBe('active');
   });
 
   test('the reconnection give-up ends network_lost 102 sdk:reconnection-timeout with no hangup state', async () => {
@@ -86,16 +86,17 @@ describe('B4: a recovering call is not terminal and the give-up ends network_los
     const ended = facts.find((fact) => fact.kind === 'callEndedWithCause') as any;
     expect(ended).toBeTruthy();
     expect(ended.reason).toBe('network_lost');
-    expect(ended.last_state).toBe('recovering');
+    // JS never records `recovering` as last_state.
+    expect(ended.last_state).toBe('active');
     expect(ended.cause).toBe('RECOVERY_ON_TIMER_EXPIRE');
     expect(ended.cause_code).toBe(102);
     expect(ended.initiator).toBe('sdk:reconnection-timeout');
-    // JS recovery give-up: no Hangup call_state between the drop and call_ended.
-    expect(
-      facts
-        .filter((fact) => fact.kind === 'callState')
-        .every((fact: any) => fact.state !== 'hangup')
-    ).toBe(true);
+    // JS recovery give-up: the call ends from `recovering` with no Hangup/Destroy state.
+    const states = facts.filter((fact) => fact.kind === 'callState').map((f: any) => f.state);
+    expect(states).toEqual(['active', 'recovering']);
+    expect(facts.indexOf(ended)).toBeGreaterThan(
+      facts.findIndex((fact: any) => fact.state === 'recovering')
+    );
   });
 
   test('a normal end after a drop still emits hangup/destroy around call_ended', async () => {
@@ -105,9 +106,7 @@ describe('B4: a recovering call is not terminal and the give-up ends network_los
     await flush();
 
     const states = facts.filter((fact) => fact.kind === 'callState').map((fact: any) => fact.state);
-    expect(states).toContain('recovering');
-    expect(states).toContain('hangup');
-    expect(states).toContain('destroy');
+    expect(states).toEqual(['active', 'hangup', 'destroy']);
     const ended = facts.find((fact) => fact.kind === 'callEndedWithCause') as any;
     expect(ended.reason).toBe('local_hangup');
     expect(ended.initiator).toBe('app:call.hangup');

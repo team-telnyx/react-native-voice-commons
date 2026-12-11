@@ -108,7 +108,7 @@ describe('B1: network_changed is call-scoped while a call is up', () => {
     void client.disconnect();
   });
 
-  test('the NetInfo offline path stamps the change before the call goes recovering', async () => {
+  test('the NetInfo offline path stamps the change while the call stays active', async () => {
     const { client } = clientWithCall();
     await settleV2();
     (client as any).onNetInfoStateChange(OFFLINE);
@@ -116,9 +116,9 @@ describe('B1: network_changed is call-scoped while a call is up', () => {
 
     const facts = submitted().filter((f) => f.call_handle === HANDLE || f.callHandle === HANDLE);
     const offline = facts.findIndex((f) => f.kind === 'networkChanged' && f.online === false);
-    const recovering = facts.findIndex((f) => f.kind === 'callState' && f.state === 'recovering');
     expect(offline).toBeGreaterThanOrEqual(0);
-    expect(recovering).toBeGreaterThan(offline);
+    // Gap #3: JS moves the leg to recovering only at the reattach, never on the drop.
+    expect(facts.some((f) => f.kind === 'callState' && f.state === 'recovering')).toBe(false);
     void client.disconnect();
   });
 
