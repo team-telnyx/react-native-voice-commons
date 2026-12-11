@@ -43,6 +43,31 @@ internal object V2HostEvents {
     }
 
     /**
+     * JS events the 0.2.10 bridge never synthesizes (no V2BridgeFacts factory and no
+     * bridge-derived equivalent): the host sends the JS-shaped payload and it is decoded
+     * with the strict contract codec (unknown keys, missing required fields or wrong types
+     * throw), so the host cannot widen the wire contract. call_timings is the only
+     * call-scoped one and must name its call; the session events must not.
+     */
+    private val HOST_EVENTS: Map<String, (JsonObject) -> EventPayload> = mapOf(
+        "sdk_creation_started" to { EventPayload.SdkCreationStarted(V2Json.codec.decodeFromJsonElement(SdkCreationStartedPayload.serializer(), it)) },
+        "session_timings" to { EventPayload.SessionTimings(V2Json.codec.decodeFromJsonElement(SessionTimingsPayload.serializer(), it)) },
+        "gateway_check_started" to { EventPayload.GatewayCheckStarted(V2Json.codec.decodeFromJsonElement(GatewayCheckStartedPayload.serializer(), it)) },
+        "gateway_check_succeeded" to { EventPayload.GatewayCheckSucceeded(V2Json.codec.decodeFromJsonElement(GatewayCheckSucceededPayload.serializer(), it)) },
+        "gateway_check_failed" to { EventPayload.GatewayCheckFailed(V2Json.codec.decodeFromJsonElement(GatewayCheckFailedPayload.serializer(), it)) },
+        "call_timings" to { EventPayload.CallTimings(V2Json.codec.decodeFromJsonElement(CallTimingsPayload.serializer(), it)) },
+    )
+    private const val MAX_HOST_EVENT_BYTES = 16 * 1024
+
+    fun hostEvent(event: String, callHandle: String?, payload: JsonObject, timestamp: String?): V2BridgeFact {
+        val build = HOST_EVENTS[event] ?: throw IllegalArgumentException("Unsupported V2 host event")
+        require((event == "call_timings") == (callHandle != null)) { "Host event scope mismatch" }
+        val bytes = Json.encodeToString(JsonObject.serializer(), payload).encodeToByteArray().size
+        require(bytes <= MAX_HOST_EVENT_BYTES) { "Host event too large" }
+        return V2BridgeFact.HostEvent(build(payload), callHandle, timestamp, bytes)
+    }
+
+    /**
      * JS `socket_failed` (SessionTelemetry.socketEnded for a socket that never opened):
      * the coded connect error, the chain's attempt number, whether the SDK retries, and
      * extra.close_reason/was_clean/elapsed_ms/online. SDK-wide, like the other socket events.

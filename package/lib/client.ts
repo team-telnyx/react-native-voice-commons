@@ -1,4 +1,12 @@
 import { v2ObservationNow } from './call-report-v2';
+import {
+  v2ClientOptionsForReport,
+  v2RawClientOptions,
+  v2SdkOptions,
+  type V2HostEventName,
+  type V2JsonObject,
+} from './v2-host-events';
+import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import NetInfo, { NetInfoState, NetInfoSubscription } from '@react-native-community/netinfo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { EventEmitter } from 'eventemitter3';
@@ -59,6 +67,20 @@ type TelnyxRTCEvents = {
 type PendingTrickleEvent =
   | { type: 'candidate'; msg: CandidateEvent; receivedAt: number }
   | { type: 'endOfCandidates'; msg: EndOfCandidatesEvent; receivedAt: number };
+
+/** Telemetry never breaks the SDK (JS rule): a host-event failure, sync or async, only logs. */
+function reportV2HostEvent(
+  owner: NonNullable<ClientOptions['callReportV2']>,
+  event: V2HostEventName,
+  payload: V2JsonObject | (() => V2JsonObject)
+): void {
+  try {
+    const body = typeof payload === 'function' ? payload() : payload;
+    void Promise.resolve(owner.reportHostEvent(event, body)).catch(() => log.warn(`[CallReportV2] ${event} rejected`));
+  } catch {
+    log.warn(`[CallReportV2] ${event} rejected`);
+  }
+}
 
 export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   public options: ClientOptions;
@@ -297,6 +319,11 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
     this.observeV2AppLifecycle();
     if (opts.callReportV2) {
+      // JS sequence 1: sdk_creation_started (the options as given, secrets redacted), then sdk_created.
+      reportV2HostEvent(opts.callReportV2, 'sdk_creation_started', () => ({
+        options: v2SdkOptions(opts, DEFAULT_PROD_ICE_SERVERS),
+        raw_client_options: v2RawClientOptions(v2ClientOptionsForReport(opts)),
+      }));
       void opts.callReportV2.submit([{ kind: 'sdkCreated', durationMs: Math.max(0, v2ObservationNow() - v2ConstructionStart),
         timestamp: new Date().toISOString() }]).catch(() => log.warn('[CallReportV2] SDK creation fact rejected'));
     }

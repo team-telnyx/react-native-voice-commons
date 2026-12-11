@@ -1,4 +1,5 @@
 import { Platform } from 'react-native';
+import { v2HostEventsSupported, type V2HostEventName, type V2JsonObject } from './v2-host-events';
 import { version as sdkVersion } from '../package.json';
 import uuid from 'uuid-random';
 import log from 'loglevel';
@@ -66,6 +67,8 @@ export type V2Fact = (
   | { kind: 'logEntry'; level: V2LogLevel; message: string }
   | { kind: 'mediaPermission'; call_handle?: V2CallHandle; media_kind: V2MediaPermissionKind; granted: boolean; after_recovery: boolean; error_name?: string; error_message?: string; error_code?: string }
   | { kind: 'networkChanged'; call_handle?: V2CallHandle; network_type: string; online: boolean; initial?: boolean; effective_type?: string; downlink_mbps?: number; trigger?: string; connection_type?: string }
+  /** A JS event the KMP bridge never synthesizes; Android decodes it with the strict contract codec. */
+  | { kind: 'hostEvent'; event: V2HostEventName; call_handle?: V2CallHandle; payload: V2JsonObject }
   | V2PushNotificationFact
   | V2CallNotificationFact
   | V2PushAttachmentFact
@@ -623,6 +626,17 @@ export class CallReportV2Client {
   // ---- mediaSnapshot, error, logEntry, networkChanged)                 ----
   // Each method validates exactly like the Dart facade factory and emits the
   // identical JSON shape; call-site wiring is intentionally left out (RN-2).
+
+  /**
+   * JS events the bridge never synthesizes (sdk_creation_started, session_timings,
+   * gateway_check_*, call_timings). Android only: iOS has no host-event entry point, so
+   * this resolves without submitting there. Always its own batch, so a rejection never
+   * takes a sibling fact down.
+   */
+  reportHostEvent(event: V2HostEventName, payload: V2JsonObject, callHandle?: V2CallHandle, timestamp = new Date().toISOString()): Promise<void> {
+    if (!v2HostEventsSupported()) return Promise.resolve();
+    return this.submit([{ kind: 'hostEvent', event, payload, ...(callHandle != null && { call_handle: callHandle }), timestamp }]);
+  }
 
   reportCallEndedWithCause(input: V2CallEndedWithCauseInput): Promise<void> {
     return this.submit([v2CallEndedWithCauseFact(input)]);
