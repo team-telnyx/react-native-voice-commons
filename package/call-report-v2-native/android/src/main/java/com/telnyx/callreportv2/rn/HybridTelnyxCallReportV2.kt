@@ -1,16 +1,26 @@
 package com.margelo.nitro.telnyx.callreportv2
 
+import com.margelo.nitro.NitroModules
 import com.margelo.nitro.core.Promise
 import com.telnyx.webrtc.mobile.shared.observability.api.v2.*
 import com.telnyx.webrtc.mobile.shared.observability.contract.v2.*
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
-/** No owner map here: OS/native and JS adopt the same process KMP registry. */
+/** OS/native and JS adopt the same process KMP registry. */
 class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
     override val memorySize: Long get() = 0L
-    companion object { private val ingress = Semaphore(64); private val dataIngress = Semaphore(60); private val shutdownIngress = Semaphore(64) }
+    companion object {
+        private val ingress = Semaphore(64)
+        private val dataIngress = Semaphore(60)
+        private val shutdownIngress = Semaphore(64)
+        private val deviceSessions = ConcurrentHashMap<String, DeviceSession>()
+        private val deviceLifecycle = Mutex()
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     override fun execute(inputJson: String): Promise<String> {
         val result = Promise<String>()
@@ -46,10 +56,24 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
             val config = V2BridgeConfiguration(c.string("nativeClientKey"), c.string("sdkInstanceId"),
                 c.string("sdkVersion"), c.string("osVersion"), "react-native", c.string("environment"),
                 c.string("loginType"), c.boolean("captureOnly"), c.boolean("enabled"))
-            return JsonPrimitive(registry.configure(config))
+            return deviceLifecycle.withLock {
+                val handle = registry.configure(config)
+                if (!deviceSessions.containsKey(handle)) {
+                    val session = DeviceSession(handle)
+                    deviceSessions[handle] = session
+                    session.start()
+                }
+                JsonPrimitive(handle)
+            }
         }
         val handle = command.string("sessionHandle")
-        if (operation == "shutdown") { registry.shutdown(handle); return JsonNull }
+        if (operation == "shutdown") {
+            deviceLifecycle.withLock {
+                registry.shutdown(handle)
+                deviceSessions.remove(handle)?.stop()
+            }
+            return JsonNull
+        }
         val client = registry.client(handle)
         when (operation) {
             "sip" -> client.configureSipAt(command.string("login"), command.string("password"), command.optional("timestamp"))
@@ -63,7 +87,9 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
                 require(records.size <= 100)
                 // Construct and validate the entire batch before entering the shared runtime.
                 val facts = records.map { fact(it.jsonObject) }
-                client.submit(facts)
+                val session = deviceSessions[handle]
+                if (session == null) client.submit(facts)
+                else session.submit(client, records, facts)
             }
             "capturedFrames" -> return JsonArray(client.capturedFrames().map(::JsonPrimitive))
             "suspend" -> client.suspendTelemetry()
@@ -72,6 +98,94 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
         }
         return JsonNull
     }
+    private inner class DeviceSession(private val handle: String) : V2DeviceSink {
+        private val events = V2DeviceEvents()
+        private val delivery = Mutex()
+        @Volatile private var stopped = false
+        private var observer: V2AudioDeviceObserver? = null
+
+        fun start() {
+            try {
+                val context = NitroModules.applicationContext ?: return
+                observer = V2AudioDeviceObserver(context, this)
+                observer?.start()
+            } catch (_: RuntimeException) {
+                // Device telemetry is optional even when the audio service fails.
+            }
+        }
+
+        fun stop() {
+            synchronized(events) {
+                stopped = true
+                events.clear()
+            }
+            observer?.stop()
+        }
+
+        override fun devices(list: List<V2AudioDevice>) = observe { events.onDevices(list, null) }
+
+        override fun outputDevice(d: V2AudioDevice) = observe { events.onOutput(d, null) }
+
+        private fun observe(build: () -> List<V2BridgeFact>) {
+            // Enter the delivery queue in callback order, then leave the framework thread.
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                delivery.withLock {
+                    yield()
+                    if (stopped) return@withLock
+                    val client = try {
+                        AndroidV2BridgeFactory.registry.client(handle)
+                    } catch (_: IllegalArgumentException) {
+                        if (deviceSessions.remove(handle, this@DeviceSession)) stop()
+                        return@withLock
+                    }
+                    val facts = synchronized(events) {
+                        if (stopped) return@withLock
+                        build()
+                    }
+                    // A stale call lease must not reject the session event or other calls' events.
+                    for (fact in facts) {
+                        if (stopped) break
+                        submitDiagnostics(client, listOf(fact))
+                    }
+                }
+            }
+        }
+
+        suspend fun submit(client: V2BridgeClient, records: JsonArray, facts: List<V2BridgeFact>) =
+            delivery.withLock {
+                client.submit(facts)
+                for (record in records) {
+                    val value = record.jsonObject
+                    val deviceFacts = synchronized(events) {
+                        if (stopped) return@withLock
+                        when (value.string("kind")) {
+                            "callStarted" -> events.onCallStarted(value.string("callHandle"), value.optional("timestamp"))
+                            "callEnded" -> {
+                                events.onCallEnded(value.string("callHandle"))
+                                emptyList()
+                            }
+                            "callEndedWithCause" -> {
+                                events.onCallEnded(value.string("call_handle"))
+                                emptyList()
+                            }
+                            else -> emptyList()
+                        }
+                    }
+                    if (deviceFacts.isNotEmpty()) submitDiagnostics(client, deviceFacts)
+                }
+            }
+
+        private suspend fun submitDiagnostics(client: V2BridgeClient, facts: List<V2BridgeFact>) {
+            try {
+                client.submit(facts)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Failed observations cannot fail the original call command or a framework callback.
+            }
+        }
+    }
+
     private fun fact(value: JsonObject): V2BridgeFact {
         val timestamp = value.optional("timestamp")
         return when (value.string("kind")) {
