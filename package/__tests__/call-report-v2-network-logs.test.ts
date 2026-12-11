@@ -51,7 +51,7 @@ jest.mock('../lib/connection', () => ({
 }));
 
 import log from 'loglevel';
-import { CallReportV2Client } from '../lib/call-report-v2';
+import { CallReportV2Client, V2LogBudget, V2_LOG_CHATTY_BURST_LINES, v2ResetLogBudget } from '../lib/call-report-v2';
 import { TelnyxRTC } from '../lib/client';
 
 const options = {
@@ -108,6 +108,67 @@ describe('SDK log mirror', () => {
     const entry = netStates().find((f) => f.kind === 'logEntry');
     expect(entry.message.length).toBe(4096);
     void client.shutdown();
+  });
+
+  test('debug and info lines mirror too (JS forwardSdkLog levels)', async () => {
+    v2ResetLogBudget();
+    const previous = log.getLevel();
+    log.setLevel('debug');
+    const client = new CallReportV2Client(options);
+    log.debug('[Peer] ICE gathering state changed');
+    log.info('[Call] answer sent');
+    await settleV2();
+    const entries = netStates().filter((f) => f.kind === 'logEntry');
+    expect(entries).toEqual([
+      expect.objectContaining({ level: 'debug', message: '[Peer] ICE gathering state changed' }),
+      expect.objectContaining({ level: 'info', message: '[Call] answer sent' }),
+    ]);
+    log.setLevel(previous);
+    await client.shutdown();
+  });
+
+  test('a level the app disabled never reaches the mirror', async () => {
+    v2ResetLogBudget();
+    const previous = log.getLevel();
+    log.setLevel('warn');
+    const client = new CallReportV2Client(options);
+    log.debug('[Test] hidden debug');
+    log.info('[Test] hidden info');
+    await settleV2();
+    expect(netStates().filter((f) => f.kind === 'logEntry')).toEqual([]);
+    log.setLevel(previous);
+    await client.shutdown();
+  });
+
+  test('chatty levels are capped; warn and error always travel', async () => {
+    v2ResetLogBudget(() => 1000); // frozen clock: no refill
+    const previous = log.getLevel();
+    log.setLevel('debug');
+    const client = new CallReportV2Client(options);
+    // Batches of 25 stay under the bridge's own in-flight data cap.
+    for (let i = 0; i < V2_LOG_CHATTY_BURST_LINES + 50; i++) {
+      log.debug(`[Test] line ${i}`);
+      if (i % 25 === 24) await settleV2();
+    }
+    log.warn('[Test] still reported');
+    await settleV2();
+    const entries = netStates().filter((f) => f.kind === 'logEntry');
+    expect(entries.filter((e) => e.level === 'debug')).toHaveLength(V2_LOG_CHATTY_BURST_LINES);
+    expect(entries.filter((e) => e.level === 'warn')).toHaveLength(1);
+    log.setLevel(previous);
+    v2ResetLogBudget();
+    await client.shutdown();
+  });
+
+  test('the budget refills with time and bounds bytes', () => {
+    let now = 0;
+    const budget = new V2LogBudget(() => now);
+    expect(budget.take(200 * 1024)).toBe(false); // larger than the byte burst
+    for (let i = 0; i < V2_LOG_CHATTY_BURST_LINES; i++) expect(budget.take(10)).toBe(true);
+    expect(budget.take(10)).toBe(false);
+    now += 1000; // 1 s -> 20 more lines
+    for (let i = 0; i < 20; i++) expect(budget.take(10)).toBe(true);
+    expect(budget.take(10)).toBe(false);
   });
 
   test('a shut-down owner stops mirroring', async () => {

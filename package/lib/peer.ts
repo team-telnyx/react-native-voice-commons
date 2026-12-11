@@ -589,7 +589,10 @@ export class Peer {
   };
 
   private onIceCandidateError = (event: RTCIceCandidateEvent<'icecandidateerror'>) => {
-    log.error('[Peer] ICE candidate error', event);
+    // JS BaseCall/native Peer: the line starts with "ICE candidate error" so the report files
+    // it under the ice_candidate_error log category.
+    const failure = event as unknown as { errorCode?: number; errorText?: string; url?: string };
+    log.debug(`ICE candidate error: ${failure?.errorCode ?? ''} ${(failure?.errorText ?? '').slice(0, 256)} ${failure?.url ?? ''}`.trim());
   };
 
   private getIceServersInternal() {

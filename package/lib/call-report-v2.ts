@@ -463,9 +463,49 @@ function v2DescribeLogArgs(args: unknown[]): string | null {
   return composed.length > V2_LOG_MIRROR_MAX_CHARS ? composed.slice(0, V2_LOG_MIRROR_MAX_CHARS) : composed;
 }
 
-function v2MirrorLogCall(level: 'warn' | 'error', args: unknown[]): void {
+/**
+ * JS `forwardSdkLog` forwards every SDK log line (trace..error). warn/error lines always
+ * travel; the chatty levels (trace/debug/info) are capped per process so an app that logs
+ * heavily cannot flood the report: a token bucket of V2_LOG_CHATTY_LINES_PER_S lines/s
+ * (burst V2_LOG_CHATTY_BURST_LINES) and V2_LOG_CHATTY_BYTES_PER_S bytes/s (burst
+ * V2_LOG_CHATTY_BURST_BYTES). A line over the budget is dropped (never queued) and each
+ * line is truncated at V2_LOG_MIRROR_MAX_CHARS. The loglevel threshold still applies:
+ * a level the app disabled never reaches the mirror.
+ */
+export const V2_LOG_CHATTY_LINES_PER_S = 20;
+export const V2_LOG_CHATTY_BURST_LINES = 200;
+export const V2_LOG_CHATTY_BYTES_PER_S = 16 * 1024;
+export const V2_LOG_CHATTY_BURST_BYTES = 128 * 1024;
+const V2_MIRRORED_LEVELS: readonly V2LogLevel[] = ['trace', 'debug', 'info', 'warn', 'error'];
+
+export class V2LogBudget {
+  private lines = V2_LOG_CHATTY_BURST_LINES;
+  private bytes = V2_LOG_CHATTY_BURST_BYTES;
+  private at: number | null = null;
+  constructor(private readonly now: () => number = () => Date.now()) {}
+  /** Whether one chatty line of [size] bytes may travel now (and spends it). */
+  take(size: number): boolean {
+    const now = this.now();
+    if (this.at != null) {
+      const seconds = Math.max(0, now - this.at) / 1000;
+      this.lines = Math.min(V2_LOG_CHATTY_BURST_LINES, this.lines + seconds * V2_LOG_CHATTY_LINES_PER_S);
+      this.bytes = Math.min(V2_LOG_CHATTY_BURST_BYTES, this.bytes + seconds * V2_LOG_CHATTY_BYTES_PER_S);
+    }
+    this.at = now;
+    if (this.lines < 1 || this.bytes < size) return false;
+    this.lines -= 1; this.bytes -= size;
+    return true;
+  }
+}
+let v2ChattyLogBudget = new V2LogBudget();
+/** Test hook: a fresh budget (optionally on a fake clock). */
+export function v2ResetLogBudget(now?: () => number): void { v2ChattyLogBudget = new V2LogBudget(now); }
+
+function v2MirrorLogCall(level: V2LogLevel, args: unknown[]): void {
+  if (liveV2Clients.size === 0) return;
   const message = v2DescribeLogArgs(args);
   if (message == null) return;
+  if (level !== 'warn' && level !== 'error' && !v2ChattyLogBudget.take(v2Utf8Bytes(message))) return;
   for (const client of Array.from(liveV2Clients)) {
     try {
       void client.reportLogEntry({ level, message }).catch(() => undefined);
@@ -473,7 +513,7 @@ function v2MirrorLogCall(level: 'warn' | 'error', args: unknown[]): void {
   }
 }
 
-/** Installs the loglevel warn/error mirror once, chaining any existing factory. */
+/** Installs the loglevel mirror once (every JS level), chaining any existing factory. */
 function installV2LogMirror(): void {
   if (logMirrorInstalled) return;
   if (typeof log.methodFactory !== 'function') return; // loglevel replaced by a partial mock; skip mirroring
@@ -481,12 +521,12 @@ function installV2LogMirror(): void {
   const previousFactory = log.methodFactory;
   log.methodFactory = function (methodName, level, loggerName) {
     const original = previousFactory.call(log, methodName, level, loggerName);
-    if (methodName !== 'warn' && methodName !== 'error') return original;
+    if (!V2_MIRRORED_LEVELS.includes(methodName as V2LogLevel)) return original;
     return function mirrored(...args: unknown[]) {
       try {
         (original as (...a: unknown[]) => void)(...args);
       } catch { /* the mirrored call keeps original console behaviour */ }
-      v2MirrorLogCall(methodName as 'warn' | 'error', args);
+      v2MirrorLogCall(methodName as V2LogLevel, args);
     };
   };
   log.setLevel(log.getLevel()); // rebuild the bound methods through the new factory
