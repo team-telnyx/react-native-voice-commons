@@ -1,4 +1,4 @@
-import { v2AudioDetails, v2AudioTransceiver, v2CodecDetails, v2Defined, v2PeerState, v2Read } from './call-report-v2-media';
+import { v2AddPairTotals, v2AudioDetails, v2AudioTransceiver, v2CodecDetails, v2Defined, v2PeerState, v2Read } from './call-report-v2-media';
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
 import { V2TimingMarks, v2CallTimingsPayload, v2IceServerInfos, type V2JsonObject, type V2TimingMark } from './v2-host-events';
@@ -2010,6 +2010,7 @@ export class Call extends EventEmitter<CallEvents> {
         ['pair', pair], ['tr', transport]] as const) {
         if (row) for (const [key, value] of Object.entries(row)) if (typeof value === 'number' && Number.isFinite(value)) numbers[prefix + '.' + key] = value;
       }
+      v2AddPairTotals(numbers, rows);
       const now = v2ObservationNow(), intervalMs = Math.max(1, now - this.v2LastSampleAt);
       this.noteV2FirstPackets(numbers, now);
       // The ICE transport state in the stats is an observation of ICE connected too (the

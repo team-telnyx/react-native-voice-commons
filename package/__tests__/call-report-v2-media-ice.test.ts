@@ -408,6 +408,36 @@ describe('call media and ICE observations', () => {
     expect(facts.filter((f) => f.kind === 'stats').length).toBeGreaterThanOrEqual(2);
   });
 
+  test('stats include all candidate-pair counters alongside the selected pair counters', async () => {
+    const stats = audioStats();
+    const counters = {
+      requestsSent: 2, responsesReceived: 3, requestsReceived: 4, responsesSent: 5,
+      consentRequestsSent: 6, bytesSent: 7, bytesReceived: 8, packetsSent: 9,
+      packetsReceived: 10, packetsDiscardedOnSend: 0, bytesDiscardedOnSend: 12,
+    };
+    Object.assign(stats.get('pair-1')!, counters, { currentRoundTripTime: 0.1 });
+    stats.set('pair-2', {
+      id: 'pair-2', type: 'candidate-pair', requestsSent: 20, packetsSent: 12,
+      responsesReceived: '30', bytesDiscardedOnSend: Infinity,
+    });
+    stats.set('other', { id: 'other', type: 'transport', requestsSent: 100 });
+    const { call, peer, facts } = buildCall(jest.fn().mockResolvedValue(stats));
+    await (call as any).sampleV2(peer);
+    await flush();
+    const fact = facts.find((event) => event.kind === 'stats');
+    expect(fact).toMatchObject({
+      candidatePairId: 'pair-1',
+      numbers: {
+        ...Object.fromEntries(Object.entries(counters).map(([field, value]) => ['pair.' + field, value])),
+        'pairs.requestsSent': 22, 'pairs.responsesReceived': 3, 'pairs.requestsReceived': 4,
+        'pairs.responsesSent': 5, 'pairs.consentRequestsSent': 6, 'pairs.bytesSent': 7,
+        'pairs.bytesReceived': 8, 'pairs.packetsSent': 21, 'pairs.packetsReceived': 10,
+        'pairs.packetsDiscardedOnSend': 0, 'pairs.bytesDiscardedOnSend': 12,
+      },
+    });
+    expect(fact?.numbers['pairs.currentRoundTripTime']).toBeUndefined();
+  });
+
   test('gathered local candidates report the iceCandidate fact on both ICE modes', async () => {
     const { call, peer, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
     (call as any).noteV2PeerCreated();

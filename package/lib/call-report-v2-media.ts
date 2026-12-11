@@ -143,3 +143,21 @@ export function v2AudioDetails(transceiver: any, input: any) {
     extra: Object.keys(extra).length ? extra : undefined,
   });
 }
+
+const pairCounterFields = [
+  'requestsSent', 'responsesReceived', 'requestsReceived', 'responsesSent', 'consentRequestsSent',
+  'bytesSent', 'bytesReceived', 'packetsSent', 'packetsReceived',
+  'packetsDiscardedOnSend', 'bytesDiscardedOnSend',
+];
+
+export function v2AddPairTotals(numbers: Record<string, number>, rows: any[]): void {
+  for (const row of rows) {
+    if (row.type !== 'candidate-pair') continue;
+    for (const field of pairCounterFields) {
+      const value = row[field];
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+      const key = 'pairs.' + field;
+      numbers[key] = (numbers[key] ?? 0) + value;
+    }
+  }
+}
