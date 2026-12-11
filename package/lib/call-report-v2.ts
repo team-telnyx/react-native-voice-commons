@@ -47,6 +47,8 @@ export type V2Fact = (
   | { kind: 'sdkCreated'; durationMs: number }
   | { kind: 'socketStarting' | 'socketOpened'; url: string }
   | { kind: 'socketClosed'; code: number | null; reason: string | null; failed: boolean; byClient: boolean }
+  /** JS socket_failed: a socket that never opened (SessionTelemetry.socketEnded). */
+  | { kind: 'socketFailed'; attempt: number; will_retry: boolean; close_code?: number; error_name: string; error_message: string; error_code: string; close_reason?: string; was_clean?: boolean; elapsed_ms?: number; online?: boolean }
   | { kind: 'signalingFrame'; text: string; outbound: boolean }
   | { kind: 'clientReady' }
   | { kind: 'gateway'; state: string }

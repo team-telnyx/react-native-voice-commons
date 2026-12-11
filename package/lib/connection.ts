@@ -21,6 +21,23 @@ type ConnectionEvents = {
 
 const LOGIN_METHODS = new Set(['login', 'anonymous_login']);
 
+/** Gap #2: what the client knows about one signaling socket attempt, for socket_failed. */
+export interface V2SocketContext {
+  /** 1-based socket attempt in the current connect/reconnect chain. */
+  attempt?: number;
+  /** Whether the SDK will connect again after this attempt fails. */
+  willRetry?: () => boolean;
+  /** The host's last known online state (NetInfo); unknown stays absent. */
+  online?: () => boolean | null | undefined;
+}
+
+/** JS SessionTelemetry.socketEnded: the canonical error of a socket that never opened. */
+const V2_SOCKET_FAILED_ERROR = {
+  name: 'SocketError',
+  message: 'WebSocket closed before the connection was established',
+  code: '45001',
+} as const;
+
 export class Connection extends EventEmitter<ConnectionEvents> {
   public socket: SignalingSocket;
   private isSocketConnected: boolean = false;
@@ -60,9 +77,43 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   public observeV2(fact: import('./call-report-v2').V2Fact): void {
     void this.callReportV2?.submit([fact]).catch(() => log.warn('[CallReportV2] Signaling fact rejected'));
   }
-  constructor(voiceSDKId?: string, environment: TelnyxEnvironment = 'production', callReportV2?: import('./call-report-v2').CallReportV2Client) {
+  private readonly v2Socket: V2SocketContext;
+  private v2Opened = false;
+  private v2Ended = false;
+  private v2StartedAt = 0;
+
+  /**
+   * Gap #2 (JS SessionTelemetry.socketEnded): a socket that never opened ends as
+   * socket_failed (coded 45001 SocketError with attempt, will_retry and
+   * extra.elapsed_ms/online/was_clean), never as socket_closed; an opened socket
+   * keeps its socket_closed record. Reported once per socket.
+   */
+  private observeV2SocketEnded(closed: { failed: boolean; byClient: boolean }): void {
+    if (this.v2Ended) return;
+    this.v2Ended = true;
+    const timestamp = new Date().toISOString();
+    if (this.v2Opened) {
+      this.observeV2({ kind: 'socketClosed', code: null, reason: null, ...closed, timestamp });
+      return;
+    }
+    const online = this.v2Socket.online?.();
+    this.observeV2({
+      kind: 'socketFailed',
+      attempt: Math.max(1, this.v2Socket.attempt ?? 1),
+      will_retry: this.v2Socket.willRetry?.() === true,
+      error_name: V2_SOCKET_FAILED_ERROR.name,
+      error_message: V2_SOCKET_FAILED_ERROR.message,
+      error_code: V2_SOCKET_FAILED_ERROR.code,
+      was_clean: false,
+      elapsed_ms: Math.max(0, Date.now() - this.v2StartedAt),
+      ...(typeof online === 'boolean' && { online }),
+      timestamp,
+    });
+  }
+  constructor(voiceSDKId?: string, environment: TelnyxEnvironment = 'production', callReportV2?: import('./call-report-v2').CallReportV2Client, v2Socket: V2SocketContext = {}) {
     super();
     this.callReportV2 = callReportV2;
+    this.v2Socket = v2Socket;
     this.customVoiceSDKId = voiceSDKId;
     this.signalingHost = resolveSignalingHost(environment);
     const wsUrl = this.buildWebsocketURL();
@@ -80,6 +131,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     // validation follow platform defaults (VSDK-909). The previous transport
     // unconditionally accepted any certificate for any host.
     log.debug('[Connection]: Using built-in WebSocket with default TLS certificate validation');
+    this.v2StartedAt = Date.now();
     this.observeV2({ kind: 'socketStarting', url: wsUrl, timestamp: new Date().toISOString() });
     this.socket = createSignalingSocket(wsUrl);
 
@@ -88,6 +140,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
+      this.v2Opened = true;
       this.observeV2({ kind: 'socketOpened', url: wsUrl, timestamp: new Date().toISOString() });
       log.debug('[Connection]: WebSocket connection opened');
       this.isSocketConnected = true;
@@ -113,7 +166,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
-      this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: true, byClient: false, timestamp: new Date().toISOString() });
+      this.observeV2SocketEnded({ failed: true, byClient: false });
       log.error('[Connection]: WebSocket error occurred', error);
       this.rejectPendingTransactions(new Error('Connection error'));
       try {
@@ -135,7 +188,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       // `telnyx.client.error`, causing Commons to replace the client that owns
       // the pending call reattach.
       const closedIntentionally = this.isClosed;
-      if (!closedIntentionally) this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: false, byClient: false, timestamp: new Date().toISOString() });
+      if (!closedIntentionally) this.observeV2SocketEnded({ failed: false, byClient: false });
 
       log.debug('[Connection]: WebSocket connection closed');
       this.isClosed = true;
@@ -266,7 +319,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   public close = (options: { closedByNetwork?: boolean } = {}) => {
     const byNetwork = options.closedByNetwork === true;
-    if (!this.isClosed) this.observeV2({ kind: 'socketClosed', code: null, reason: null, failed: byNetwork, byClient: !byNetwork, timestamp: new Date().toISOString() });
+    if (!this.isClosed) this.observeV2SocketEnded({ failed: byNetwork, byClient: !byNetwork });
     this.isClosed = true;
     this.isSocketConnected = false;
     this.reconnectEnabled = false;

@@ -113,6 +113,8 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private v2LastOnline: boolean | null = null;
   /** B2: the connection whose loss was already recorded as 45002. */
   private v2LostConnection: object | null = null;
+  /** Gap #2: signaling socket attempts in the current connect chain. */
+  private v2SocketAttempts = 0;
 
   /**
    * Call Report V2: the answer/decline requested at the SDK boundary for a
@@ -892,6 +894,14 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
     this.throwIfConnectCanceled(connectionGeneration);
 
+    // Gap #2: socket attempts count per connect chain (reset once a login succeeds), and a
+    // never-opened attempt is retried only while the network-recovery window is open.
+    const v2Socket = {
+      attempt: (this.v2SocketAttempts += 1),
+      willRetry: () => this.reconnecting,
+      online: () => this.v2LastOnline,
+    };
+
     // Use custom voice_sdk_id for push notifications (matching iOS SDK behavior)
     const pushVoiceSDKId = (this as any)._pushVoiceSDKId;
     if (this.isCallFromPush && pushVoiceSDKId) {
@@ -905,7 +915,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
           pushVoiceSDKId
         );
       }
-      this.connection = new Connection(pushVoiceSDKId, this.options.environment, this.options.callReportV2);
+      this.connection = new Connection(pushVoiceSDKId, this.options.environment, this.options.callReportV2, v2Socket);
     } else {
       log.debug('[TelnyxRTC] Creating standard connection');
       if (__DEV__) {
@@ -916,7 +926,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
           pushVoiceSDKId
         );
       }
-      this.connection = new Connection(undefined, this.options.environment, this.options.callReportV2);
+      this.connection = new Connection(undefined, this.options.environment, this.options.callReportV2, v2Socket);
     }
 
     // Store reference to this client in the connection for CallKit UUID access
@@ -1059,6 +1069,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         this.options.login && this.options.password ? this.options.login.startsWith('gencred') ? 'gencred' : 'sip_credentials' : 'token');
     }
     log.debug('[TelnyxRTC] Login successful, session ID:', this.sessionId);
+    this.v2SocketAttempts = 0;
 
     // Don't send attach call if we expect an invite to come through
     // The attach call is mainly for cases where the invite might be missed
@@ -1113,6 +1124,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       this.explicitDisconnectRequested = true;
       this.recoveryReattachActive = false;
       this.reconnecting = false;
+      this.v2SocketAttempts = 0;
     }
 
     this.cancelReconnectionTimer();

@@ -115,6 +115,10 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
                 initial = value.boolOrFalse("initial"), effectiveType = value.textOrNull("effective_type"),
                 downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
                 connectionType = value.textOrNull("connection_type"), timestamp = timestamp), value.optional("call_handle"))
+            "socketFailed" -> V2HostEvents.socketFailed(value.number("attempt"), value.boolean("will_retry"),
+                value.doubleOrNull("close_code"), value.string("error_name"), value.string("error_message"),
+                value.string("error_code"), value.textOrNull("close_reason"), value.boolOrNull("was_clean"),
+                value.doubleOrNull("elapsed_ms"), value.boolOrNull("online"), timestamp)
             "mediaPermission" -> V2HostEvents.mediaPermission(value.optional("call_handle"), value.string("media_kind"),
                 value.boolean("granted"), value.boolOrFalse("after_recovery"), value.textOrNull("error_name"),
                 value.textOrNull("error_message"), value.textOrNull("error_code"), timestamp)
