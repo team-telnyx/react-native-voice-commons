@@ -192,8 +192,11 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
         val base = baseFact(value)
         val fields = value["payload_fields"]?.let { it as? JsonObject ?: throw IllegalArgumentException("payload_fields") }
         val extra = value["payload_extra"]?.let { it as? JsonObject ?: throw IllegalArgumentException("payload_extra") }
-        if (fields == null && extra == null) return base
-        return V2BridgeFacts.withPayload(base, fields?.toString(), extra?.toString())
+        val enriched = if (fields == null && extra == null) base
+            else V2BridgeFacts.withPayload(base, fields?.toString(), extra?.toString())
+        if (value.string("kind") != "sdkCreated") return enriched
+        val platform = V2SdkCreatedExtra.build() ?: return enriched
+        return V2BridgeFacts.withPayload(enriched, null, platform.toString())
     }
 
     private fun baseFact(value: JsonObject): V2BridgeFact {

@@ -52,6 +52,7 @@ import type { MediaEvent } from './messages/media';
 import { isMediaEvent } from './messages/media';
 import { isValidGatewayStateResponse } from './messages/gateway';
 import { from } from 'rxjs';
+import { v2RtpCapabilities } from './v2-rtp-capabilities';
 
 type TelnyxRTCEvents = {
   'telnyx.client.ready': () => void;
@@ -331,7 +332,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         options: v2SdkOptions(opts, DEFAULT_PROD_ICE_SERVERS),
         raw_client_options: v2RawClientOptions(v2ClientOptionsForReport(opts)),
       }));
+      // JS sdk_created.extra.rtp_capabilities; devices and permissions are added by the native module.
+      const rtpCapabilities = v2RtpCapabilities();
       void opts.callReportV2.submit([{ kind: 'sdkCreated', durationMs: Math.max(0, v2ObservationNow() - v2ConstructionStart),
+        ...(rtpCapabilities && { payload_extra: { rtp_capabilities: rtpCapabilities } }),
         timestamp: new Date().toISOString() }]).catch(() => log.warn('[CallReportV2] SDK creation fact rejected'));
       this.v2Timeline?.created();
     }
