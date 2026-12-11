@@ -103,6 +103,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * extra.elapsed_ms/online/was_clean), never as socket_closed; an opened socket
    * keeps its socket_closed record. Reported once per socket.
    */
+  /** The host's last known reachability (JS navigator.onLine), when known. */
+  public v2Online(): boolean | undefined {
+    const online = this.v2Socket.online?.();
+    return typeof online === 'boolean' ? online : undefined;
+  }
+
   private observeV2SocketEnded(closed: { failed: boolean; byClient: boolean; wasClean?: boolean }): void {
     if (this.v2Ended) return;
     this.v2Ended = true;

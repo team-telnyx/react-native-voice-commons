@@ -1,6 +1,6 @@
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
-import { V2TimingMarks, v2CallTimingsPayload, type V2TimingMark } from './v2-host-events';
+import { V2TimingMarks, v2CallTimingsPayload, v2IceServerInfos, type V2JsonObject, type V2TimingMark } from './v2-host-events';
 import { EventEmitter } from 'eventemitter3';
 import log from 'loglevel';
 import uuid from 'uuid-random';
@@ -453,8 +453,23 @@ export class Call extends EventEmitter<CallEvents> {
     const callerName = v2Text(direction === 'inbound' ? options.remoteCallerIdName : options.callerIdName);
     const destinationNumber = v2Text(options.destinationNumber);
     const customHeaderNames = (options.customHeaders ?? []).map((header) => header?.name).filter((name): name is string => !!v2Text(name));
+    // Native #903 / JS: raw_call_options is the app's own call options (credential-free: names
+    // only for headers); extra carries the ICE servers the peer will use and reachability.
+    const rawCallOptions: V2JsonObject = {
+      ...(callerName !== undefined && { caller_name: callerName }),
+      ...(callerNumber !== undefined && { caller_number: callerNumber }),
+      ...(customHeaderNames.length > 0 && { custom_header_names: customHeaderNames }),
+      ...(destinationNumber !== undefined && { destination_number: destinationNumber }),
+    };
+    const online = connection.v2Online?.();
+    const startedExtra: V2JsonObject = {
+      ice_servers: v2IceServerInfos(customIceServers ? options.peerConnectionOptions!.iceServers! : DEFAULT_PROD_ICE_SERVERS),
+      ...(online !== undefined && { online }),
+    };
     this.queueV2(async (owner, callHandle) => owner.submit([
-      { kind: 'callStarted', callHandle, direction, trickleIce: options.peerConnectionOptions?.useTrickleIce === true,
+      { kind: 'callStarted', callHandle, direction,
+        ...(Object.keys(rawCallOptions).length > 0 && { payload_fields: { raw_call_options: rawCallOptions } }),
+        payload_extra: startedExtra, trickleIce: options.peerConnectionOptions?.useTrickleIce === true,
         forceRelay: options.peerConnectionOptions?.iceTransportPolicy === 'relay', isReattach,
         audioEnabled: options.audio !== false, videoEnabled: false, iceServersCount, customIceServers,
         ...(callerNumber !== undefined && { callerNumber }), ...(callerName !== undefined && { callerName }),

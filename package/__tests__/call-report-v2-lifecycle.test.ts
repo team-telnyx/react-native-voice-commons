@@ -85,6 +85,14 @@ test('actual Call captures original state then final stats before one peer close
     destinationNumber: 'local-test',
     customHeaderNames: ['X-Trace'],
   });
+  // Native #903 raw_call_options (header names only) and extra.ice_servers (no credentials).
+  expect((facts[0] as any).payload_fields).toEqual({ raw_call_options: {
+    caller_name: 'Alice', caller_number: (facts[0] as any).callerNumber, custom_header_names: ['X-Trace'], destination_number: 'local-test',
+  } });
+  expect((facts[0] as any).payload_extra.ice_servers).toEqual(expect.arrayContaining([
+    { url: 'stun:stun.l.google.com:19302', has_credential: false },
+    expect.objectContaining({ url: expect.stringMatching(/^turns?:/), has_credential: true }),
+  ]));
   expect(JSON.stringify(facts[0])).not.toContain('secret-value');
   expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
   const stats = facts.find((f) => f.kind === 'stats') as Extract<V2Fact, { kind: 'stats' }>;
