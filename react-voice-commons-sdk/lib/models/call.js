@@ -184,6 +184,18 @@ class Call {
     return this._telnyxCall;
   }
   /**
+   * The app refused the microphone before answering this call (Android RECORD_AUDIO denied):
+   * records the call's media_permission denial and error 42001 in the V2 call report, like JS
+   * answer() does when getUserMedia is denied. Telemetry only; the app still declines the call.
+   */
+  noteMicrophoneDenied() {
+    try {
+      this._telnyxCall.observeV2MicrophoneDenied?.();
+    } catch {
+      // Reporting never affects the call flow.
+    }
+  }
+  /**
    * Inject an ICE failure into the underlying SDK recovery flow for manual
    * testing. The underlying SDK accepts this only when debug mode is enabled.
    *
