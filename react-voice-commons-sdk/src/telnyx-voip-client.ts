@@ -302,6 +302,14 @@ export class TelnyxVoipClient {
   }
 
   /**
+   * True while newCall() is still creating an outgoing call (the SDK is in
+   * getUserMedia, possibly behind the OS microphone prompt) and no Call exists yet.
+   */
+  get isStartingCall(): boolean {
+    return this._callStateController.isStartingCall;
+  }
+
+  /**
    * Current active call (synchronous access).
    */
   get currentActiveCall(): Call | null {

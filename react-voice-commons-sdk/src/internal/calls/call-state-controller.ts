@@ -19,6 +19,16 @@ export class CallStateController {
   private readonly _calls = new BehaviorSubject<Call[]>([]);
   private readonly _callMap = new Map<string, Call>();
   private _disposed = false;
+  /** Outgoing calls whose SDK newCall (getUserMedia, which may show the OS mic prompt) is still pending. */
+  private _startingCalls = 0;
+
+  /**
+   * True while an outgoing call is being created and has no Call yet: the SDK is
+   * still in getUserMedia, whose Android permission dialog pauses the activity.
+   */
+  get isStartingCall(): boolean {
+    return this._startingCalls > 0;
+  }
   private _listenerClient?: TelnyxRTC;
 
   // Callbacks for waiting for invite logic (used for push notifications)
@@ -234,7 +244,9 @@ export class CallStateController {
           useTrickleIce: this._sessionManager.useTrickleIce,
         },
       };
-      const telnyxCall = await this._sessionManager.telnyxClient.newCall(callOptions);
+      const telnyxCall = await this._startingCall(() =>
+        this._sessionManager.telnyxClient!.newCall(callOptions)
+      );
 
       // Create our wrapper Call object
       const call = new Call(
@@ -255,6 +267,15 @@ export class CallStateController {
     } catch (error) {
       console.error('Failed to create new call:', error);
       throw error;
+    }
+  }
+
+  private async _startingCall<T>(start: () => Promise<T>): Promise<T> {
+    this._startingCalls++;
+    try {
+      return await start();
+    } finally {
+      this._startingCalls--;
     }
   }
 

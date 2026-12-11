@@ -199,6 +199,14 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
       return;
     }
 
+    // An outgoing call still being created (getUserMedia's Android microphone
+    // prompt pauses the activity) is not the app going to the background: a
+    // logout here would drop the socket under the call (OVN-RNP-1 mic-allow/E5).
+    if (voipClient.isStartingCall) {
+      log('Outgoing call being created (permission prompt) - skipping background disconnection');
+      return;
+    }
+
     // Check if there are any active calls that should prevent disconnection
     const activeCalls = voipClient.currentCalls;
     const hasOngoingCall =

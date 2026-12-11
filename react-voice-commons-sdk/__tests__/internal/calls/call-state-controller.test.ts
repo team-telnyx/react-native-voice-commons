@@ -48,4 +48,29 @@ describe('CallStateController', () => {
       })
     );
   });
+
+  it('is starting a call only while the SDK newCall is pending (mic prompt window)', async () => {
+    let finish: (call: unknown) => void = () => undefined;
+    let fail: (error: Error) => void = () => undefined;
+    const newCall = jest
+      .fn()
+      .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      .mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)));
+    const controller = createController(newCall);
+    expect(controller.isStartingCall).toBe(false);
+
+    const placed = controller.newCall('15551234567');
+    expect(controller.isStartingCall).toBe(true);
+    finish(mockTelnyxCall());
+    await placed;
+    expect(controller.isStartingCall).toBe(false);
+
+    const denied = controller.newCall('15551234567');
+    expect(controller.isStartingCall).toBe(true);
+    const error = new Error('Permission denied');
+    error.name = 'SecurityError';
+    fail(error);
+    await expect(denied).rejects.toBe(error);
+    expect(controller.isStartingCall).toBe(false);
+  });
 });
