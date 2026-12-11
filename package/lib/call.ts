@@ -1276,7 +1276,8 @@ export class Call extends EventEmitter<CallEvents> {
     const observedAt = new Date().toISOString();
     // JS: last_state never records hangup/destroy/purge/recovering.
     if (!['hangup', 'destroy', 'purge', 'recovering'].includes(state)) this.v2LastState = state;
-    this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state, timestamp: observedAt }]));
+    const context = this.v2ContextFacts();
+    this.queueV2(async (owner, callHandle) => owner.submit([...context(callHandle), { kind: 'callState', callHandle, state, timestamp: observedAt }]));
   };
 
   private isTrickleIceEnabled = () => Boolean(this.options.peerConnectionOptions?.useTrickleIce);
@@ -1365,7 +1366,8 @@ export class Call extends EventEmitter<CallEvents> {
     if (state !== 'ended' && !v2Silent) this.v2LastState = mapped;
     if (state === 'active') { this.v2Answered = true; this.startV2Stats(); this.markV2Timing('call-active'); this.maybeSendV2Timings(); }
     if (!v2Silent) {
-      this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state: mapped, timestamp: observedAt }]));
+      const context = this.v2ContextFacts();
+      this.queueV2(async (owner, callHandle) => owner.submit([...context(callHandle), { kind: 'callState', callHandle, state: mapped, timestamp: observedAt }]));
     }
     const prevState = this.state;
     this.state = state;
@@ -1805,9 +1807,10 @@ export class Call extends EventEmitter<CallEvents> {
   private handleRingingEvent = (msg: RingingEvent) => {
     log.debug('[Call] Ringing event received', msg);
     this.markV2Timing('ringing');
-    this.setState('ringing');
+    // The ids first, so the `ringing` call_state (and its listeners) already see them (JS _telnyxIds).
     this.telnyxLegId = msg.params.telnyx_leg_id;
     this.telnyxSessionId = msg.params.telnyx_session_id;
+    this.setState('ringing');
   };
 
   private handleHangupEvent = (msg: ByeEvent) => {
@@ -1818,6 +1821,7 @@ export class Call extends EventEmitter<CallEvents> {
     this.v2CauseCode = this.v2OptionalCode(params.causeCode);
     this.v2SipCode = this.v2OptionalCode(params.sipCode);
     this.v2SipReason = this.v2OptionalCause(params.sipReason);
+    this.v2SipCallId = this.v2OptionalCause((params as { sip_call_id?: unknown }).sip_call_id) ?? undefined;
 
     // Log call end details to report collector
     this.callReportCollector?.log('info', 'Call ended', {
@@ -1861,6 +1865,36 @@ export class Call extends EventEmitter<CallEvents> {
     };
   }
 
+  /**
+   * KMP 0.2.12 C1/C2 context for the next call_state / call_ended, read NOW (JS readPeerStates at
+   * setState time, _telnyxIds): the peer's four states and the provider ids when they changed.
+   * Absent states stay absent; ids are sent only once per value (they are sticky in the bridge).
+   */
+  private v2ContextFacts(): (handle: import('./call-report-v2').V2CallHandle) => import('./call-report-v2').V2Fact[] {
+    let pc: { signalingState?: unknown; iceConnectionState?: unknown; iceGatheringState?: unknown; connectionState?: unknown } | null = null;
+    try { pc = (this.peer?.getPeerConnection?.() as typeof pc) ?? null; } catch { pc = null; }
+    const text = (value: unknown) => (typeof value === 'string' && value.length > 0 ? value : undefined);
+    const states = pc ? {
+      ...(text(pc.signalingState) && { signaling_state: text(pc.signalingState) }),
+      ...(text(pc.iceConnectionState) && { ice_connection_state: text(pc.iceConnectionState) }),
+      ...(text(pc.iceGatheringState) && { ice_gathering_state: text(pc.iceGatheringState) }),
+      ...(text(pc.connectionState) && { connection_state: text(pc.connectionState) }),
+    } : {};
+    const ids = {
+      ...(text(this.telnyxLegId) && { telnyx_leg_id: text(this.telnyxLegId) }),
+      ...(text(this.telnyxSessionId) && { telnyx_session_id: text(this.telnyxSessionId) }),
+      ...(text(this.v2SipCallId) && { sip_call_id: text(this.v2SipCallId) }),
+    };
+    const idsKey = JSON.stringify(ids);
+    const sendIds = Object.keys(ids).length > 0 && idsKey !== this.v2SentIdsKey;
+    if (sendIds) this.v2SentIdsKey = idsKey;
+    return (call_handle) => [
+      ...(sendIds ? [{ kind: 'callIdentifiers' as const, call_handle, ...ids }] : []),
+      ...(Object.keys(states).length > 0 ? [{ kind: 'peerStates' as const, call_handle, ...states }] : []),
+    ];
+  }
+  private v2SentIdsKey = '';
+  private v2SipCallId: string | undefined;
   private queueV2(operation: (owner: import('./call-report-v2').CallReportV2Client, handle: import('./call-report-v2').V2CallHandle) => Promise<void>, terminal = false): void {
     const owner = this.connection.callReportV2, handle = this.v2Handle;
     if (!owner || !handle) return;
@@ -2332,11 +2366,13 @@ export class Call extends EventEmitter<CallEvents> {
       // before call_ended (setState(Destroy) -> _finalize), and a recovery
       // give-up is classified through `recovering` -> network_lost.
       const initiator = this.v2TerminalInitiator ?? (this.v2LocalEnd ? 'app:call.hangup' : 'remote:telnyx_rtc.bye');
+      const context = this.v2ContextFacts();
       this.queueV2(async (owner, callHandle) => {
         // JS emits the `destroy` call_state before call_ended (setState(Destroy) ->
         // _finalize) except on a recovery give-up, where the call stays `recovering`
         // with no hangup/destroy state between the drop and call_ended.
         const terminalBatch = [
+          ...context(callHandle),
           ...(this.v2TerminalRecovering ? [] : [{ kind: 'callState' as const, callHandle, state: 'destroy' as const, timestamp }]),
           { kind: 'callEndedWithCause' as const, call_handle: callHandle,
           reason: v2EndReason({

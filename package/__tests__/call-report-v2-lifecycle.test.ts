@@ -368,3 +368,25 @@ test('terminal fact carries remote BYE evidence and classifies busy versus norma
     reason: 'no_answer',
   });
 });
+
+test('call_state and call_ended carry peer states and provider ids (KMP C1/C2) read at state time', async () => {
+  const { call, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
+  const pc: any = { getStats: jest.fn().mockResolvedValue(new Map()), signalingState: 'have-local-offer',
+    iceConnectionState: 'checking', iceGatheringState: 'gathering', connectionState: 'connecting' };
+  (call as any).peer = { getPeerConnection: () => pc, close: jest.fn() };
+  (call as any).handleRingingEvent({ params: { telnyx_leg_id: 'leg-1', telnyx_session_id: 'sess-1' } });
+  pc.signalingState = 'stable';
+  await flush();
+  const ringing = facts.findIndex((f) => f.kind === 'callState' && (f as any).state === 'ringing');
+  expect(facts[ringing - 1]).toMatchObject({ kind: 'peerStates', signaling_state: 'have-local-offer',
+    ice_connection_state: 'checking', ice_gathering_state: 'gathering', connection_state: 'connecting' });
+  expect(facts[ringing - 2]).toMatchObject({ kind: 'callIdentifiers', telnyx_leg_id: 'leg-1', telnyx_session_id: 'sess-1' });
+  (call as any).handleHangupEvent({ params: { callID: 'call-1', cause: 'NORMAL_CLEARING', sip_call_id: 'sip-1' } });
+  await flush(); await flush();
+  const ids = facts.filter((f) => f.kind === 'callIdentifiers');
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).toMatchObject({ sip_call_id: 'sip-1', telnyx_leg_id: 'leg-1' });
+  const ended = facts.findIndex((f) => f.kind === 'callEndedWithCause');
+  expect(ended).toBeGreaterThan(-1);
+  expect(facts.slice(0, ended).reverse().find((f) => f.kind === 'peerStates')).toMatchObject({ signaling_state: 'stable' });
+});
