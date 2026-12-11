@@ -79,6 +79,15 @@ export class Peer {
    * reported to telemetry even when they are not signaled.
    */
   public onV2LocalCandidate: ((candidate: TrickleIceCandidate) => void) | null = null;
+  /** B3: getUserMedia granted this peer's stream; read once by the call's V2 report. */
+  private v2MediaGranted = false;
+
+  /** B3: true once after this peer's own getUserMedia granted the local stream. */
+  public takeV2MediaGranted(): boolean {
+    const granted = this.v2MediaGranted;
+    this.v2MediaGranted = false;
+    return granted;
+  }
 
   /** True while any gathered local candidate has been observed for V2 timing. */
   private v2IceGatheringStartedAtMs: number | null = null;
@@ -273,6 +282,7 @@ export class Peer {
 
     if (this.options.localStream == null) {
       this.options.localStream = await mediaDevices.getUserMedia(constraints);
+      this.v2MediaGranted = true;
     }
 
     this.options.localStream.getTracks().forEach((track) => {

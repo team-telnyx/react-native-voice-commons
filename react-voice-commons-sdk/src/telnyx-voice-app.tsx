@@ -404,6 +404,7 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
           const micGranted = await ensureMicrophonePermission();
           if (!micGranted) {
             log('Microphone permission denied - declining push call instead of answering');
+            void voipClient.callReportV2?.noteMicrophoneDenied().catch(() => undefined);
             Alert.alert(
               'Microphone Required',
               'Telnyx needs microphone access to answer calls. Allow the permission and try again.'

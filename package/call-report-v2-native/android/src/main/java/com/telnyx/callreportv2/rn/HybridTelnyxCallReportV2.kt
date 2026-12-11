@@ -115,6 +115,9 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
                 initial = value.boolOrFalse("initial"), effectiveType = value.textOrNull("effective_type"),
                 downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
                 connectionType = value.textOrNull("connection_type"), timestamp = timestamp), value.optional("call_handle"))
+            "mediaPermission" -> V2HostEvents.mediaPermission(value.optional("call_handle"), value.string("media_kind"),
+                value.boolean("granted"), value.boolOrFalse("after_recovery"), value.textOrNull("error_name"),
+                value.textOrNull("error_message"), value.textOrNull("error_code"), timestamp)
             "nativePush" -> V2BridgeFacts.nativePush(value.string("family"),
                 Json.encodeToString(JsonObject.serializer(), value.getValue("payload").jsonObject), timestamp)
             else -> error("Unsupported V2 fact")

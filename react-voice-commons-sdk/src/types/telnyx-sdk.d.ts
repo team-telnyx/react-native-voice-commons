@@ -192,6 +192,15 @@ declare module '@telnyx/react-native-voice-sdk' {
       input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>
     ): Promise<void>;
     reportCallNotification(input: Omit<V2CallNotificationObservation, 'kind'>): Promise<void>;
+    /** JS `media_permission`: one answer to a microphone/camera access request. */
+    reportMediaPermission(input: {
+      callHandle?: string;
+      kind: 'microphone' | 'camera';
+      granted: boolean;
+      afterRecovery?: boolean;
+      error?: { name?: string; message?: string; code?: string };
+      timestamp?: string;
+    }): Promise<void>;
     /**
      * Opens the native call lease for a call id the SDK owns no call object
      * for (for example a missed call closed from its push), for reports that

@@ -728,6 +728,7 @@ export class Call extends EventEmitter<CallEvents> {
       }
       throw error;
     }
+    this.observeV2MediaGranted();
     try {
       await attachedPeer.createAnswer();
     } catch (error) {
@@ -793,6 +794,7 @@ export class Call extends EventEmitter<CallEvents> {
         }
         throw error;
       }
+      this.observeV2MediaGranted();
       try {
         await attachedPeer.createAnswer();
       } catch (error) {
@@ -1173,6 +1175,7 @@ export class Call extends EventEmitter<CallEvents> {
       throw error;
     }
     this.noteV2PeerCreated();
+    this.observeV2MediaGranted();
     this.setupTrickleIceCallbacks();
     this.wireIceRecovery();
 
@@ -1920,6 +1923,34 @@ export class Call extends EventEmitter<CallEvents> {
     return true;
   }
 
+  /**
+   * B3: JS media_permission (Peer onMediaAccess -> session.mediaAccess) for this
+   * call's own getUserMedia answer: microphone, granted unless it failed; a refusal
+   * carries the platform error with its JS error-registry code (42001 denial,
+   * 42002 missing device, 42003 otherwise). Emitted before the coded error.
+   */
+  private observeV2MediaPermission(error?: unknown): void {
+    if (this.v2Finished) return;
+    const timestamp = new Date().toISOString();
+    if (error === undefined) {
+      this.queueV2(async (owner, callHandle) =>
+        owner.reportMediaPermission({ callHandle, kind: 'microphone', granted: true, timestamp }));
+      return;
+    }
+    const classified = classifyGetUserMediaError(error);
+    const name = error instanceof Error && error.name ? error.name : classified.name;
+    const message = error instanceof Error ? error.message : String(error);
+    this.queueV2(async (owner, callHandle) => owner.reportMediaPermission({
+      callHandle, kind: 'microphone', granted: false, timestamp,
+      error: { name, message: message || classified.name, code: classified.code },
+    }));
+  }
+
+  /** B3: the granted media_permission, only when this call's peer itself ran getUserMedia. */
+  private observeV2MediaGranted(): void {
+    if (this.peer?.takeV2MediaGranted?.()) this.observeV2MediaPermission();
+  }
+
   /** B2: one coded session error (45002/45003/48001) recorded on this call's V2 report. */
   public observeV2SessionError(code: V2SessionErrorCode): void {
     const entry = V2_SESSION_ERRORS[code];
@@ -1963,6 +1994,7 @@ export class Call extends EventEmitter<CallEvents> {
    */
   private observeV2MediaFailure(error: unknown): void {
     const classified = classifyGetUserMediaError(error);
+    this.observeV2MediaPermission(error);
     this.observeV2CodedError(classified.code, classified.name, error, true);
     if (this.state === 'ended') return;
     this.v2Cause = this.state === 'new' || this.state === 'ringing' || this.state === 'connecting' ? 'USER_BUSY' : 'NORMAL_CLEARING';

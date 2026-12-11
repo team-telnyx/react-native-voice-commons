@@ -62,6 +62,7 @@ export type V2Fact = (
   | { kind: 'mediaSnapshot'; call_handle: V2CallHandle; payload: string }
   | { kind: 'error'; call_handle: V2CallHandle; name?: string; message: string; code?: string; is_fatal?: boolean; details?: string }
   | { kind: 'logEntry'; level: V2LogLevel; message: string }
+  | { kind: 'mediaPermission'; call_handle?: V2CallHandle; media_kind: V2MediaPermissionKind; granted: boolean; after_recovery: boolean; error_name?: string; error_message?: string; error_code?: string }
   | { kind: 'networkChanged'; call_handle?: V2CallHandle; network_type: string; online: boolean; initial?: boolean; effective_type?: string; downlink_mbps?: number; trigger?: string; connection_type?: string }
   | V2PushNotificationFact
   | V2CallNotificationFact
@@ -393,6 +394,21 @@ export interface V2LogEntryInput {
   timestamp?: string;
 }
 
+export type V2MediaPermissionKind = 'microphone' | 'camera';
+
+/** JS `media_permission` (SessionTelemetry.mediaPermission): one answer to a media access request. */
+export interface V2MediaPermissionInput {
+  /** The call whose own getUserMedia answered; without it the answer is SDK-wide. */
+  callHandle?: V2CallHandle;
+  kind: V2MediaPermissionKind;
+  granted: boolean;
+  /** The request is the SDK's own retry after a denial. */
+  afterRecovery?: boolean;
+  /** The platform error when not granted, with its JS error-registry code (42001 for a denial). */
+  error?: { name?: string; message?: string; code?: string };
+  timestamp?: string;
+}
+
 export interface V2NetworkChangedInput {
   /**
    * The live call this change is attributed to. JS stamps `network_changed` with
@@ -632,6 +648,10 @@ export class CallReportV2Client {
 
   reportNetworkChanged(input: V2NetworkChangedInput): Promise<void> {
     return this.submit([v2NetworkChangedFact(input)]);
+  }
+
+  reportMediaPermission(input: V2MediaPermissionInput): Promise<void> {
+    return this.submit([v2MediaPermissionFact(input)]);
   }
 
   /** Explicit client shutdown; never call this merely because a React engine/component detaches. */
@@ -908,6 +928,25 @@ function v2NetworkChangedFact(input: V2NetworkChangedInput): V2Fact {
     ...(input.downlinkMbps != null && { downlink_mbps: input.downlinkMbps }),
     ...(input.trigger != null && input.trigger !== '' && { trigger: input.trigger }),
     ...(input.connectionType != null && input.connectionType !== '' && { connection_type: input.connectionType }),
+  }, input.timestamp);
+}
+
+function v2MediaPermissionFact(input: V2MediaPermissionInput): V2Fact {
+  if (input.kind !== 'microphone' && input.kind !== 'camera') throw new Error('media_permission.kind must be microphone or camera');
+  // Like JS: the error travels only with a refusal.
+  const error = input.granted ? undefined : input.error;
+  v2BoundedText('media_permission.error.name', error?.name, 1024);
+  v2BoundedText('media_permission.error.message', error?.message, 4096);
+  v2BoundedText('media_permission.error.code', error?.code, 64, true);
+  return v2WireFact({
+    kind: 'mediaPermission',
+    ...(input.callHandle != null && { call_handle: input.callHandle }),
+    media_kind: input.kind,
+    granted: input.granted,
+    after_recovery: input.afterRecovery === true,
+    ...(error?.name != null && error.name !== '' && { error_name: error.name }),
+    ...(error?.message != null && error.message !== '' && { error_message: error.message }),
+    ...(error?.code != null && { error_code: error.code }),
   }, input.timestamp);
 }
 

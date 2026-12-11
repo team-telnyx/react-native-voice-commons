@@ -5,7 +5,8 @@
 
 package com.margelo.nitro.telnyx.callreportv2
 
-import com.telnyx.webrtc.mobile.shared.observability.api.v2.V2BridgeFact
+import com.telnyx.webrtc.mobile.shared.observability.api.v2.*
+import com.telnyx.webrtc.mobile.shared.observability.contract.v2.*
 
 internal object V2HostEvents {
     /**
@@ -17,5 +18,26 @@ internal object V2HostEvents {
         if (callHandle == null) return fact
         val event = fact as? V2BridgeFact.HostEvent ?: throw IllegalArgumentException("Not a host event")
         return event.copy(handle = callHandle)
+    }
+
+    /**
+     * JS `media_permission` (SessionTelemetry.mediaPermission): one answer to a media access
+     * request, attributed to the call whose own getUserMedia asked (or SDK-wide). The error
+     * travels only with a refusal, like JS.
+     */
+    fun mediaPermission(callHandle: String?, kind: String, granted: Boolean, afterRecovery: Boolean,
+                        errorName: String?, errorMessage: String?, errorCode: String?,
+                        timestamp: String?): V2BridgeFact {
+        val parsedKind = when (kind) {
+            "microphone" -> MediaPermissionKind.MICROPHONE
+            "camera" -> MediaPermissionKind.CAMERA
+            else -> throw IllegalArgumentException("Unknown media permission kind")
+        }
+        require(errorCode == null || errorCode.encodeToByteArray().size <= 64)
+        val error = if (granted) null else ErrorInfo(name = errorName ?: "Error", message = errorMessage ?: "", code = errorCode)
+        val payload = MediaPermissionPayload(kind = parsedKind, granted = granted, after_recovery = afterRecovery,
+            error = error, extra = null)
+        val bytes = listOfNotNull(errorName, errorMessage, errorCode).sumOf { it.encodeToByteArray().size }
+        return V2BridgeFact.HostEvent(EventPayload.MediaPermission(payload), callHandle, timestamp, bytes)
     }
 }
