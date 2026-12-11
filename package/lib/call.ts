@@ -373,6 +373,8 @@ export class Call extends EventEmitter<CallEvents> {
   private v2StartedAt = 0;
   private v2LastSampleAt = 0;
   private readonly v2MediaTracker = new V2MediaTracker();
+  private v2SelectedPairId?: string;
+  private v2PairChanges = 0;
   private v2RemoteCandidateLine?: string;
   private readonly v2QualityMonitor: QualityWarningMonitor | null;
   private v2QualitySampleCounter = 0;
@@ -1949,6 +1951,7 @@ export class Call extends EventEmitter<CallEvents> {
   private noteV2PeerCreated(): void {
     this.v2LastSampleAt = v2ObservationNow();
     this.v2MediaTracker.reset();
+    this.v2SelectedPairId = undefined;
     this.v2RemoteCandidateLine = undefined;
     if (this.peer) {
       this.peer.onV2LocalCandidate = (candidate) => this.reportV2LocalIceCandidate(candidate);
@@ -1992,7 +1995,12 @@ export class Call extends EventEmitter<CallEvents> {
       const outRow = audio('outbound-rtp');
       const transport = rows.find((row) => row.type === 'transport' && row.selectedCandidatePairId) ??
         rows.find((row) => row.type === 'transport');
-      const pair = rows.find((row) => row.id === transport?.selectedCandidatePairId);
+      const pairId = transport?.selectedCandidatePairId;
+      const pair = this.v2StatsReportFor(rows, pairId);
+      if (typeof pairId === 'string' && pairId.length > 0 && pairId !== this.v2SelectedPairId) {
+        this.v2SelectedPairId = pairId;
+        this.v2PairChanges++;
+      }
       const numbers: Record<string, number> = {};
       for (const [prefix, row] of [['in', inRow], ['out', outRow],
         ['rin', audio('remote-inbound-rtp')], ['rout', audio('remote-outbound-rtp')],
@@ -2012,7 +2020,7 @@ export class Call extends EventEmitter<CallEvents> {
       // the codec and candidate objects are decoded from the same stats rows.
       const localCandidateRow = this.v2StatsReportFor(rows, pair?.localCandidateId);
       const remoteCandidateRow = this.v2StatsReportFor(rows, pair?.remoteCandidateId);
-      const localCandidate = this.v2CandidateObjectFor(localCandidateRow);
+      const localCandidate = this.v2CandidateObjectFor(localCandidateRow, true);
       const remoteCandidate = this.v2CandidateObjectFor(remoteCandidateRow);
       const codecIn = this.v2CodecObjectFor(inRow?.codecId, rows);
       const codecOut = this.v2CodecObjectFor(outRow?.codecId, rows);
@@ -2025,7 +2033,11 @@ export class Call extends EventEmitter<CallEvents> {
           ? { ...v2Defined({ codec_in: codecIn, codec_out: codecOut }), ...codecDetails }
           : undefined,
         candidatePair: localCandidate && remoteCandidate
-          ? { local_candidate: localCandidate, remote_candidate: remoteCandidate }
+          ? {
+              local_candidate: localCandidate, remote_candidate: remoteCandidate,
+              pair_changes: this.v2PairChanges,
+              ...this.v2PairDetails(pair),
+            }
           : undefined,
       });
       const sinceGatheringStartedMs = peer.sinceIceGatheringStartedMs ?? undefined;
@@ -2287,8 +2299,16 @@ export class Call extends EventEmitter<CallEvents> {
     };
   }
 
+  private v2PairDetails(pair: any): Record<string, unknown> {
+    const extra = v2Defined({
+      pair_state: typeof pair?.state === 'string' ? pair.state : undefined,
+      pair_nominated: typeof pair?.nominated === 'boolean' ? pair.nominated : undefined,
+    });
+    return Object.keys(extra).length ? { extra } : {};
+  }
+
   /** Builds the contract-shaped candidate object; null when undecodable. */
-  private v2CandidateObjectFor(report: any): Record<string, unknown> | null {
+  private v2CandidateObjectFor(report: any, local = false): Record<string, unknown> | null {
     if (!report || typeof report !== 'object') return null;
     const type = report.candidateType ?? report.candidate_type;
     const protocol = report.protocol;
@@ -2303,9 +2323,12 @@ export class Call extends EventEmitter<CallEvents> {
     if (!['host', 'srflx', 'prflx', 'relay'].includes(type)) return null;
     if (!['udp', 'tcp'].includes(protocol)) return null;
     const networkType = report.networkType ?? report.network_type;
+    const relayProtocol = typeof report.relayProtocol === 'string' ? report.relayProtocol.toLowerCase() : undefined;
     return {
       candidate_type: type,
       protocol,
+      ...(local && typeof report.url === 'string' && report.url.length > 0 && { url: report.url }),
+      ...(relayProtocol && ['udp', 'tcp', 'tls'].includes(relayProtocol) && { relay_protocol: relayProtocol }),
       ...(typeof (report.ip ?? report.address) === 'string' && { address: report.ip ?? report.address }),
       ...(typeof report.port === 'number' && { port: report.port }),
       ...(typeof report.foundation === 'string' && { foundation: report.foundation }),

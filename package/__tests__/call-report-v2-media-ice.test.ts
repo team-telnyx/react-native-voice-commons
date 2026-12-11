@@ -39,7 +39,7 @@ function buildCall(getStats: jest.Mock) {
       callReportMaxLogEntries: 1,
     },
   });
-  const peer: any = { getPeerConnection: () => ({ getStats }), close: jest.fn() };
+  const peer: any = { getPeerConnection: () => ({ getStats }), close: jest.fn(), v2Marks: { mark: jest.fn() } };
   (call as any).peer = peer;
   return { call, peer, owner, facts };
 }
@@ -227,6 +227,40 @@ describe('call media and ICE observations', () => {
     owner.reportMediaSnapshot.mockClear();
     getParameters.mockImplementationOnce(() => { throw new Error('closed'); });
     expect((await sample())[0].extra).not.toHaveProperty('send_parameters');
+  });
+
+  test('candidate snapshots report the selected pair, its state, and call-wide selection count', async () => {
+    const stats = audioStats();
+    Object.assign(stats.get('local-1')!, {
+      candidateType: 'relay', url: 'turns:turn.example.test:443', relayProtocol: 'tls',
+    });
+    Object.assign(stats.get('pair-1')!, { state: 'succeeded', nominated: false });
+    const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
+    (call as any).options.localStream = sendingStream(true);
+
+    const sample = async () => {
+      owner.reportMediaSnapshot.mockClear();
+      await (call as any).sampleV2(peer);
+      await flush();
+      return owner.reportMediaSnapshot.mock.calls.map(([fact]) => fact.payload)
+        .filter((payload) => payload.changed[0] === 'candidate_pair');
+    };
+    expect(await sample()).toEqual([expect.objectContaining({
+      local_candidate: expect.objectContaining({ url: 'turns:turn.example.test:443', relay_protocol: 'tls' }),
+      remote_candidate: expect.not.objectContaining({ url: expect.anything() }),
+      pair_changes: 1,
+      extra: { pair_state: 'succeeded', pair_nominated: false },
+    })]);
+    expect(await sample()).toEqual([]);
+    Object.assign(stats.get('pair-1')!, { nominated: true });
+    expect(await sample()).toEqual([expect.objectContaining({
+      pair_changes: 1, extra: { pair_state: 'succeeded', pair_nominated: true },
+    })]);
+    stats.set('pair-2', { ...(stats.get('pair-1') as object), id: 'pair-2' });
+    Object.assign(stats.get('tr-1')!, { selectedCandidatePairId: 'pair-2' });
+    expect(await sample()).toEqual([expect.objectContaining({ pair_changes: 2 })]);
+    (call as any).noteV2PeerCreated();
+    expect(await sample()).toEqual([expect.objectContaining({ pair_changes: 3 })]);
   });
 
   test('unchanged intervals emit only the stats fact', async () => {
