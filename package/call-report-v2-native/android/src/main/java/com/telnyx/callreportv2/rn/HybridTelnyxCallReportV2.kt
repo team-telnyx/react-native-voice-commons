@@ -94,6 +94,7 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
             "capturedFrames" -> return JsonArray(client.capturedFrames().map(::JsonPrimitive))
             "suspend" -> client.suspendTelemetry()
             "resume" -> client.resumeTelemetry()
+            "nextLogin" -> client.nextLogin(command.textOrNull("resumeSessionId"), command.textOrNull("rpcId"))
             else -> error("Unsupported V2 operation")
         }
         return JsonNull
@@ -186,9 +187,25 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
         }
     }
 
+    /** One JS record -> one bridge fact, plus the host's JS payload additions (KMP 0.2.12 withPayload). */
     private fun fact(value: JsonObject): V2BridgeFact {
+        val base = baseFact(value)
+        val fields = value["payload_fields"]?.let { it as? JsonObject ?: throw IllegalArgumentException("payload_fields") }
+        val extra = value["payload_extra"]?.let { it as? JsonObject ?: throw IllegalArgumentException("payload_extra") }
+        if (fields == null && extra == null) return base
+        return V2BridgeFacts.withPayload(base, fields?.toString(), extra?.toString())
+    }
+
+    private fun baseFact(value: JsonObject): V2BridgeFact {
         val timestamp = value.optional("timestamp")
         return when (value.string("kind")) {
+            "callIdentifiers" -> V2BridgeFacts.callIdentifiers(value.string("call_handle"),
+                telnyxLegId = value.textOrNull("telnyx_leg_id"), telnyxSessionId = value.textOrNull("telnyx_session_id"),
+                sipCallId = value.textOrNull("sip_call_id"), timestamp = timestamp)
+            "peerStates" -> V2BridgeFacts.peerStates(value.string("call_handle"),
+                signalingState = value.textOrNull("signaling_state"), iceConnectionState = value.textOrNull("ice_connection_state"),
+                iceGatheringState = value.textOrNull("ice_gathering_state"), connectionState = value.textOrNull("connection_state"),
+                timestamp = timestamp)
             "socketStarting" -> V2BridgeFacts.socketStarting(value.string("url"), timestamp)
             "socketOpened" -> V2BridgeFacts.socketOpened(value.string("url"), timestamp)
             "socketClosed" -> V2BridgeFacts.socketClosed(value["code"]?.takeUnless { it == JsonNull }?.jsonPrimitive?.let { require(!it.isString); it.int }, value.optional("reason"), value.boolean("failed"), value.boolean("byClient"), timestamp)

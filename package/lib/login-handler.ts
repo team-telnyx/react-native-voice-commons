@@ -89,6 +89,10 @@ export class LoginHandler {
     this.clientIsReady = createDeferredPromise<boolean>();
 
     this.connection.v2Timeline?.loginStarted();
+    // JS loginStarted(type, resumeSessionId, rpcId): the sessid this login resumes and its RPC id.
+    const resumeSessionId = (options as any).sessid || this.lastSessionId;
+    void this.connection.callReportV2?.nextLogin(resumeSessionId, (message as { id?: string }).id)
+      .catch(() => log.warn('[CallReportV2] Login context rejected'));
     const resp = await this.connection.sendAndWait(message);
     if (!isLoginSuccessResponse(resp)) {
       log.error('Login failed. Please check your credentials and try again.');
@@ -133,7 +137,9 @@ export class LoginHandler {
     }
     timeline?.gatewayCheckSucceeded(gatewayRequest.id, gatewayResponse.result.params);
 
-    this.connection.observeV2?.({ kind: 'gateway', state: gatewayResponse.result.params.state, timestamp: new Date().toISOString() });
+    // JS gatewayState(raw, 'result'): the state came back as the result of our gateway poll.
+    this.connection.observeV2?.({ kind: 'gateway', state: gatewayResponse.result.params.state,
+      payload_extra: { source: 'result' }, timestamp: new Date().toISOString() });
 
     // Capture call_report_id from REGED params for call report authentication
     const callReportId = gatewayResponse.result?.params?.call_report_id;

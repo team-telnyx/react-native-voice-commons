@@ -75,7 +75,20 @@ export type V2Fact = (
   | V2CallActionFact
   | V2PushRegistrationFact
   | V2PushDiagnosticFact
-) & { timestamp?: string };
+  /** KMP 0.2.12 C1: sticky provider ids of one call (JS _telnyxIds); sip_call_id -> call_ended.extra. */
+  | { kind: 'callIdentifiers'; call_handle: V2CallHandle; telnyx_leg_id?: string; telnyx_session_id?: string; sip_call_id?: string }
+  /** KMP 0.2.12 C2: latest RTCPeerConnection states (JS readPeerStates) for call_state/call_ended extra.peer. */
+  | { kind: 'peerStates'; call_handle: V2CallHandle; signaling_state?: string; ice_connection_state?: string; ice_gathering_state?: string; connection_state?: string }
+) & {
+  timestamp?: string;
+  /**
+   * KMP 0.2.12 B1 (withPayload): JS fields the host measured for the one event this fact produces.
+   * Top-level keys only fill what the bridge left absent; `payload_extra` deep-merges into `extra`
+   * (bridge-derived values win). A merge that does not decode drops only the additions.
+   */
+  payload_fields?: V2JsonObject;
+  payload_extra?: V2JsonObject;
+};
 
 /** Stable key order for content comparison of snapshot groups. */
 function stableJson(value: unknown): string {
@@ -532,6 +545,20 @@ function installV2LogMirror(): void {
   log.setLevel(log.getLevel()); // rebuild the bound methods through the new factory
 }
 
+/**
+ * The KMP 0.2.12 bridge additions (callIdentifiers, peerStates, withPayload, nextLogin) are wired
+ * in the Android module only; the iOS module stays on its TelnyxSharedModule pod and rejects
+ * unknown kinds, so they are dropped (kinds) or stripped (payload additions) there.
+ */
+const V2_BRIDGE_0_2_12 = Platform.OS === 'android';
+function v2ForNativeBridge(fact: V2Fact): V2Fact | null {
+  if (V2_BRIDGE_0_2_12) return fact;
+  if (fact.kind === 'callIdentifiers' || fact.kind === 'peerStates') return null;
+  if (fact.payload_fields === undefined && fact.payload_extra === undefined) return fact;
+  const { payload_fields: _fields, payload_extra: _extra, ...base } = fact;
+  return base as V2Fact;
+}
+
 /** Thin typed bridge; schema, sequencing, metrics, identity, and transport live only in KMP. */
 export class CallReportV2Client {
   private readonly native: NativeV2;
@@ -631,7 +658,7 @@ export class CallReportV2Client {
   submit(facts: readonly V2Fact[]): Promise<void> {
     if (facts.length > 100) return Promise.reject(new Error('V2 bridge batch exceeds 100 facts'));
     const wire = facts
-      .map(fact => (NATIVE_PUSH_FAMILY[fact.kind] !== undefined ? recordNativePushFact(fact) : fact))
+      .map(fact => (NATIVE_PUSH_FAMILY[fact.kind] !== undefined ? recordNativePushFact(fact) : v2ForNativeBridge(fact)))
       .filter((record): record is V2Fact | NativePushRecord => record !== null);
     // Only skip the bridge when every supplied fact was filtered out; an empty batch keeps
     // the original ingress/backpressure path.
@@ -646,6 +673,16 @@ export class CallReportV2Client {
   capturedFrames(): Promise<string[]> { return this.send('capturedFrames'); }
   suspendTelemetry(): Promise<void> { return this.send('suspend'); }
   resumeTelemetry(): Promise<void> { return this.send('resume'); }
+  /**
+   * KMP 0.2.12 C3: the next login_started carries resume_session_id and extra.rpc_id (JS
+   * loginStarted(type, resumeSessionId, rpcId)). Sent before the login frame is mirrored; the
+   * ordered native tail keeps it ahead of that frame.
+   */
+  nextLogin(resumeSessionId: string | null | undefined, rpcId: string | null | undefined): Promise<void> {
+    if (!V2_BRIDGE_0_2_12) return Promise.resolve();
+    const text = (value: unknown) => (typeof value === 'string' && value.length > 0 ? value : undefined);
+    return this.send('nextLogin', { ...(text(resumeSessionId) && { resumeSessionId }), ...(text(rpcId) && { rpcId }) });
+  }
 
   /**
    * Resolves once every operation already issued through this owner has settled in the

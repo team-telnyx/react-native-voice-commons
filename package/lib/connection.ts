@@ -103,12 +103,18 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * extra.elapsed_ms/online/was_clean), never as socket_closed; an opened socket
    * keeps its socket_closed record. Reported once per socket.
    */
-  private observeV2SocketEnded(closed: { failed: boolean; byClient: boolean }): void {
+  private observeV2SocketEnded(closed: { failed: boolean; byClient: boolean; wasClean?: boolean }): void {
     if (this.v2Ended) return;
     this.v2Ended = true;
     const timestamp = new Date().toISOString();
+    const { wasClean, ...ended } = closed;
     if (this.v2Opened) {
-      this.observeV2({ kind: 'socketClosed', code: null, reason: null, ...closed, timestamp });
+      // JS extra.was_clean: React Native's Android WebSocket has no CloseEvent.wasClean; its
+      // `close` without a preceding `error` is OkHttp onClosed (closing handshake completed) and
+      // `error` is onFailure. A client-initiated close is reported before the handshake ends,
+      // so it carries no was_clean.
+      this.observeV2({ kind: 'socketClosed', code: null, reason: null, ...ended,
+        ...(wasClean !== undefined && { payload_extra: { was_clean: wasClean } }), timestamp });
       return;
     }
     const online = this.v2Socket.online?.();
@@ -183,7 +189,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
-      this.observeV2SocketEnded({ failed: true, byClient: false });
+      this.observeV2SocketEnded({ failed: true, byClient: false, wasClean: false });
       log.error('[Connection]: WebSocket error occurred', error);
       this.rejectPendingTransactions(new Error('Connection error'));
       try {
@@ -205,7 +211,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       // `telnyx.client.error`, causing Commons to replace the client that owns
       // the pending call reattach.
       const closedIntentionally = this.isClosed;
-      if (!closedIntentionally) this.observeV2SocketEnded({ failed: false, byClient: false });
+      if (!closedIntentionally) this.observeV2SocketEnded({ failed: false, byClient: false, wasClean: true });
 
       log.debug('[Connection]: WebSocket connection closed');
       this.isClosed = true;
