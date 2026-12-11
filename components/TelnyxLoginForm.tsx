@@ -490,13 +490,8 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
       return;
     }
 
-    if (!(await ensureMicrophonePermission())) {
-      Alert.alert(
-        'Microphone Required',
-        'Telnyx needs microphone access to make calls. Allow the permission and try again.'
-      );
-      return;
-    }
+    // No pre-dial microphone gate: like a browser's getUserMedia, the SDK prompts
+    // and, on denial, fails the call with media_permission 42001 in its report.
 
     try {
       setIsStartingCall(true);
@@ -535,7 +530,7 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
   const handleAnswerCall = async () => {
     if (!activeCall) return;
 
-    if (!(await ensureMicrophonePermission())) {
+    if (!(await ensureMicrophonePermission(voipClient.callReportV2))) {
       Alert.alert(
         'Microphone Required',
         'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
