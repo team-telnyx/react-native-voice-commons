@@ -93,7 +93,7 @@ export function v2PeerState(pc: any, transport: any, rows: any[]) {
 export function v2PeerConfiguration(config: {
   bundlePolicy?: string;
   iceCandidatePoolSize?: number;
-  iceServers?: ReadonlyArray<{ urls: string | string[]; credential?: unknown }>;
+  iceServers?: ReadonlyArray<{ urls?: string | string[]; credential?: unknown }>;
   iceTransportPolicy?: string;
   rtcpMuxPolicy?: string;
   sdpSemantics?: string;
