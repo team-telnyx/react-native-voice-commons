@@ -86,7 +86,9 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
             "callStarted" -> V2BridgeFacts.callStarted(value.string("callHandle"), value.string("direction"),
                 value.boolean("trickleIce"), value.boolean("forceRelay"), value.boolean("isReattach"),
                 value.boolean("audioEnabled"), value.boolean("videoEnabled"), value.getValue("iceServersCount").jsonPrimitive.let { require(!it.isString); it.int },
-                value.boolean("customIceServers"), timestamp)
+                value.boolean("customIceServers"), timestamp, callerNumber = value.optional("callerNumber"),
+                callerName = value.optional("callerName"), destinationNumber = value.optional("destinationNumber"),
+                customHeaderNames = value.optionalStrings("customHeaderNames"))
             "peerCreated" -> V2BridgeFacts.peerCreated(value.string("callHandle"), timestamp)
             "callState" -> V2BridgeFacts.callState(value.string("callHandle"), value.string("state"), timestamp)
             "stats" -> V2BridgeFacts.stats(value.string("callHandle"), value.getValue("numbers").jsonObject.mapValues {
@@ -148,4 +150,6 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
     private fun JsonObject.doubleOrNull(key: String): Double? = (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
         ?.also { require(it.isFinite()) }
     private fun JsonObject.stringOrNull(key: String): String? = optional(key)?.takeIf { it.isNotEmpty() }
+    private fun JsonObject.optionalStrings(key: String): List<String>? = (this[key] as? JsonArray)?.also { require(it.size <= 64) }
+        ?.map { it.jsonPrimitive.let { p -> require(p.isString && p.content.length <= 256); p.content } }
 }

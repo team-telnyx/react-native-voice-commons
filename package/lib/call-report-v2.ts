@@ -54,7 +54,7 @@ export type V2Fact = (
   | { kind: 'clientReady' }
   | { kind: 'gateway'; state: string }
   | { kind: 'appState'; state: 'foreground' | 'background' | 'visible' | 'hidden' }
-  | { kind: 'callStarted'; callHandle: V2CallHandle; direction: 'inbound' | 'outbound'; trickleIce: boolean; forceRelay: boolean; isReattach: boolean; audioEnabled: boolean; videoEnabled: boolean; iceServersCount: number; customIceServers: boolean }
+  | { kind: 'callStarted'; callHandle: V2CallHandle; direction: 'inbound' | 'outbound'; trickleIce: boolean; forceRelay: boolean; isReattach: boolean; audioEnabled: boolean; videoEnabled: boolean; iceServersCount: number; customIceServers: boolean; callerNumber?: string; callerName?: string; destinationNumber?: string; customHeaderNames?: string[] }
   | { kind: 'peerCreated'; callHandle: V2CallHandle }
   | { kind: 'callState'; callHandle: V2CallHandle; state: V2CallState }
   | { kind: 'stats'; callHandle: V2CallHandle; numbers: Readonly<Record<string, number>>; intervalMs: number; candidatePairId?: string }

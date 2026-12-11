@@ -25,7 +25,15 @@ function buildCall(getStats: jest.Mock) {
   };
   const call = new Call({
     connection,
-    options: { destinationNumber: 'local-test' },
+    options: {
+      destinationNumber: 'local-test',
+      callerIdNumber: '+15550100',
+      callerIdName: 'Alice',
+      customHeaders: [
+        { name: 'X-Trace', value: 'secret-value' },
+        { name: '', value: 'x' },
+      ],
+    },
     sessionId: 'server-session',
     direction: 'outbound',
     callId: 'call-1',
@@ -72,7 +80,12 @@ test('actual Call captures original state then final stats before one peer close
     direction: 'outbound',
     audioEnabled: true,
     videoEnabled: false,
+    callerNumber: '+15550100',
+    callerName: 'Alice',
+    destinationNumber: 'local-test',
+    customHeaderNames: ['X-Trace'],
   });
+  expect(JSON.stringify(facts[0])).not.toContain('secret-value');
   expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
   const stats = facts.find((f) => f.kind === 'stats') as Extract<V2Fact, { kind: 'stats' }>;
   expect(stats.numbers['in.bytesReceived']).toBe(40);

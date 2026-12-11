@@ -433,10 +433,18 @@ export class Call extends EventEmitter<CallEvents> {
     const initialV2State = this.v2Reattaching ? 'recovering' : this.v2LastState;
     const customIceServers = !!options.peerConnectionOptions?.iceServers?.length;
     const iceServersCount = customIceServers ? options.peerConnectionOptions!.iceServers!.length : DEFAULT_PROD_ICE_SERVERS.length;
+    // JS _startedOptions: the remote party's number/name inbound, the app's caller id outbound.
+    const v2Text = (value: unknown) => (typeof value === 'string' && value.length > 0 ? value : undefined);
+    const callerNumber = v2Text(direction === 'inbound' ? options.remoteCallerIdNumber : options.callerIdNumber);
+    const callerName = v2Text(direction === 'inbound' ? options.remoteCallerIdName : options.callerIdName);
+    const destinationNumber = v2Text(options.destinationNumber);
+    const customHeaderNames = (options.customHeaders ?? []).map((header) => header?.name).filter((name): name is string => !!v2Text(name));
     this.queueV2(async (owner, callHandle) => owner.submit([
       { kind: 'callStarted', callHandle, direction, trickleIce: options.peerConnectionOptions?.useTrickleIce === true,
         forceRelay: options.peerConnectionOptions?.iceTransportPolicy === 'relay', isReattach,
         audioEnabled: options.audio !== false, videoEnabled: false, iceServersCount, customIceServers,
+        ...(callerNumber !== undefined && { callerNumber }), ...(callerName !== undefined && { callerName }),
+        ...(destinationNumber !== undefined && { destinationNumber }), customHeaderNames,
         timestamp: initialTimestamp },
       { kind: 'callState', callHandle, state: initialV2State, timestamp: initialTimestamp },
     ]));
