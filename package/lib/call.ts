@@ -1885,8 +1885,10 @@ export class Call extends EventEmitter<CallEvents> {
    * Absent states stay absent; ids are sent only once per value (they are sticky in the bridge).
    */
   private v2ContextFacts(): (handle: import('./call-report-v2').V2CallHandle) => import('./call-report-v2').V2Fact[] {
-    let pc: { signalingState?: unknown; iceConnectionState?: unknown; iceGatheringState?: unknown; connectionState?: unknown } | null = null;
-    try { pc = (this.peer?.getPeerConnection?.() as typeof pc) ?? null; } catch { pc = null; }
+    type V2PeerStateView = { signalingState?: unknown; iceConnectionState?: unknown; iceGatheringState?: unknown; connectionState?: unknown };
+    const pc = ((): V2PeerStateView | null => {
+      try { return (this.peer?.getPeerConnection?.() as V2PeerStateView | undefined) ?? null; } catch { return null; }
+    })();
     const text = (value: unknown) => (typeof value === 'string' && value.length > 0 ? value : undefined);
     const states = pc ? {
       ...(text(pc.signalingState) && { signaling_state: text(pc.signalingState) }),
@@ -2130,7 +2132,7 @@ export class Call extends EventEmitter<CallEvents> {
       const report = await peer.getPeerConnection()?.getStats();
       if (!report || this.peer !== peer || this.v2Finished) return;
       const rows: any[] = [];
-      report.forEach((row) => rows.push(row));
+      report.forEach((row: any) => rows.push(row));
       this.flushV2LocalIce(rows, pending);
     } catch {
       // The per-candidate timeout reports the original observation if stats fail.

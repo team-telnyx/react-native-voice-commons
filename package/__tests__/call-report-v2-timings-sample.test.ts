@@ -45,7 +45,7 @@ function buildCall(getStats: jest.Mock) {
       callReportLogLevel: 'debug',
       callReportMaxLogEntries: 1,
     },
-  });
+  } as any);
   const peer: any = {
     getPeerConnection: () => ({ getStats }),
     close: jest.fn(),

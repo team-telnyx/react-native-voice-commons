@@ -50,7 +50,7 @@ const records = [
     signaling_state: 'stable',
     connection_state: 'connected',
   },
-];
+] as unknown as import('../lib/call-report-v2').V2Fact[];
 
 test('Android forwards KMP 0.2.12 kinds, payload additions and nextLogin', async () => {
   const { CallReportV2Client } = load('android');
