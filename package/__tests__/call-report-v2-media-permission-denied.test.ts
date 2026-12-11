@@ -92,7 +92,8 @@ describe('E5: a microphone permission denial is coded and ends the call cleanly'
       initiator: 'sdk:media-error',
     });
     const states = facts.filter((fact) => fact.kind === 'callState').map((fact: any) => fact.state);
-    expect(states).toEqual(['ringing', 'requesting', 'hangup', 'destroy']);
+    // JS inbound lifecycle: new -> ringing -> answering (answer()) -> hangup -> destroy.
+    expect(states).toEqual(['new', 'ringing', 'answering', 'hangup', 'destroy']);
   });
 
   test('react-native-webrtc denial (MediaStreamError, not an Error) records 42001 and ends the call', async () => {

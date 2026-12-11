@@ -460,6 +460,9 @@ export class Call extends EventEmitter<CallEvents> {
         ...(callerNumber !== undefined && { callerNumber }), ...(callerName !== undefined && { callerName }),
         ...(destinationNumber !== undefined && { destinationNumber }), customHeaderNames,
         timestamp: initialTimestamp },
+      // JS BaseCall: an inbound leg is created `new`, then the INVITE makes it `ringing`.
+      ...(direction === 'inbound' && initialV2State === 'ringing'
+        ? [{ kind: 'callState' as const, callHandle, state: 'new' as const, timestamp: initialTimestamp }] : []),
       { kind: 'callState', callHandle, state: initialV2State, timestamp: initialTimestamp },
     ]));
     this.telnyxLegId = telnyxLegId;
@@ -1332,7 +1335,9 @@ export class Call extends EventEmitter<CallEvents> {
 
   private setState = (state: CallState) => {
     const observedAt = new Date().toISOString();
-    const mapped: import('./call-report-v2').V2CallState = state === 'connecting' ? 'requesting'
+    // JS: answering an inbound leg is `answering`; an outbound leg's setup is `requesting`.
+    const mapped: import('./call-report-v2').V2CallState = state === 'connecting'
+      ? (this.direction === 'inbound' ? 'answering' : 'requesting')
       : state === 'dropped' ? 'recovering' : state === 'ended' ? 'hangup' : state;
     // Gap #3 (JS parity): JS keeps a leg `active` while offline and moves it to `recovering`
     // only when the reattach replaces it (endV2ForAttachRecovery) or recovery gives up, so
