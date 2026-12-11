@@ -1524,7 +1524,9 @@ export class Call extends EventEmitter<CallEvents> {
       this.v2QualityMonitor?.onPeerConnectionStateChanged(state);
       this.signalingHealthMonitor?.notifyPeerConnectionStateChange(state);
       // The peer connection is connected only once DTLS is (JS dtls-connected mark).
-      if (state === 'connected') { this.v2DtlsConnected = true; this.maybeSendV2Timings(); }
+      // Native #903: call_timings go out from the stats sample that sees DTLS connected, so
+      // that sample's first packet sent/received and ICE state are part of them.
+      if (state === 'connected') { this.v2DtlsConnected = true; this.sendV2TimingsAfterSample(); }
     };
   };
 
@@ -1856,6 +1858,9 @@ export class Call extends EventEmitter<CallEvents> {
   private readonly v2TimingMarks = new V2TimingMarks();
   private v2TimingsSent = false;
   private v2DtlsConnected = false;
+  /** JS `_firstPacketPerf` / `_firstPacketSentPerf`: the first stats sample with packets. */
+  private v2FirstPacketReceivedAt: number | null = null;
+  private v2FirstPacketSentAt: number | null = null;
   public markV2Timing(suffix: V2TimingMark): void {
     if (this.connection.callReportV2) this.v2TimingMarks.mark(suffix);
   }
@@ -1867,6 +1872,16 @@ export class Call extends EventEmitter<CallEvents> {
     const timestamp = new Date().toISOString();
     this.queueV2(async (owner, callHandle) => owner.reportHostEvent('call_timings', payload, callHandle, timestamp));
   }
+  private sendV2TimingsAfterSample(): void {
+    const peer = this.peer;
+    if (!peer || this.v2TimingsSent || this.v2Finished) { this.maybeSendV2Timings(); return; }
+    void this.sampleV2(peer, true).finally(() => this.maybeSendV2Timings());
+  }
+  /** JS `_tick`: the first sample with received/sent packets dates the first packet marks. */
+  private noteV2FirstPackets(numbers: Record<string, number>, at: number): void {
+    if ((numbers['in.packetsReceived'] ?? 0) > 0) this.v2FirstPacketReceivedAt ??= at;
+    if ((numbers['out.packetsSent'] ?? 0) > 0) this.v2FirstPacketSentAt ??= at;
+  }
   /** The one call_timings payload (null once taken): the call's marks merged with the peer's. */
   private takeV2Timings(complete: boolean, peer: Peer | null): import('./v2-host-events').V2JsonObject | null {
     if (this.v2TimingsSent || !this.connection.callReportV2) return null;
@@ -1874,7 +1889,7 @@ export class Call extends EventEmitter<CallEvents> {
     const marks = new V2TimingMarks();
     marks.merge(this.v2TimingMarks);
     marks.merge(peer?.v2Marks);
-    return v2CallTimingsPayload(this.v2StartedAt, marks, complete);
+    return v2CallTimingsPayload(this.v2StartedAt, marks, complete, this.v2FirstPacketReceivedAt, this.v2FirstPacketSentAt);
   }
   private noteV2PeerCreated(): void {
     this.v2LastSampleAt = v2ObservationNow();
@@ -1931,6 +1946,11 @@ export class Call extends EventEmitter<CallEvents> {
         if (row) for (const [key, value] of Object.entries(row)) if (typeof value === 'number' && Number.isFinite(value)) numbers[prefix + '.' + key] = value;
       }
       const now = v2ObservationNow(), intervalMs = Math.max(1, now - this.v2LastSampleAt);
+      this.noteV2FirstPackets(numbers, now);
+      // The ICE transport state in the stats is an observation of ICE connected too (the
+      // react-native-webrtc legacy iceconnectionstatechange can trail the DTLS one).
+      if (transport?.iceState === 'connected' || transport?.iceState === 'completed' ||
+        (pair?.state === 'succeeded' && pair?.nominated === true)) peer.v2Marks.mark('ice-connected');
       this.v2LastSampleAt = now;
       const timestamp = new Date().toISOString();
       // Media-snapshot groups follow the protobuf rule 2 via the pure tracker:
