@@ -1908,6 +1908,8 @@ export class Call extends EventEmitter<CallEvents> {
     ];
   }
   private v2SentIdsKey = '';
+  private v2StatsFailures = 0;
+  private v2FinalStatsUsed = false;
   private v2SipCallId: string | undefined;
   private queueV2(operation: (owner: import('./call-report-v2').CallReportV2Client, handle: import('./call-report-v2').V2CallHandle) => Promise<void>, terminal = false): void {
     const owner = this.connection.callReportV2, handle = this.v2Handle;
@@ -2008,6 +2010,7 @@ export class Call extends EventEmitter<CallEvents> {
     })    ]).then((report: any) => {
       if (peer !== this.peer) return; // Late replaced-peer callbacks cannot contaminate the current baseline.
       const rows: any[] = []; report.forEach((row: any) => rows.push(row));
+      if (fresh) this.v2FinalStatsUsed = rows.length > 0;
       this.flushV2LocalIce(rows, pendingIce);
       const audio = (type: string) => rows.find((row) => row.type === type && (row.kind ?? row.mediaType) === 'audio');
       const inRow = audio('inbound-rtp');
@@ -2071,7 +2074,11 @@ export class Call extends EventEmitter<CallEvents> {
       for (const payload of snapshots) {
         this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
       }
-    }).catch(() => log.warn('[CallReportV2] Native stats unavailable')).finally(() => { clearTimeout(timeout!); this.v2StatsInFlight = undefined; });
+    }).catch(() => {
+      // JS _statsFailures: a failed or timed-out getStats() loses this interval only.
+      this.v2StatsFailures++;
+      log.warn('[CallReportV2] Native stats unavailable');
+    }).finally(() => { clearTimeout(timeout!); this.v2StatsInFlight = undefined; });
     this.v2StatsInFlight = sample;
     return sample;
   }
@@ -2478,6 +2485,14 @@ export class Call extends EventEmitter<CallEvents> {
           ...(this.v2SipCode != null && { sip_code: this.v2SipCode }),
           ...(this.v2SipReason != null && { sip_reason: this.v2SipReason }),
           initiator,
+          // JS/native #903 extra: whether the final getStats (before the peer closes) fed the
+          // totals, the failed sample count, and where the totals came from.
+          payload_extra: {
+            final_stats: this.v2FinalStatsUsed,
+            stats_failures: this.v2StatsFailures,
+            final_stats_source: this.v2FinalStatsUsed ? 'before_peer_disposal'
+              : this.v2TerminalRecovering ? 'last_observed_snapshot' : 'last_observed_snapshot_timeout',
+          },
           timestamp },
         ];
         if (timings) {

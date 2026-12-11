@@ -95,6 +95,8 @@ test('actual Call captures original state then final stats before one peer close
   ]));
   expect(JSON.stringify(facts[0])).not.toContain('secret-value');
   expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
+  expect((facts.find((f) => f.kind === 'callEndedWithCause') as any).payload_extra).toEqual({
+    final_stats: true, stats_failures: 0, final_stats_source: 'before_peer_disposal' });
   const stats = facts.find((f) => f.kind === 'stats') as Extract<V2Fact, { kind: 'stats' }>;
   expect(stats.numbers['in.bytesReceived']).toBe(40);
   expect(facts.indexOf(stats)).toBeLessThan(
@@ -111,6 +113,8 @@ test('bounded missing final getStats does not strand call teardown', async () =>
   await flush();
   expect(peer.close).toHaveBeenCalledTimes(1);
   expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
+  expect((facts.find((f) => f.kind === 'callEndedWithCause') as any).payload_extra).toEqual({
+    final_stats: false, stats_failures: 1, final_stats_source: 'last_observed_snapshot_timeout' });
 });
 
 test('delayed old-peer callback cannot close replacement peer or contaminate its stats', async () => {
