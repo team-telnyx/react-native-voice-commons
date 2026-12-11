@@ -32,6 +32,7 @@ export function RingingCall({ call, isPushNotificationCall = false }: Props) {
 
   const handleAnswer = async () => {
     if (!(await ensureMicrophonePermission())) {
+      call.noteMicrophoneDenied();
       showCallActionError(
         'Microphone Required',
         new Error(

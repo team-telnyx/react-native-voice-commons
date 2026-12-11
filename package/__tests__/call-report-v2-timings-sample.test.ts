@@ -16,6 +16,8 @@ function buildCall(getStats: jest.Mock) {
     submit: jest.fn(async () => undefined),
     reportIceCandidate: jest.fn(),
     reportMediaSnapshot: jest.fn(),
+    reportMediaPermission: jest.fn(async (input: Record<string, any>) => { hostEvents.push({ event: 'media_permission', payload: input }); }),
+    reportError: jest.fn(async (input: Record<string, any>) => { hostEvents.push({ event: 'error', payload: input }); }),
     reportHostEvent: jest.fn(async (event: string, payload: Record<string, any>) => {
       hostEvents.push({ event, payload });
     }),
@@ -100,5 +102,22 @@ describe('call_timings from the DTLS-connected stats sample (native #903)', () =
     peer.onPeerConnectionStateChange('connected');
     await flush();
     expect(hostEvents.filter((e) => e.event === 'call_timings')).toHaveLength(1);
+  });
+});
+
+describe('answer gate microphone denial (JS answer() getUserMedia denied)', () => {
+  test('records the call media_permission denial and the fatal 42001 error', async () => {
+    const { call, hostEvents } = buildCall(jest.fn().mockResolvedValue(new Map()));
+    call.observeV2MicrophoneDenied();
+    await flush();
+    const permission = hostEvents.find((e) => e.event === 'media_permission')!;
+    expect(permission.payload).toEqual(expect.objectContaining({
+      kind: 'microphone', granted: false,
+      error: expect.objectContaining({ name: 'NotAllowedError', code: '42001' }),
+    }));
+    const error = hostEvents.find((e) => e.event === 'error')!;
+    expect(error.payload).toEqual(expect.objectContaining({ code: '42001' }));
+    expect(hostEvents.findIndex((e) => e.event === 'media_permission'))
+      .toBeLessThan(hostEvents.findIndex((e) => e.event === 'error'));
   });
 });

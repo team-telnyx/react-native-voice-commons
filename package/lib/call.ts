@@ -2055,6 +2055,19 @@ export class Call extends EventEmitter<CallEvents> {
     }));
   }
 
+  /**
+   * Answer gate: the host refused RECORD_AUDIO before answering this call, so getUserMedia never
+   * ran. Records exactly what JS records when answer()'s getUserMedia is denied: this call's
+   * media_permission (granted false, NotAllowedError) and the fatal 42001 error. The host then
+   * declines the call itself; reporting never changes the call flow.
+   */
+  public observeV2MicrophoneDenied(): void {
+    const error = Object.assign(new Error('Microphone permission denied'), { name: 'NotAllowedError' });
+    const classified = classifyGetUserMediaError(error);
+    this.observeV2MediaPermission(error);
+    this.observeV2CodedError(classified.code, classified.name, error, true);
+  }
+
   /** B3: the granted media_permission, only when this call's peer itself ran getUserMedia. */
   private observeV2MediaGranted(): void {
     if (this.peer?.takeV2MediaGranted?.()) this.observeV2MediaPermission();

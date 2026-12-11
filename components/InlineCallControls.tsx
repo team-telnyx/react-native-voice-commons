@@ -132,6 +132,7 @@ export function InlineCallControls({
     if (action !== 'decline') {
       const micGranted = await ensureMicrophonePermission();
       if (!micGranted) {
+        waitingCall.noteMicrophoneDenied();
         Alert.alert(
           'Microphone Required',
           'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
