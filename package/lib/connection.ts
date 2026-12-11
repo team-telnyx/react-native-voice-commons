@@ -6,7 +6,7 @@ import type { DeferredPromise } from './promise';
 import log from 'loglevel';
 import { updateVoiceSDKId, VOICE_SDK_ID } from './global';
 import { createSignalingSocket, type SignalingSocket } from './signaling-socket';
-import { redactSensitiveFields } from './redact';
+import { redactPushDeviceToken, redactSensitiveFields } from './redact';
 
 // Re-exported for backwards compatibility with in-package importers that
 // reference the redaction helper off the connection module.
@@ -76,6 +76,15 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
   public observeV2(fact: import('./call-report-v2').V2Fact): void {
     void this.callReportV2?.submit([fact]).catch(() => log.warn('[CallReportV2] Signaling fact rejected'));
+  }
+  /**
+   * Gap #7: the telemetry copy of a raw signaling frame never carries the push device
+   * token. `text` is only ever this copy; the frame on the socket is untouched.
+   */
+  private observeV2SignalingFrame(text: string, outbound: boolean): void {
+    if (!this.callReportV2) return;
+    const timestamp = new Date().toISOString();
+    this.observeV2({ kind: 'signalingFrame', text: redactPushDeviceToken(text), outbound, timestamp });
   }
   private readonly v2Socket: V2SocketContext;
   private v2Opened = false;
@@ -205,7 +214,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
-      this.observeV2({ kind: 'signalingFrame', text: message, outbound: false, timestamp: new Date().toISOString() });
+      this.observeV2SignalingFrame(message, false);
       const parsedMessage = this.safeParseMessage(message);
       log.debug('Received message:', redactSensitiveFields(parsedMessage));
       const now = Date.now();
@@ -287,7 +296,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
 
       log.debug('Sending message to gateway', logCopy);
       this.socket.send(wire);
-      this.observeV2({ kind: 'signalingFrame', text: wire, outbound: true, timestamp: new Date().toISOString() });
+      this.observeV2SignalingFrame(wire, true);
       // Only stamp activity AFTER a successful send so a throwing/queued
       // send doesn't make a dead socket look fresh to isFresh() callers.
       this._lastActivityAt = Date.now();
