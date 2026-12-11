@@ -229,7 +229,7 @@ class HybridTelnyxCallReportV2 : HybridTelnyxCallReportV2Spec() {
             "logEntry" -> V2BridgeFacts.logEntry(value.string("level"), value.string("message"), timestamp)
             "networkChanged" -> V2HostEvents.scoped(V2BridgeFacts.networkChanged(value.string("network_type"), value.boolean("online"),
                 initial = value.boolOrFalse("initial"), effectiveType = value.textOrNull("effective_type"),
-                downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
+                downlinkMbps = value.doubleOrNull("downlink_mbps") ?: V2NetworkEstimate.downlinkMbps(value.boolean("online")), trigger = value.textOrNull("trigger"),
                 connectionType = value.textOrNull("connection_type"), timestamp = timestamp), value.optional("call_handle"))
             "socketFailed" -> V2HostEvents.socketFailed(value.number("attempt"), value.boolean("will_retry"),
                 value.doubleOrNull("close_code"), value.string("error_name"), value.string("error_message"),
