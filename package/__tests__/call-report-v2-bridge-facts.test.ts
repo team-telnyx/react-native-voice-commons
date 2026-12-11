@@ -263,14 +263,17 @@ describe('mediaSnapshot', () => {
     expect(record.timestamp).toEqual(expect.any(String));
   });
 
-  test.each(['configuration', 'peer_state'])('encodes the %s peer group without a typed change marker', async (marker) => {
-    const payload = {
-      changed: [],
-      extra: { changed: [marker], peer_configuration: { bundle_policy: 'max-compat' } },
-    };
-    await client().reportMediaSnapshot({ callHandle: 'h' as V2CallHandle, payload });
-    expect(JSON.parse(lastFact().payload as string)).toEqual(payload);
-  });
+  test.each(['configuration', 'peer_state'])(
+    'encodes the %s peer group without a typed change marker',
+    async (marker) => {
+      const payload = {
+        changed: [],
+        extra: { changed: [marker], peer_configuration: { bundle_policy: 'max-compat' } },
+      };
+      await client().reportMediaSnapshot({ callHandle: 'h' as V2CallHandle, payload });
+      expect(JSON.parse(lastFact().payload as string)).toEqual(payload);
+    }
+  );
 
   test('rejects empty changed lists and oversized payloads', () => {
     const instance = client();

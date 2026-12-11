@@ -51,7 +51,12 @@ jest.mock('../lib/connection', () => ({
 }));
 
 import log from 'loglevel';
-import { CallReportV2Client, V2LogBudget, V2_LOG_CHATTY_BURST_LINES, v2ResetLogBudget } from '../lib/call-report-v2';
+import {
+  CallReportV2Client,
+  V2LogBudget,
+  V2_LOG_CHATTY_BURST_LINES,
+  v2ResetLogBudget,
+} from '../lib/call-report-v2';
 import { TelnyxRTC } from '../lib/client';
 
 const options = {

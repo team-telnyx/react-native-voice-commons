@@ -86,17 +86,27 @@ test('actual Call captures original state then final stats before one peer close
     customHeaderNames: ['X-Trace'],
   });
   // Native #903 raw_call_options (header names only) and extra.ice_servers (no credentials).
-  expect((facts[0] as any).payload_fields).toEqual({ raw_call_options: {
-    caller_name: 'Alice', caller_number: (facts[0] as any).callerNumber, custom_header_names: ['X-Trace'], destination_number: 'local-test',
-  } });
-  expect((facts[0] as any).payload_extra.ice_servers).toEqual(expect.arrayContaining([
-    { url: 'stun:stun.l.google.com:19302', has_credential: false },
-    expect.objectContaining({ url: expect.stringMatching(/^turns?:/), has_credential: true }),
-  ]));
+  expect((facts[0] as any).payload_fields).toEqual({
+    raw_call_options: {
+      caller_name: 'Alice',
+      caller_number: (facts[0] as any).callerNumber,
+      custom_header_names: ['X-Trace'],
+      destination_number: 'local-test',
+    },
+  });
+  expect((facts[0] as any).payload_extra.ice_servers).toEqual(
+    expect.arrayContaining([
+      { url: 'stun:stun.l.google.com:19302', has_credential: false },
+      expect.objectContaining({ url: expect.stringMatching(/^turns?:/), has_credential: true }),
+    ])
+  );
   expect(JSON.stringify(facts[0])).not.toContain('secret-value');
   expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
   expect((facts.find((f) => f.kind === 'callEndedWithCause') as any).payload_extra).toEqual({
-    final_stats: true, stats_failures: 0, final_stats_source: 'before_peer_disposal' });
+    final_stats: true,
+    stats_failures: 0,
+    final_stats_source: 'before_peer_disposal',
+  });
   const stats = facts.find((f) => f.kind === 'stats') as Extract<V2Fact, { kind: 'stats' }>;
   expect(stats.numbers['in.bytesReceived']).toBe(40);
   expect(facts.indexOf(stats)).toBeLessThan(
@@ -114,7 +124,10 @@ test('bounded missing final getStats does not strand call teardown', async () =>
   expect(peer.close).toHaveBeenCalledTimes(1);
   expect(facts.filter((f) => f.kind === 'callEndedWithCause')).toHaveLength(1);
   expect((facts.find((f) => f.kind === 'callEndedWithCause') as any).payload_extra).toEqual({
-    final_stats: false, stats_failures: 1, final_stats_source: 'last_observed_snapshot_timeout' });
+    final_stats: false,
+    stats_failures: 1,
+    final_stats_source: 'last_observed_snapshot_timeout',
+  });
 });
 
 test('delayed old-peer callback cannot close replacement peer or contaminate its stats', async () => {
@@ -375,22 +388,46 @@ test('terminal fact carries remote BYE evidence and classifies busy versus norma
 
 test('call_state and call_ended carry peer states and provider ids (KMP C1/C2) read at state time', async () => {
   const { call, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
-  const pc: any = { getStats: jest.fn().mockResolvedValue(new Map()), signalingState: 'have-local-offer',
-    iceConnectionState: 'checking', iceGatheringState: 'gathering', connectionState: 'connecting' };
+  const pc: any = {
+    getStats: jest.fn().mockResolvedValue(new Map()),
+    signalingState: 'have-local-offer',
+    iceConnectionState: 'checking',
+    iceGatheringState: 'gathering',
+    connectionState: 'connecting',
+  };
   (call as any).peer = { getPeerConnection: () => pc, close: jest.fn() };
-  (call as any).handleRingingEvent({ params: { telnyx_leg_id: 'leg-1', telnyx_session_id: 'sess-1' } });
+  (call as any).handleRingingEvent({
+    params: { telnyx_leg_id: 'leg-1', telnyx_session_id: 'sess-1' },
+  });
   pc.signalingState = 'stable';
   await flush();
   const ringing = facts.findIndex((f) => f.kind === 'callState' && (f as any).state === 'ringing');
-  expect(facts[ringing - 1]).toMatchObject({ kind: 'peerStates', signaling_state: 'have-local-offer',
-    ice_connection_state: 'checking', ice_gathering_state: 'gathering', connection_state: 'connecting' });
-  expect(facts[ringing - 2]).toMatchObject({ kind: 'callIdentifiers', telnyx_leg_id: 'leg-1', telnyx_session_id: 'sess-1' });
-  (call as any).handleHangupEvent({ params: { callID: 'call-1', cause: 'NORMAL_CLEARING', sip_call_id: 'sip-1' } });
-  await flush(); await flush();
+  expect(facts[ringing - 1]).toMatchObject({
+    kind: 'peerStates',
+    signaling_state: 'have-local-offer',
+    ice_connection_state: 'checking',
+    ice_gathering_state: 'gathering',
+    connection_state: 'connecting',
+  });
+  expect(facts[ringing - 2]).toMatchObject({
+    kind: 'callIdentifiers',
+    telnyx_leg_id: 'leg-1',
+    telnyx_session_id: 'sess-1',
+  });
+  (call as any).handleHangupEvent({
+    params: { callID: 'call-1', cause: 'NORMAL_CLEARING', sip_call_id: 'sip-1' },
+  });
+  await flush();
+  await flush();
   const ids = facts.filter((f) => f.kind === 'callIdentifiers');
   expect(ids).toHaveLength(2);
   expect(ids[1]).toMatchObject({ sip_call_id: 'sip-1', telnyx_leg_id: 'leg-1' });
   const ended = facts.findIndex((f) => f.kind === 'callEndedWithCause');
   expect(ended).toBeGreaterThan(-1);
-  expect(facts.slice(0, ended).reverse().find((f) => f.kind === 'peerStates')).toMatchObject({ signaling_state: 'stable' });
+  expect(
+    facts
+      .slice(0, ended)
+      .reverse()
+      .find((f) => f.kind === 'peerStates')
+  ).toMatchObject({ signaling_state: 'stable' });
 });

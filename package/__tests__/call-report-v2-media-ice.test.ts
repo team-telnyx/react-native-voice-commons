@@ -40,7 +40,11 @@ function buildCall(getStats: jest.Mock) {
       callReportMaxLogEntries: 1,
     },
   });
-  const peer: any = { getPeerConnection: () => ({ getStats }), close: jest.fn(), v2Marks: { mark: jest.fn() } };
+  const peer: any = {
+    getPeerConnection: () => ({ getStats }),
+    close: jest.fn(),
+    v2Marks: { mark: jest.fn() },
+  };
   (call as any).peer = peer;
   return { call, peer, owner, facts };
 }
@@ -135,7 +139,13 @@ describe('V2MediaTracker', () => {
       { changed: ['codec'], ...codec },
       { changed: ['dtls_state'], ...peerState },
     ]);
-    expect(tracker.next({ sending: true, peerState: { ...peerState }, codec: { extra: { mid: '0' }, codec_in: { mime_type: 'audio/opus' } } })).toEqual([]);
+    expect(
+      tracker.next({
+        sending: true,
+        peerState: { ...peerState },
+        codec: { extra: { mid: '0' }, codec_in: { mime_type: 'audio/opus' } },
+      })
+    ).toEqual([]);
     expect(tracker.next({ sending: false, peerState, codec })).toEqual([
       { changed: ['sending'], sending: false },
     ]);
@@ -162,7 +172,10 @@ describe('call media and ICE observations', () => {
     await flush();
     const samples = facts.filter((f) => f.kind === 'mediaSnapshot') as Array<Record<string, any>>;
     expect(samples.map((sample) => sample.payload.changed)).toEqual([
-      ['initial'], ['codec'], ['candidate_pair'], ['dtls_state'],
+      ['initial'],
+      ['codec'],
+      ['candidate_pair'],
+      ['dtls_state'],
     ]);
     const codecIn = samples[1]['payload']['codec_in'] as Record<string, unknown>;
     expect(codecIn['mime_type']).toBe('audio/opus');
@@ -184,7 +197,15 @@ describe('call media and ICE observations', () => {
     const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
     const encoding = { active: true, priority: 'high', networkPriority: 'low', maxBitrate: 64000 };
     const getParameters = jest.fn(() => ({
-      codecs: [{ mimeType: 'audio/opus', clockRate: 48000, payloadType: 111, channels: 2, sdpFmtpLine: 'minptime=10' }],
+      codecs: [
+        {
+          mimeType: 'audio/opus',
+          clockRate: 48000,
+          payloadType: 111,
+          channels: 2,
+          sdpFmtpLine: 'minptime=10',
+        },
+      ],
       encodings: [encoding],
       headerExtensions: [{ uri: 'urn:ietf:params:rtp-hdrext:ssrc-audio-level' }],
       rtcp: { reducedSize: false },
@@ -206,10 +227,22 @@ describe('call media and ICE observations', () => {
       changed: ['codec'],
       target_bitrate_bps: 48000,
       extra: {
-        mid: '0', ssrc_in: 10, ssrc_out: 20,
+        mid: '0',
+        ssrc_in: 10,
+        ssrc_out: 20,
         send_parameters: {
-          codecs: [{ mime_type: 'audio/opus', clock_rate: 48000, payload_type: 111, channels: 2, sdp_fmtp_line: 'minptime=10' }],
-          encodings: [{ active: true, priority: 'high', network_priority: 'low', max_bitrate: 64000 }],
+          codecs: [
+            {
+              mime_type: 'audio/opus',
+              clock_rate: 48000,
+              payload_type: 111,
+              channels: 2,
+              sdp_fmtp_line: 'minptime=10',
+            },
+          ],
+          encodings: [
+            { active: true, priority: 'high', network_priority: 'low', max_bitrate: 64000 },
+          ],
           header_extensions: ['urn:ietf:params:rtp-hdrext:ssrc-audio-level'],
           rtcp_reduced_size: false,
         },
@@ -219,21 +252,29 @@ describe('call media and ICE observations', () => {
     owner.reportMediaSnapshot.mockClear();
     expect(await sample()).toEqual([]);
     encoding.maxBitrate = 32000;
-    expect(await sample()).toEqual([expect.objectContaining({
-      changed: ['codec'],
-      extra: expect.objectContaining({ send_parameters: expect.objectContaining({
-        encodings: [expect.objectContaining({ max_bitrate: 32000 })],
-      }) }),
-    })]);
+    expect(await sample()).toEqual([
+      expect.objectContaining({
+        changed: ['codec'],
+        extra: expect.objectContaining({
+          send_parameters: expect.objectContaining({
+            encodings: [expect.objectContaining({ max_bitrate: 32000 })],
+          }),
+        }),
+      }),
+    ]);
     owner.reportMediaSnapshot.mockClear();
-    getParameters.mockImplementationOnce(() => { throw new Error('closed'); });
+    getParameters.mockImplementationOnce(() => {
+      throw new Error('closed');
+    });
     expect((await sample())[0].extra).not.toHaveProperty('send_parameters');
   });
 
   test('candidate snapshots report the selected pair, its state, and call-wide selection count', async () => {
     const stats = audioStats();
     Object.assign(stats.get('local-1')!, {
-      candidateType: 'relay', url: 'turns:turn.example.test:443', relayProtocol: 'tls',
+      candidateType: 'relay',
+      url: 'turns:turn.example.test:443',
+      relayProtocol: 'tls',
     });
     Object.assign(stats.get('pair-1')!, { state: 'succeeded', nominated: false });
     const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
@@ -243,20 +284,29 @@ describe('call media and ICE observations', () => {
       owner.reportMediaSnapshot.mockClear();
       await (call as any).sampleV2(peer);
       await flush();
-      return owner.reportMediaSnapshot.mock.calls.map(([fact]) => fact.payload)
+      return owner.reportMediaSnapshot.mock.calls
+        .map(([fact]) => fact.payload)
         .filter((payload) => payload.changed[0] === 'candidate_pair');
     };
-    expect(await sample()).toEqual([expect.objectContaining({
-      local_candidate: expect.objectContaining({ url: 'turns:turn.example.test:443', relay_protocol: 'tls' }),
-      remote_candidate: expect.not.objectContaining({ url: expect.anything() }),
-      pair_changes: 1,
-      extra: { pair_state: 'succeeded', pair_nominated: false },
-    })]);
+    expect(await sample()).toEqual([
+      expect.objectContaining({
+        local_candidate: expect.objectContaining({
+          url: 'turns:turn.example.test:443',
+          relay_protocol: 'tls',
+        }),
+        remote_candidate: expect.not.objectContaining({ url: expect.anything() }),
+        pair_changes: 1,
+        extra: { pair_state: 'succeeded', pair_nominated: false },
+      }),
+    ]);
     expect(await sample()).toEqual([]);
     Object.assign(stats.get('pair-1')!, { nominated: true });
-    expect(await sample()).toEqual([expect.objectContaining({
-      pair_changes: 1, extra: { pair_state: 'succeeded', pair_nominated: true },
-    })]);
+    expect(await sample()).toEqual([
+      expect.objectContaining({
+        pair_changes: 1,
+        extra: { pair_state: 'succeeded', pair_nominated: true },
+      }),
+    ]);
     stats.set('pair-2', { ...(stats.get('pair-1') as object), id: 'pair-2' });
     Object.assign(stats.get('tr-1')!, { selectedCandidatePairId: 'pair-2' });
     expect(await sample()).toEqual([expect.objectContaining({ pair_changes: 2 })]);
@@ -268,26 +318,47 @@ describe('call media and ICE observations', () => {
     const stats = audioStats();
     const transport = stats.get('tr-1') as Record<string, unknown>;
     Object.assign(transport, {
-      iceState: 'checking', dtlsState: 'connecting', tlsVersion: 'FEFD',
-      srtpCipher: 'AES_CM_128_HMAC_SHA1_80', dtlsCipher: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
-      dtlsRole: 'server', iceRole: 'controlling', localCertificateId: 'local-cert',
+      iceState: 'checking',
+      dtlsState: 'connecting',
+      tlsVersion: 'FEFD',
+      srtpCipher: 'AES_CM_128_HMAC_SHA1_80',
+      dtlsCipher: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
+      dtlsRole: 'server',
+      iceRole: 'controlling',
+      localCertificateId: 'local-cert',
       remoteCertificateId: 'remote-cert',
     });
-    stats.set('local-cert', { id: 'local-cert', type: 'certificate', fingerprintAlgorithm: 'sha-256' });
-    stats.set('remote-cert', { id: 'remote-cert', type: 'certificate', fingerprintAlgorithm: 'sha-384' });
+    stats.set('local-cert', {
+      id: 'local-cert',
+      type: 'certificate',
+      fingerprintAlgorithm: 'sha-256',
+    });
+    stats.set('remote-cert', {
+      id: 'remote-cert',
+      type: 'certificate',
+      fingerprintAlgorithm: 'sha-384',
+    });
     const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
     const pc = {
       ...peer.getPeerConnection(),
-      connectionState: 'connecting', iceConnectionState: 'new',
-      signalingState: 'stable', iceGatheringState: 'gathering',
+      connectionState: 'connecting',
+      iceConnectionState: 'new',
+      signalingState: 'stable',
+      iceGatheringState: 'gathering',
     };
     peer.getPeerConnection = () => pc;
     peer.v2MediaConfiguration = v2PeerConfiguration({
-      bundlePolicy: 'max-compat', iceCandidatePoolSize: 0, iceTransportPolicy: 'all',
-      rtcpMuxPolicy: 'require', sdpSemantics: 'unified-plan',
+      bundlePolicy: 'max-compat',
+      iceCandidatePoolSize: 0,
+      iceTransportPolicy: 'all',
+      rtcpMuxPolicy: 'require',
+      sdpSemantics: 'unified-plan',
       iceServers: [
         { urls: 'stun:stun.example.test' },
-        { urls: ['turn:embedded:secret@turn.example.test', 'turns:turn.example.test'], credential: 'secret' },
+        {
+          urls: ['turn:embedded:secret@turn.example.test', 'turns:turn.example.test'],
+          credential: 'secret',
+        },
       ],
     });
     (call as any).options.localStream = sendingStream(true);
@@ -303,8 +374,12 @@ describe('call media and ICE observations', () => {
       extra: {
         changed: ['configuration'],
         peer_configuration: {
-          bundle_policy: 'max-compat', ice_candidate_pool_size: 0, ice_transport_policy: 'all',
-          rtcp_mux_policy: 'require', sdp_semantics: 'unified-plan', ice_server_count: 3,
+          bundle_policy: 'max-compat',
+          ice_candidate_pool_size: 0,
+          ice_transport_policy: 'all',
+          rtcp_mux_policy: 'require',
+          sdp_semantics: 'unified-plan',
+          ice_server_count: 3,
           ice_servers: [
             { url: 'stun:stun.example.test', has_credential: false },
             { url: 'turn:turn.example.test', has_credential: true },
@@ -317,26 +392,46 @@ describe('call media and ICE observations', () => {
     expect(first[0]).toEqual({ changed: ['initial'], sending: true });
     expect(first[1]).toEqual(configuration);
     expect(first[4]).toEqual({
-      changed: ['ice_state', 'dtls_state'], ice_state: 'checking', dtls_state: 'connecting',
-      peer_connection_state: 'connecting', dtls_version: 'FEFD', srtp_cipher: 'AES_CM_128_HMAC_SHA1_80',
+      changed: ['ice_state', 'dtls_state'],
+      ice_state: 'checking',
+      dtls_state: 'connecting',
+      peer_connection_state: 'connecting',
+      dtls_version: 'FEFD',
+      srtp_cipher: 'AES_CM_128_HMAC_SHA1_80',
       extra: {
-        dtls_cipher: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256', dtls_role: 'server', ice_role: 'controlling',
-        signaling_state: 'stable', ice_gathering_state: 'gathering',
-        local_certificate_algorithm: 'sha-256', remote_certificate_algorithm: 'sha-384',
+        dtls_cipher: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
+        dtls_role: 'server',
+        ice_role: 'controlling',
+        signaling_state: 'stable',
+        ice_gathering_state: 'gathering',
+        local_certificate_algorithm: 'sha-256',
+        remote_certificate_algorithm: 'sha-384',
       },
     });
     delete transport.iceState;
     transport.dtlsState = 'connected';
     pc.iceConnectionState = pc.connectionState = 'connected';
-    expect(await sample()).toEqual([expect.objectContaining({
-      changed: ['ice_state', 'dtls_state'], ice_state: 'connected', dtls_state: 'connected',
-      peer_connection_state: 'connected', previous_ice_state: 'checking',
-      previous_dtls_state: 'connecting', previous_peer_connection_state: 'connecting',
-    })]);
+    expect(await sample()).toEqual([
+      expect.objectContaining({
+        changed: ['ice_state', 'dtls_state'],
+        ice_state: 'connected',
+        dtls_state: 'connected',
+        peer_connection_state: 'connected',
+        previous_ice_state: 'checking',
+        previous_dtls_state: 'connecting',
+        previous_peer_connection_state: 'connecting',
+      }),
+    ]);
     pc.iceGatheringState = 'complete';
-    expect(await sample()).toEqual([expect.objectContaining({
-      changed: [], extra: expect.objectContaining({ changed: ['peer_state'], ice_gathering_state: 'complete' }),
-    })]);
+    expect(await sample()).toEqual([
+      expect.objectContaining({
+        changed: [],
+        extra: expect.objectContaining({
+          changed: ['peer_state'],
+          ice_gathering_state: 'complete',
+        }),
+      }),
+    ]);
     expect(await sample()).toEqual([]);
     (call as any).noteV2PeerCreated();
     expect((await sample())[1]).toEqual(configuration);
@@ -345,14 +440,20 @@ describe('call media and ICE observations', () => {
   test('audio snapshots report actual track settings and react to direction and track changes', async () => {
     const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(audioStats()));
     const getSettings = jest.fn(() => ({
-      autoGainControl: true, channelCount: 2, echoCancellation: false, noiseSuppression: true,
-      sampleRate: 48000, deviceId: 'private',
+      autoGainControl: true,
+      channelCount: 2,
+      echoCancellation: false,
+      noiseSuppression: true,
+      sampleRate: 48000,
+      deviceId: 'private',
     }));
     const input = { kind: 'audio', enabled: true, readyState: 'live', getSettings };
     const remote = { kind: 'audio', enabled: false, readyState: 'live' };
     const transceiver = {
-      currentDirection: 'recvonly', direction: 'sendrecv',
-      sender: { track: input }, receiver: { track: remote },
+      currentDirection: 'recvonly',
+      direction: 'sendrecv',
+      sender: { track: input },
+      receiver: { track: remote },
     };
     const pc = { ...peer.getPeerConnection(), getTransceivers: () => [transceiver] };
     peer.getPeerConnection = () => pc;
@@ -361,19 +462,26 @@ describe('call media and ICE observations', () => {
       owner.reportMediaSnapshot.mockClear();
       await (call as any).sampleV2(peer);
       await flush();
-      return owner.reportMediaSnapshot.mock.calls.map(([fact]) => fact.payload)
+      return owner.reportMediaSnapshot.mock.calls
+        .map(([fact]) => fact.payload)
         .filter((payload) => payload.changed[0] === 'sending' || payload.changed[0] === 'initial');
     };
     expect(await sample()).toEqual([
       { changed: ['initial'], sending: true },
       {
-        changed: ['sending'], sending: true, direction: 'recvonly',
+        changed: ['sending'],
+        sending: true,
+        direction: 'recvonly',
         input_settings: {
-          auto_gain_control: true, channel_count: 2, echo_cancellation: false,
-          noise_suppression: true, sample_rate: 48000,
+          auto_gain_control: true,
+          channel_count: 2,
+          echo_cancellation: false,
+          noise_suppression: true,
+          sample_rate: 48000,
         },
         extra: {
-          input_ready_state: 'live', requested_direction: 'sendrecv',
+          input_ready_state: 'live',
+          requested_direction: 'sendrecv',
           remote_track: { enabled: false, ready_state: 'live' },
         },
       },
@@ -381,12 +489,17 @@ describe('call media and ICE observations', () => {
     expect(await sample()).toEqual([]);
     transceiver.currentDirection = 'sendrecv';
     remote.readyState = 'ended';
-    getSettings.mockImplementationOnce(() => { throw new Error('closed'); });
+    getSettings.mockImplementationOnce(() => {
+      throw new Error('closed');
+    });
     const [changed] = await sample();
     expect(changed).toEqual({
-      changed: ['sending'], sending: true, direction: 'sendrecv',
+      changed: ['sending'],
+      sending: true,
+      direction: 'sendrecv',
       extra: {
-        input_ready_state: 'live', requested_direction: 'sendrecv',
+        input_ready_state: 'live',
+        requested_direction: 'sendrecv',
         remote_track: { enabled: false, ready_state: 'ended' },
       },
     });
@@ -411,14 +524,26 @@ describe('call media and ICE observations', () => {
   test('stats include all candidate-pair counters alongside the selected pair counters', async () => {
     const stats = audioStats();
     const counters = {
-      requestsSent: 2, responsesReceived: 3, requestsReceived: 4, responsesSent: 5,
-      consentRequestsSent: 6, bytesSent: 7, bytesReceived: 8, packetsSent: 9,
-      packetsReceived: 10, packetsDiscardedOnSend: 0, bytesDiscardedOnSend: 12,
+      requestsSent: 2,
+      responsesReceived: 3,
+      requestsReceived: 4,
+      responsesSent: 5,
+      consentRequestsSent: 6,
+      bytesSent: 7,
+      bytesReceived: 8,
+      packetsSent: 9,
+      packetsReceived: 10,
+      packetsDiscardedOnSend: 0,
+      bytesDiscardedOnSend: 12,
     };
     Object.assign(stats.get('pair-1')!, counters, { currentRoundTripTime: 0.1 });
     stats.set('pair-2', {
-      id: 'pair-2', type: 'candidate-pair', requestsSent: 20, packetsSent: 12,
-      responsesReceived: '30', bytesDiscardedOnSend: Infinity,
+      id: 'pair-2',
+      type: 'candidate-pair',
+      requestsSent: 20,
+      packetsSent: 12,
+      responsesReceived: '30',
+      bytesDiscardedOnSend: Infinity,
     });
     stats.set('other', { id: 'other', type: 'transport', requestsSent: 100 });
     const { call, peer, facts } = buildCall(jest.fn().mockResolvedValue(stats));
@@ -428,11 +553,20 @@ describe('call media and ICE observations', () => {
     expect(fact).toMatchObject({
       candidatePairId: 'pair-1',
       numbers: {
-        ...Object.fromEntries(Object.entries(counters).map(([field, value]) => ['pair.' + field, value])),
-        'pairs.requestsSent': 22, 'pairs.responsesReceived': 3, 'pairs.requestsReceived': 4,
-        'pairs.responsesSent': 5, 'pairs.consentRequestsSent': 6, 'pairs.bytesSent': 7,
-        'pairs.bytesReceived': 8, 'pairs.packetsSent': 21, 'pairs.packetsReceived': 10,
-        'pairs.packetsDiscardedOnSend': 0, 'pairs.bytesDiscardedOnSend': 12,
+        ...Object.fromEntries(
+          Object.entries(counters).map(([field, value]) => ['pair.' + field, value])
+        ),
+        'pairs.requestsSent': 22,
+        'pairs.responsesReceived': 3,
+        'pairs.requestsReceived': 4,
+        'pairs.responsesSent': 5,
+        'pairs.consentRequestsSent': 6,
+        'pairs.bytesSent': 7,
+        'pairs.bytesReceived': 8,
+        'pairs.packetsSent': 21,
+        'pairs.packetsReceived': 10,
+        'pairs.packetsDiscardedOnSend': 0,
+        'pairs.bytesDiscardedOnSend': 12,
       },
     });
     expect(fact?.numbers['pairs.currentRoundTripTime']).toBeUndefined();
@@ -440,20 +574,40 @@ describe('call media and ICE observations', () => {
 
   test('host ICE reports immediately and server ICE enriches from the next sample', async () => {
     const stats = new Map([
-      ['relay', {
-        type: 'local-candidate', candidateType: 'relay', foundation: 'different',
-        protocol: 'udp', address: '192.0.2.9', port: 5002,
-        url: 'turns:turn.example.test:443', relayProtocol: 'tls',
-      }],
-      ['remote', {
-        type: 'remote-candidate', candidateType: 'srflx', foundation: '3',
-        protocol: 'udp', address: '192.0.2.8', port: 5003,
-        url: 'stun:wrong.example.test',
-      }],
-      ['srflx', {
-        type: 'local-candidate', candidateType: 'srflx', foundation: '3',
-        url: 'stun:stun.example.test',
-      }],
+      [
+        'relay',
+        {
+          type: 'local-candidate',
+          candidateType: 'relay',
+          foundation: 'different',
+          protocol: 'udp',
+          address: '192.0.2.9',
+          port: 5002,
+          url: 'turns:turn.example.test:443',
+          relayProtocol: 'tls',
+        },
+      ],
+      [
+        'remote',
+        {
+          type: 'remote-candidate',
+          candidateType: 'srflx',
+          foundation: '3',
+          protocol: 'udp',
+          address: '192.0.2.8',
+          port: 5003,
+          url: 'stun:wrong.example.test',
+        },
+      ],
+      [
+        'srflx',
+        {
+          type: 'local-candidate',
+          candidateType: 'srflx',
+          foundation: '3',
+          url: 'stun:stun.example.test',
+        },
+      ],
     ]);
     const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
     (call as any).noteV2PeerCreated();
@@ -476,15 +630,22 @@ describe('call media and ICE observations', () => {
     await flush();
     expect(owner.reportIceCandidate).toHaveBeenCalledTimes(1);
     expect(owner.reportIceCandidate.mock.calls[0][0]).toMatchObject({
-      side: 'local', signaled: true, sdpMid: '0', sdpMLineIndex: 0,
+      side: 'local',
+      signaled: true,
+      sdpMid: '0',
+      sdpMLineIndex: 0,
     });
 
     await (call as any).sampleV2(peer);
     await flush();
     expect(owner.reportIceCandidate.mock.calls.map(([fact]) => fact).slice(1)).toEqual([
       expect.objectContaining({
-        side: 'local', sdpMLineIndex: undefined, url: 'turns:turn.example.test:443',
-        relayProtocol: 'tls', sinceGatheringStartedMs: 5, iceGatheringState: 'gathering',
+        side: 'local',
+        sdpMLineIndex: undefined,
+        url: 'turns:turn.example.test:443',
+        relayProtocol: 'tls',
+        sinceGatheringStartedMs: 5,
+        iceGatheringState: 'gathering',
       }),
       expect.objectContaining({ url: 'stun:stun.example.test', sinceGatheringStartedMs: 5 }),
     ]);
@@ -497,10 +658,16 @@ describe('call media and ICE observations', () => {
     jest.useFakeTimers();
     try {
       const row = {
-        type: 'local-candidate', candidateType: 'srflx', ip: '192.0.2.9',
-        port: 5002, protocol: 'udp', url: 'stun:preanswer.example.test',
+        type: 'local-candidate',
+        candidateType: 'srflx',
+        ip: '192.0.2.9',
+        port: 5002,
+        protocol: 'udp',
+        url: 'stun:preanswer.example.test',
       };
-      const { call, peer, owner, facts } = buildCall(jest.fn().mockResolvedValue(new Map([['local', row]])));
+      const { call, peer, owner, facts } = buildCall(
+        jest.fn().mockResolvedValue(new Map([['local', row]]))
+      );
       (call as any).noteV2PeerCreated();
       peer.onV2LocalCandidate({ candidate: 'candidate:1 1 udp 100 192.0.2.9 5002 typ srflx' });
       await jest.advanceTimersByTimeAsync(1499);
@@ -525,7 +692,8 @@ describe('call media and ICE observations', () => {
       await jest.advanceTimersByTimeAsync(1);
       expect(owner.reportIceCandidate).toHaveBeenCalledTimes(1);
       expect(owner.reportIceCandidate.mock.calls[0][0]).toMatchObject({
-        candidateLine, sinceGatheringStartedMs: 10,
+        candidateLine,
+        sinceGatheringStartedMs: 10,
       });
       expect(owner.reportIceCandidate.mock.calls[0][0]).not.toHaveProperty('url');
       expect(owner.reportIceCandidate.mock.calls[0][0]).not.toHaveProperty('relayProtocol');

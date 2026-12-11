@@ -16,8 +16,12 @@ function buildCall(getStats: jest.Mock) {
     submit: jest.fn(async () => undefined),
     reportIceCandidate: jest.fn(),
     reportMediaSnapshot: jest.fn(),
-    reportMediaPermission: jest.fn(async (input: Record<string, any>) => { hostEvents.push({ event: 'media_permission', payload: input }); }),
-    reportError: jest.fn(async (input: Record<string, any>) => { hostEvents.push({ event: 'error', payload: input }); }),
+    reportMediaPermission: jest.fn(async (input: Record<string, any>) => {
+      hostEvents.push({ event: 'media_permission', payload: input });
+    }),
+    reportError: jest.fn(async (input: Record<string, any>) => {
+      hostEvents.push({ event: 'error', payload: input });
+    }),
     reportHostEvent: jest.fn(async (event: string, payload: Record<string, any>) => {
       hostEvents.push({ event, payload });
     }),
@@ -42,7 +46,11 @@ function buildCall(getStats: jest.Mock) {
       callReportMaxLogEntries: 1,
     },
   });
-  const peer: any = { getPeerConnection: () => ({ getStats }), close: jest.fn(), v2Marks: new V2TimingMarks() };
+  const peer: any = {
+    getPeerConnection: () => ({ getStats }),
+    close: jest.fn(),
+    v2Marks: new V2TimingMarks(),
+  };
   (call as any).peer = peer;
   (call as any).wireIceRecovery();
   return { call, peer, hostEvents };
@@ -56,13 +64,24 @@ const connectedStats = (iceState: string, packets: number) =>
   new Map<string, unknown>([
     ['in-1', { id: 'in-1', type: 'inbound-rtp', kind: 'audio', packetsReceived: packets }],
     ['out-1', { id: 'out-1', type: 'outbound-rtp', kind: 'audio', packetsSent: packets }],
-    ['tr-1', { id: 'tr-1', type: 'transport', selectedCandidatePairId: 'pair-1', dtlsState: 'connected', iceState }],
+    [
+      'tr-1',
+      {
+        id: 'tr-1',
+        type: 'transport',
+        selectedCandidatePairId: 'pair-1',
+        dtlsState: 'connected',
+        iceState,
+      },
+    ],
     ['pair-1', { id: 'pair-1', type: 'candidate-pair', state: 'in-progress', nominated: false }],
   ]);
 
 describe('call_timings from the DTLS-connected stats sample (native #903)', () => {
   test('the sample that sees DTLS connected dates ICE connected and the first packets', async () => {
-    const { call, peer, hostEvents } = buildCall(jest.fn().mockResolvedValue(connectedStats('connected', 3)));
+    const { call, peer, hostEvents } = buildCall(
+      jest.fn().mockResolvedValue(connectedStats('connected', 3))
+    );
     call.markV2Timing('call-active');
     peer.onPeerConnectionStateChange('connected');
     await flush();
@@ -75,7 +94,9 @@ describe('call_timings from the DTLS-connected stats sample (native #903)', () =
   });
 
   test('an earlier iceconnectionstatechange mark wins over the stats observation', async () => {
-    const { call, peer, hostEvents } = buildCall(jest.fn().mockResolvedValue(connectedStats('connected', 0)));
+    const { call, peer, hostEvents } = buildCall(
+      jest.fn().mockResolvedValue(connectedStats('connected', 0))
+    );
     (call as any).v2StartedAt = 0;
     peer.v2Marks.marks['ice-connected'] = 5;
     call.markV2Timing('call-active');
@@ -88,7 +109,9 @@ describe('call_timings from the DTLS-connected stats sample (native #903)', () =
   });
 
   test('no ICE mark is invented when the stats do not show ICE connected', async () => {
-    const { call, peer, hostEvents } = buildCall(jest.fn().mockResolvedValue(connectedStats('checking', 0)));
+    const { call, peer, hostEvents } = buildCall(
+      jest.fn().mockResolvedValue(connectedStats('checking', 0))
+    );
     call.markV2Timing('call-active');
     peer.onPeerConnectionStateChange('connected');
     await flush();
@@ -111,13 +134,17 @@ describe('answer gate microphone denial (JS answer() getUserMedia denied)', () =
     call.observeV2MicrophoneDenied();
     await flush();
     const permission = hostEvents.find((e) => e.event === 'media_permission')!;
-    expect(permission.payload).toEqual(expect.objectContaining({
-      kind: 'microphone', granted: false,
-      error: expect.objectContaining({ name: 'NotAllowedError', code: '42001' }),
-    }));
+    expect(permission.payload).toEqual(
+      expect.objectContaining({
+        kind: 'microphone',
+        granted: false,
+        error: expect.objectContaining({ name: 'NotAllowedError', code: '42001' }),
+      })
+    );
     const error = hostEvents.find((e) => e.event === 'error')!;
     expect(error.payload).toEqual(expect.objectContaining({ code: '42001' }));
-    expect(hostEvents.findIndex((e) => e.event === 'media_permission'))
-      .toBeLessThan(hostEvents.findIndex((e) => e.event === 'error'));
+    expect(hostEvents.findIndex((e) => e.event === 'media_permission')).toBeLessThan(
+      hostEvents.findIndex((e) => e.event === 'error')
+    );
   });
 });

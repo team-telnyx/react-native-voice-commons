@@ -156,7 +156,9 @@ test('onNetworkUnavailable closes the signaling connection as network-driven; ex
 describe('socket_closed extra.was_clean (RN Android WebSocket close vs error)', () => {
   const ownerWith = (facts: V2Fact[]) => ({
     sdkInstanceId: 'actual-instance',
-    submit: jest.fn(async (batch) => { facts.push(...batch); }),
+    submit: jest.fn(async (batch) => {
+      facts.push(...batch);
+    }),
     updateSignalingContext: jest.fn().mockResolvedValue(undefined),
   });
 
@@ -165,7 +167,9 @@ describe('socket_closed extra.was_clean (RN Android WebSocket close vs error)', 
     new Connection(undefined, 'production', ownerWith(facts));
     mockCallbacks.open();
     mockCallbacks.close();
-    expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({ payload_extra: { was_clean: true } });
+    expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({
+      payload_extra: { was_clean: true },
+    });
   });
 
   test('an error-ended open socket is not clean', () => {
@@ -173,7 +177,9 @@ describe('socket_closed extra.was_clean (RN Android WebSocket close vs error)', 
     new Connection(undefined, 'production', ownerWith(facts));
     mockCallbacks.open();
     mockCallbacks.error('reset');
-    expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({ payload_extra: { was_clean: false } });
+    expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({
+      payload_extra: { was_clean: false },
+    });
   });
 
   test('a client close carries no was_clean (the handshake has not finished)', () => {

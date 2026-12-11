@@ -151,7 +151,9 @@ export class Call {
    */
   noteMicrophoneDenied(): void {
     try {
-      (this._telnyxCall as unknown as { observeV2MicrophoneDenied?: () => void }).observeV2MicrophoneDenied?.();
+      (
+        this._telnyxCall as unknown as { observeV2MicrophoneDenied?: () => void }
+      ).observeV2MicrophoneDenied?.();
     } catch {
       // Reporting never affects the call flow.
     }
