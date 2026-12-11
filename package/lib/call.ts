@@ -1,3 +1,4 @@
+import { v2AudioTransceiver, v2CodecDetails, v2Defined } from './call-report-v2-media';
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
 import { V2TimingMarks, v2CallTimingsPayload, v2IceServerInfos, type V2JsonObject, type V2TimingMark } from './v2-host-events';
@@ -1964,9 +1965,9 @@ export class Call extends EventEmitter<CallEvents> {
   private emitV2InitialMediaSnapshot(): void {
     // Rule 2: the call's first media snapshot must carry `sending` when it is
     // measurable, so the initial record is emitted when the sampling loop arms.
-    const initial = this.v2MediaTracker.next({ sending: this.v2SendingState() });
-    if (!initial) return;
-    this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload: initial }));
+    for (const payload of this.v2MediaTracker.next({ sending: this.v2SendingState() })) {
+      this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
+    }
   }
   private sampleV2(peer: Peer, fresh = false): Promise<void> {
     if (this.v2StatsInFlight) return fresh ? this.v2StatsInFlight.then(() => this.sampleV2(peer)) : this.v2StatsInFlight;
@@ -2011,21 +2012,29 @@ export class Call extends EventEmitter<CallEvents> {
       // the codec and candidate objects are decoded from the same stats rows.
       const localCandidateRow = this.v2StatsReportFor(rows, pair?.localCandidateId);
       const remoteCandidateRow = this.v2StatsReportFor(rows, pair?.remoteCandidateId);
-      const snapshot = this.v2MediaTracker.next({
+      const localCandidate = this.v2CandidateObjectFor(localCandidateRow);
+      const remoteCandidate = this.v2CandidateObjectFor(remoteCandidateRow);
+      const codecIn = this.v2CodecObjectFor(inRow?.codecId, rows);
+      const codecOut = this.v2CodecObjectFor(outRow?.codecId, rows);
+      const codecDetails = v2CodecDetails(v2AudioTransceiver(pc), inRow, outRow);
+      const dtlsState = this.v2DtlsState(transport);
+      const snapshots = this.v2MediaTracker.next({
         sending: this.v2SendingState(),
-        dtlsState: this.v2DtlsState(transport),
-        codecIn: this.v2CodecObjectFor(inRow?.codecId, rows),
-        codecOut: this.v2CodecObjectFor(outRow?.codecId, rows),
-        localCandidate: this.v2CandidateObjectFor(localCandidateRow),
-        remoteCandidate: this.v2CandidateObjectFor(remoteCandidateRow),
+        peerState: dtlsState == null ? undefined : { dtls_state: dtlsState },
+        codec: codecIn || codecOut || codecDetails.target_bitrate_bps != null
+          ? { ...v2Defined({ codec_in: codecIn, codec_out: codecOut }), ...codecDetails }
+          : undefined,
+        candidatePair: localCandidate && remoteCandidate
+          ? { local_candidate: localCandidate, remote_candidate: remoteCandidate }
+          : undefined,
       });
       const sinceGatheringStartedMs = peer.sinceIceGatheringStartedMs ?? undefined;
       const iceGatheringState = peer.iceGatheringStateName ?? undefined;
       this.reportV2RemoteIceCandidate(this.v2CandidateSdpLine(remoteCandidateRow), sinceGatheringStartedMs, iceGatheringState);
       this.feedV2QualityMonitor(inRow, outRow, pair);
       this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'stats', callHandle, numbers, intervalMs, candidatePairId: pair?.id, timestamp }]));
-      if (snapshot) {
-        this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload: snapshot }));
+      for (const payload of snapshots) {
+        this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
       }
     }).catch(() => log.warn('[CallReportV2] Native stats unavailable')).finally(() => { clearTimeout(timeout!); this.v2StatsInFlight = undefined; });
     this.v2StatsInFlight = sample;

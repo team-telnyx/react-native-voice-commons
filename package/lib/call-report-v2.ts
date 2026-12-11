@@ -97,81 +97,43 @@ function stableJson(value: unknown): string {
   return `{${Object.keys(value as Record<string, unknown>).sort().map((key) => `${JSON.stringify(key)}:${stableJson((value as Record<string, unknown>)[key])}`).join(',')}}`;
 }
 
-/**
- * Builds one `call_media_changed` snapshot payload per the protobuf rule 2:
- * the first snapshot carries `sending` (no device-only initial record) and
- * later snapshots carry only the groups that changed, never an empty `changed`
- * list. Pure state machine; the caller owns stats parsing.
- */
+type MediaFields = Record<string, unknown>;
+
+/** Tracks each group's content independently and emits the initial audio snapshot first. */
 export class V2MediaTracker {
   private sent = false;
-  private previous: Record<string, unknown> = {};
+  private readonly previous = new Map<string, MediaFields>();
 
-  /** Returns the next snapshot payload, or null when nothing should be reported yet. */
   next(input: {
     sending?: boolean | null;
-    dtlsState?: string | null;
-    codecIn?: Record<string, unknown> | null;
-    codecOut?: Record<string, unknown> | null;
-    localCandidate?: Record<string, unknown> | null;
-    remoteCandidate?: Record<string, unknown> | null;
-  }): Record<string, unknown> | null {
-    const sending = input.sending == null ? undefined : input.sending;
-    const groups: Record<string, unknown> = {};
-    if (sending != null) groups['sending'] = sending;
-    if (input.dtlsState != null) groups['dtls_state'] = input.dtlsState;
-    if (input.codecIn != null) groups['codec_in'] = input.codecIn;
-    if (input.codecOut != null) groups['codec_out'] = input.codecOut;
-    // The candidate-pair group carries data only when both sides decode.
-    if (input.localCandidate != null && input.remoteCandidate != null) {
-      groups['local_candidate'] = input.localCandidate;
-      groups['remote_candidate'] = input.remoteCandidate;
-    }
-    const groupChanged = (key: string): boolean => {
-      const value = groups[key];
-      if (value === undefined) return false;
-      const previousValue = this.previous[key];
-      if (typeof value === 'object' || typeof previousValue === 'object') {
-        return stableJson(value) !== stableJson(previousValue);
-      }
-      return previousValue !== value;
-    };
+    codec?: MediaFields;
+    candidatePair?: MediaFields;
+    peerState?: MediaFields;
+  }): MediaFields[] {
+    const snapshots: MediaFields[] = [];
+    const audio = input.sending == null ? undefined : { sending: input.sending };
     if (!this.sent) {
-      // Rule 2: the first snapshot must include `sending`.
-      if (sending == null) return null;
+      if (!audio) return snapshots;
       this.sent = true;
-      this.previous = { ...groups };
-      return { changed: ['initial'], ...groups };
+      this.previous.set('sending', audio);
+      snapshots.push({ changed: ['initial'], ...audio });
     }
-    const changed = [
-      ...(groupChanged('codec_in') || groupChanged('codec_out') ? ['codec'] : []),
-      ...(groupChanged('local_candidate') || groupChanged('remote_candidate') ? ['candidate_pair'] : []),
-      ...(groupChanged('dtls_state') ? ['dtls_state'] : []),
-      ...(groupChanged('sending') ? ['sending'] : []),
-    ];
-    if (changed.length === 0) return null;
-    const subset: Record<string, unknown> = {};
-    const groupKeys: Record<string, string[]> = {
-      codec: ['codec_in', 'codec_out'],
-      candidate_pair: ['local_candidate', 'remote_candidate'],
-      dtls_state: ['dtls_state'],
-      sending: ['sending'],
-    };
-    for (const group of changed) {
-      for (const key of groupKeys[group]) {
-        const value = groups[key];
-        if (value !== undefined) subset[key] = value;
-      }
+    for (const [group, fields] of [
+      ['codec', input.codec],
+      ['candidate_pair', input.candidatePair],
+      ['dtls_state', input.peerState],
+      ['sending', audio],
+    ] as const) {
+      if (!fields || stableJson(fields) === stableJson(this.previous.get(group))) continue;
+      this.previous.set(group, fields);
+      snapshots.push({ changed: [group], ...fields });
     }
-    this.previous = { ...groups };
-    if (Object.keys(subset).length === 0) return null;
-    return { changed, ...subset };
+    return snapshots;
   }
 
-  /** Forget the tracked snapshot state (new peer epoch). */
   reset(): void {
     this.sent = false;
-    this.previous = {};
+    this.previous.clear();
   }
 }
 

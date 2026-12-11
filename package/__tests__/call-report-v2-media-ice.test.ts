@@ -1,5 +1,5 @@
 import { Call } from '../lib/call';
-import type { V2Fact, V2MediaTracker } from '../lib/call-report-v2';
+import { V2MediaTracker, type V2Fact } from '../lib/call-report-v2';
 
 jest.mock('loglevel', () => ({
   debug: jest.fn(),
@@ -45,7 +45,7 @@ function buildCall(getStats: jest.Mock) {
 }
 
 async function flush() {
-  for (let i = 0; i < 40; i++) await Promise.resolve();
+  for (let i = 0; i < 100; i++) await Promise.resolve();
 }
 
 const audioStats = () =>
@@ -124,88 +124,22 @@ const audioStats = () =>
   ]);
 
 describe('V2MediaTracker', () => {
-  test('the first snapshot waits for sending and carries initial', () => {
-    const tracker: V2MediaTracker = new (require('../lib/call-report-v2').V2MediaTracker)();
-    expect(tracker.next({ dtlsState: 'connected' })).toBeNull();
-    const initial = tracker.next({ sending: true });
-    expect(initial).toEqual({ changed: ['initial'], sending: true });
-  });
-
-  test('later snapshots carry only the groups that changed', () => {
-    const tracker: V2MediaTracker = new (require('../lib/call-report-v2').V2MediaTracker)();
-    tracker.next({ sending: true });
-    expect(tracker.next({ sending: true })).toBeNull();
-    const sending = tracker.next({ sending: false });
-    expect(sending).toEqual({ changed: ['sending'], sending: false });
-    const both = tracker.next({
-      sending: false,
-      dtlsState: 'failed',
-      codecIn: { mime_type: 'audio/opus', clock_rate: 48000, channels: 2, payload_type: 111 },
-      localCandidate: { candidate_type: 'host', protocol: 'udp' },
-      remoteCandidate: { candidate_type: 'srflx', protocol: 'udp' },
-    });
-    expect(both).not.toBeNull();
-    const changed = (both as Record<string, unknown>)['changed'];
-    expect(changed).toEqual(expect.arrayContaining(['dtls_state', 'codec', 'candidate_pair']));
-    expect(changed).not.toContain('sending');
-    expect((both as Record<string, unknown>)['dtls_state']).toBe('failed');
-    expect((both as Record<string, unknown>)['codec_in']).toBeDefined();
-    expect((both as Record<string, unknown>)['local_candidate']).toBeDefined();
-    expect((both as Record<string, unknown>)['remote_candidate']).toBeDefined();
-    expect(both as Record<string, unknown>).not.toHaveProperty('sending');
-  });
-
-  test('an unchanged interval never produces an empty changed record', () => {
-    const tracker: V2MediaTracker = new (require('../lib/call-report-v2').V2MediaTracker)();
-    tracker.next({ sending: true, dtlsState: 'connected' });
-    expect(tracker.next({ sending: true, dtlsState: 'connected' })).toBeNull();
-    expect(tracker.next({ sending: true, dtlsState: 'connected', codecIn: null })).toBeNull();
-  });
-
-  test('freshly decoded but content-equal objects do not count as changes', () => {
-    const tracker: V2MediaTracker = new (require('../lib/call-report-v2').V2MediaTracker)();
-    tracker.next({
-      sending: true,
-      codecIn: { mime_type: 'audio/opus', clock_rate: 48000, channels: 2, payload_type: 111 },
-    });
-    expect(
-      tracker.next({
-        sending: true,
-        codecIn: { mime_type: 'audio/opus', clock_rate: 48000, channels: 2, payload_type: 111 },
-      })
-    ).toBeNull();
-    expect(
-      tracker.next({
-        sending: true,
-        codecIn: { clock_rate: 48000, mime_type: 'audio/opus', channels: 2, payload_type: 111 },
-      })
-    ).toBeNull();
-    const codec = tracker.next({
-      sending: true,
-      codecIn: { mime_type: 'audio/pcmu', clock_rate: 8000, channels: 1, payload_type: 0 },
-    });
-    expect(codec).toEqual({
-      changed: ['codec'],
-      codec_in: { mime_type: 'audio/pcmu', clock_rate: 8000, channels: 1, payload_type: 0 },
-    });
-  });
-
-  test('the candidate-pair group needs both sides', () => {
-    const tracker: V2MediaTracker = new (require('../lib/call-report-v2').V2MediaTracker)();
-    tracker.next({ sending: true });
-    expect(
-      tracker.next({ sending: true, localCandidate: { candidate_type: 'host', protocol: 'udp' } })
-    ).toBeNull();
-  });
-
-  test('reset starts a fresh first snapshot for a new peer', () => {
-    const tracker: V2MediaTracker = new (require('../lib/call-report-v2').V2MediaTracker)();
-    tracker.next({ sending: true, dtlsState: 'connected' });
+  test('waits for sending, then emits separate snapshots in group order', () => {
+    const tracker = new V2MediaTracker();
+    const peerState = { dtls_state: 'connected' };
+    const codec = { codec_in: { mime_type: 'audio/opus' }, extra: { mid: '0' } };
+    expect(tracker.next({ peerState, codec })).toEqual([]);
+    expect(tracker.next({ sending: true, peerState, codec })).toEqual([
+      { changed: ['initial'], sending: true },
+      { changed: ['codec'], ...codec },
+      { changed: ['dtls_state'], ...peerState },
+    ]);
+    expect(tracker.next({ sending: true, peerState: { ...peerState }, codec: { extra: { mid: '0' }, codec_in: { mime_type: 'audio/opus' } } })).toEqual([]);
+    expect(tracker.next({ sending: false, peerState, codec })).toEqual([
+      { changed: ['sending'], sending: false },
+    ]);
     tracker.reset();
-    const initial = tracker.next({ sending: true });
-    expect(initial).toMatchObject({ changed: ['initial'], sending: true });
-    const next = tracker.next({ sending: false });
-    expect(next).toMatchObject({ changed: ['sending'], sending: false });
+    expect(tracker.next({ sending: true })).toEqual([{ changed: ['initial'], sending: true }]);
   });
 });
 
@@ -226,12 +160,13 @@ describe('call media and ICE observations', () => {
     await (call as any).sampleV2((call as any).peer);
     await flush();
     const samples = facts.filter((f) => f.kind === 'mediaSnapshot') as Array<Record<string, any>>;
-    expect(samples).toHaveLength(2);
-    expect(samples[1]['payload']['changed']).toEqual(['codec', 'candidate_pair', 'dtls_state']);
+    expect(samples.map((sample) => sample.payload.changed)).toEqual([
+      ['initial'], ['codec'], ['candidate_pair'], ['dtls_state'],
+    ]);
     const codecIn = samples[1]['payload']['codec_in'] as Record<string, unknown>;
     expect(codecIn['mime_type']).toBe('audio/opus');
     expect(codecIn['sdp_fmtp_line']).toBe('minptime=10');
-    const local = samples[1]['payload']['local_candidate'] as Record<string, unknown>;
+    const local = samples[2]['payload']['local_candidate'] as Record<string, unknown>;
     expect(local).toMatchObject({ candidate_type: 'host', protocol: 'udp', network_type: 'wifi' });
 
     const remote = facts.filter((f) => f.kind === 'iceCandidate') as Array<Record<string, any>>;
@@ -239,6 +174,59 @@ describe('call media and ICE observations', () => {
     expect(remote[0]['side']).toBe('remote');
     expect(remote[0]['candidateLine']).toContain('typ srflx');
     expect(remote[0]['signaled']).toBeUndefined();
+  });
+
+  test('codec snapshots carry RTP parameters and update when parameters change', async () => {
+    const stats = audioStats();
+    Object.assign(stats.get('in-1')!, { ssrc: 10 });
+    Object.assign(stats.get('out-1')!, { ssrc: 20, targetBitrate: 48000 });
+    const { call, peer, owner } = buildCall(jest.fn().mockResolvedValue(stats));
+    const encoding = { active: true, priority: 'high', networkPriority: 'low', maxBitrate: 64000 };
+    const getParameters = jest.fn(() => ({
+      codecs: [{ mimeType: 'audio/opus', clockRate: 48000, payloadType: 111, channels: 2, sdpFmtpLine: 'minptime=10' }],
+      encodings: [encoding],
+      headerExtensions: [{ uri: 'urn:ietf:params:rtp-hdrext:ssrc-audio-level' }],
+      rtcp: { reducedSize: false },
+    }));
+    const receiver = { track: { kind: 'audio' }, getParameters: () => ({ encodings: [] }) };
+    const pc = {
+      ...peer.getPeerConnection(),
+      getTransceivers: () => [{ mid: '0', sender: { getParameters }, receiver }],
+    };
+    peer.getPeerConnection = () => pc;
+    (call as any).options.localStream = sendingStream(true);
+
+    const sample = async () => {
+      await (call as any).sampleV2(peer);
+      await flush();
+      return owner.reportMediaSnapshot.mock.calls.map(([fact]) => fact.payload);
+    };
+    expect((await sample())[1]).toMatchObject({
+      changed: ['codec'],
+      target_bitrate_bps: 48000,
+      extra: {
+        mid: '0', ssrc_in: 10, ssrc_out: 20,
+        send_parameters: {
+          codecs: [{ mime_type: 'audio/opus', clock_rate: 48000, payload_type: 111, channels: 2, sdp_fmtp_line: 'minptime=10' }],
+          encodings: [{ active: true, priority: 'high', network_priority: 'low', max_bitrate: 64000 }],
+          header_extensions: ['urn:ietf:params:rtp-hdrext:ssrc-audio-level'],
+          rtcp_reduced_size: false,
+        },
+        receive_parameters: { encodings: [] },
+      },
+    });
+    owner.reportMediaSnapshot.mockClear();
+    expect(await sample()).toEqual([]);
+    encoding.maxBitrate = 32000;
+    expect(await sample()).toEqual([expect.objectContaining({
+      changed: ['codec'],
+      extra: expect.objectContaining({ send_parameters: expect.objectContaining({
+        encodings: [expect.objectContaining({ max_bitrate: 32000 })],
+      }) }),
+    })]);
+    owner.reportMediaSnapshot.mockClear();
+    getParameters.mockImplementationOnce(() => { throw new Error('closed'); });
+    expect((await sample())[0].extra).not.toHaveProperty('send_parameters');
   });
 
   test('unchanged intervals emit only the stats fact', async () => {
@@ -250,7 +238,7 @@ describe('call media and ICE observations', () => {
     await (call as any).sampleV2((call as any).peer);
     await flush();
     const count = facts.filter((f) => f.kind === 'mediaSnapshot').length;
-    expect(count).toBe(2);
+    expect(count).toBe(4);
     await (call as any).sampleV2((call as any).peer);
     await flush();
     expect(facts.filter((f) => f.kind === 'mediaSnapshot')).toHaveLength(count);
