@@ -57,6 +57,15 @@ close or contaminate replacements. A terminal observation has one reserved per-c
 slot; rejected or deadline-exceeded terminal delivery shuts down V2 fail closed.
 V1 reporting stays independent.
 
+### Device observer
+
+Android V2 observes audio device inventory and, on Android 12 and later, the selected
+communication output. It announces the call microphone and any known output when a
+call starts, and reports output changes in the media records of active calls.
+Reports contain session-local IDs and generic device categories. Product names and
+hardware addresses are never collected. The reported inventory is capped at 32 devices.
+The observer leaves audio routing, focus, and communication mode untouched.
+
 ### Native push families bridge (pinned contract extension)
 
 The facade exposes one reporting method per native push family (`push_notification`,
