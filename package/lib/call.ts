@@ -1,5 +1,6 @@
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
+import { V2TimingMarks, v2CallTimingsPayload, type V2TimingMark } from './v2-host-events';
 import { EventEmitter } from 'eventemitter3';
 import log from 'loglevel';
 import uuid from 'uuid-random';
@@ -710,6 +711,7 @@ export class Call extends EventEmitter<CallEvents> {
       return this.answerPromise;
     }
 
+    this.markV2Timing('answer-called');
     this.answerPromise = this.performAnswer(customHeaders).finally(() => {
       this.answerPromise = null;
     });
@@ -753,6 +755,7 @@ export class Call extends EventEmitter<CallEvents> {
         }
       : {};
 
+    this.markV2Timing('send-sdp');
     await this.connection.sendAndWait(
       createAnswerMessage({
         callId: this.callId,
@@ -1198,6 +1201,7 @@ export class Call extends EventEmitter<CallEvents> {
     // `trying` on the CALL CREATED reply; the public call state stays untouched.
     this.observeV2State('requesting');
     try {
+      this.markV2Timing('send-sdp');
       const msg = await this.connection.sendAndWait(
         createInviteMessage({
           attach: false,
@@ -1317,7 +1321,7 @@ export class Call extends EventEmitter<CallEvents> {
       || (state === 'ended' && this.v2TerminalRecovering);
     if (state === 'active') this.v2Reattaching = false;
     if (state !== 'ended' && !v2Silent) this.v2LastState = mapped;
-    if (state === 'active') { this.v2Answered = true; this.startV2Stats(); }
+    if (state === 'active') { this.v2Answered = true; this.startV2Stats(); this.markV2Timing('call-active'); this.maybeSendV2Timings(); }
     if (!v2Silent) {
       this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'callState', callHandle, state: mapped, timestamp: observedAt }]));
     }
@@ -1497,6 +1501,8 @@ export class Call extends EventEmitter<CallEvents> {
     this.peer.onPeerConnectionStateChange = (state: string) => {
       this.v2QualityMonitor?.onPeerConnectionStateChanged(state);
       this.signalingHealthMonitor?.notifyPeerConnectionStateChange(state);
+      // The peer connection is connected only once DTLS is (JS dtls-connected mark).
+      if (state === 'connected') { this.v2DtlsConnected = true; this.maybeSendV2Timings(); }
     };
   };
 
@@ -1754,6 +1760,7 @@ export class Call extends EventEmitter<CallEvents> {
 
   private handleRingingEvent = (msg: RingingEvent) => {
     log.debug('[Call] Ringing event received', msg);
+    this.markV2Timing('ringing');
     this.setState('ringing');
     this.telnyxLegId = msg.params.telnyx_leg_id;
     this.telnyxSessionId = msg.params.telnyx_session_id;
@@ -1818,6 +1825,34 @@ export class Call extends EventEmitter<CallEvents> {
     this.v2Chain = this.v2Chain.then(async () => operation(owner, await handle))
       .catch(() => { log.warn('[CallReportV2] Native fact rejected'); if (terminal) void owner.shutdown?.().catch(() => {}); })
       .finally(() => { this.v2Queued--; });
+  }
+  /**
+   * JS call_timings (CallTelemetry._marks/_sendTimings): the call's own marks; the peer keeps
+   * the WebRTC ones (Peer.v2Marks) and both merge when the one call_timings goes out, as soon
+   * as the call is active and DTLS connected (complete), else at the end (complete: false).
+   */
+  private readonly v2TimingMarks = new V2TimingMarks();
+  private v2TimingsSent = false;
+  private v2DtlsConnected = false;
+  public markV2Timing(suffix: V2TimingMark): void {
+    if (this.connection.callReportV2) this.v2TimingMarks.mark(suffix);
+  }
+  private maybeSendV2Timings(): void {
+    if (this.v2TimingsSent || this.v2Finished) return;
+    if (!this.v2DtlsConnected || this.v2TimingMarks.marks['call-active'] === undefined) return;
+    const payload = this.takeV2Timings(true, this.peer);
+    if (!payload) return;
+    const timestamp = new Date().toISOString();
+    this.queueV2(async (owner, callHandle) => owner.reportHostEvent('call_timings', payload, callHandle, timestamp));
+  }
+  /** The one call_timings payload (null once taken): the call's marks merged with the peer's. */
+  private takeV2Timings(complete: boolean, peer: Peer | null): import('./v2-host-events').V2JsonObject | null {
+    if (this.v2TimingsSent || !this.connection.callReportV2) return null;
+    this.v2TimingsSent = true;
+    const marks = new V2TimingMarks();
+    marks.merge(this.v2TimingMarks);
+    marks.merge(peer?.v2Marks);
+    return v2CallTimingsPayload(this.v2StartedAt, marks, complete);
   }
   private noteV2PeerCreated(): void {
     this.v2LastSampleAt = v2ObservationNow();
@@ -2205,6 +2240,9 @@ export class Call extends EventEmitter<CallEvents> {
 
   /** Emits the V2 terminal batch once; resolves when it reached the owner (or the deadline). */
   private finishV2Report(endingPeer: Peer | null): Promise<void> {
+    // JS end(): a call_timings never sent goes out (complete: false) after the final
+    // getStats, right before call_ended; its own batch, and its failure never blocks the end.
+    const timings = this.takeV2Timings(false, endingPeer ?? this.peer);
     this.v2Finished = true;
     this.v2QualityMonitor?.close();
     clearInterval(this.v2Timer); this.v2Timer = undefined;
@@ -2243,6 +2281,13 @@ export class Call extends EventEmitter<CallEvents> {
           initiator,
           timestamp },
         ];
+        if (timings) {
+          try {
+            await owner.reportHostEvent('call_timings', timings, callHandle, timestamp);
+          } catch {
+            log.warn('[CallReportV2] call_timings rejected');
+          }
+        }
         await owner.submit(terminalBatch);
       }, true);
       return this.v2Chain;

@@ -1715,6 +1715,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     const targetCall = this.getCall(callID);
     if (targetCall) {
       log.debug('[TelnyxRTC] Found call in tracking, applying media changes');
+      targetCall.markV2Timing?.('telnyx-rtc-media');
 
       // If media event has SDP, handle early media setup
       if (sdp) {
@@ -1759,6 +1760,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       log.debug('[TelnyxRTC] Found call in tracking, processing answer');
 
       // Store custom headers from the ANSWER message
+      targetCall.markV2Timing?.('telnyx-rtc-answer');
       targetCall.answerCustomHeaders = msg.params.dialogParams?.custom_headers || null;
 
       // Extract Telnyx IDs from answer event params (for outbound flows)
