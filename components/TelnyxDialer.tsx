@@ -23,6 +23,7 @@ import {
 import { demoColors, radii, sizes, spacing } from './demoTheme';
 import { ensureMicrophonePermission } from '../lib/mic-permission';
 import { InlineCallControls } from './InlineCallControls';
+import { DEMO_CUSTOM_HEADERS } from '../lib/demo-call-headers';
 
 interface TelnyxDialerProps {
   debug?: boolean;
@@ -124,7 +125,8 @@ export const TelnyxDialer: React.FC<TelnyxDialerProps> = ({ debug = false }) => 
       await voipClient.newCall(
         destinationNumber.trim(),
         callerIdName.trim() || undefined,
-        callerIdNumber.trim() || undefined
+        callerIdNumber.trim() || undefined,
+        DEMO_CUSTOM_HEADERS
       );
       setIsStartingCall(false);
     } catch (error) {

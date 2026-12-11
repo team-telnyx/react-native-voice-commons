@@ -40,6 +40,7 @@ import {
   upsertProfile,
   withProfileId,
 } from './login/profileTypes';
+import { DEMO_CUSTOM_HEADERS } from '../lib/demo-call-headers';
 
 interface TelnyxLoginFormProps {
   onLoginSuccess?: () => void;
@@ -499,7 +500,8 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
       await voipClient.newCall(
         destinationNumber.trim(),
         profile?.callerIdName.trim() || undefined,
-        profile?.callerIdNumber.trim() || undefined
+        profile?.callerIdNumber.trim() || undefined,
+        DEMO_CUSTOM_HEADERS
       );
       setIsStartingCall(false);
     } catch (error) {
