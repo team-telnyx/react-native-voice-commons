@@ -1,5 +1,6 @@
 import { v2ObservationNow } from './call-report-v2';
 import {
+  V2SessionTimeline,
   v2ClientOptionsForReport,
   v2RawClientOptions,
   v2SdkOptions,
@@ -137,6 +138,8 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private v2LostConnection: object | null = null;
   /** Gap #2: signaling socket attempts in the current connect chain. */
   private v2SocketAttempts = 0;
+  /** JS SessionTelemetry connect chain: session_timings and gateway_check_* (host events). */
+  private readonly v2Timeline: V2SessionTimeline | null;
 
   /**
    * Call Report V2: the answer/decline requested at the SDK boundary for a
@@ -273,6 +276,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   constructor(opts: ClientOptions) {
     super();
     const v2ConstructionStart = opts.callReportV2 ? v2ObservationNow() : 0;
+    const v2Owner = opts.callReportV2;
+    this.v2Timeline = v2Owner
+      ? new V2SessionTimeline((event, payload) => reportV2HostEvent(v2Owner, event, payload))
+      : null;
     this.options = opts;
 
     if (Boolean(opts.sdkName) !== Boolean(opts.sdkVersion)) {
@@ -326,6 +333,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       }));
       void opts.callReportV2.submit([{ kind: 'sdkCreated', durationMs: Math.max(0, v2ObservationNow() - v2ConstructionStart),
         timestamp: new Date().toISOString() }]).catch(() => log.warn('[CallReportV2] SDK creation fact rejected'));
+      this.v2Timeline?.created();
     }
   }
 
@@ -886,6 +894,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     }
 
     this.observeV2AppLifecycle();
+    this.v2Timeline?.connectCalled();
     const connectionGeneration = (this.connectionGeneration += 1);
     this.explicitDisconnectRequested = false;
     // Configure the current account before resuming a previously suspended owner. V2
@@ -927,6 +936,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       attempt: (this.v2SocketAttempts += 1),
       willRetry: () => this.reconnecting,
       online: () => this.v2LastOnline,
+      timeline: this.v2Timeline,
     };
 
     // Use custom voice_sdk_id for push notifications (matching iOS SDK behavior)

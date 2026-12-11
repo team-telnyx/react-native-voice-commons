@@ -88,11 +88,13 @@ export class LoginHandler {
     const message = this.createLoginMessage(options);
     this.clientIsReady = createDeferredPromise<boolean>();
 
+    this.connection.v2Timeline?.loginStarted();
     const resp = await this.connection.sendAndWait(message);
     if (!isLoginSuccessResponse(resp)) {
       log.error('Login failed. Please check your credentials and try again.');
       return null;
     }
+    this.connection.v2Timeline?.loginSucceeded();
 
     // Store the sessid from login response for future use
     this.lastSessionId = resp.result.sessid;
@@ -109,11 +111,27 @@ export class LoginHandler {
       this.waitingForClientReady = false;
     }
 
-    const gatewayResponse = await this.connection.sendAndWait(createGetGatewayStateMessage());
+    const gatewayRequest = createGetGatewayStateMessage();
+    const timeline = this.connection.v2Timeline;
+    timeline?.gatewayCheckStarted(gatewayRequest.id);
+    let gatewayResponse: unknown;
+    try {
+      gatewayResponse = await this.connection.sendAndWait(gatewayRequest);
+    } catch (error) {
+      timeline?.gatewayCheckFailed(gatewayRequest.id, error instanceof Error ? error : { message: String(error) });
+      throw error;
+    }
     if (!isValidGatewayStateResponse(gatewayResponse)) {
+      const rpcError = (gatewayResponse as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+      timeline?.gatewayCheckFailed(gatewayRequest.id, {
+        name: 'GatewayStateError',
+        message: String(rpcError?.message ?? 'Invalid gateway state response'),
+        ...(rpcError?.code != null && { code: String(rpcError.code) }),
+      });
       log.error('Invalid gateway state response');
       return null;
     }
+    timeline?.gatewayCheckSucceeded(gatewayRequest.id, gatewayResponse.result.params);
 
     this.connection.observeV2?.({ kind: 'gateway', state: gatewayResponse.result.params.state, timestamp: new Date().toISOString() });
 
@@ -182,7 +200,11 @@ export class LoginHandler {
 
   private onSocketMessage = (msg: unknown) => {
     if (isClientReadyEvent(msg)) {
-      if (this.clientIsReady) this.connection.observeV2?.({ kind: 'clientReady', timestamp: new Date().toISOString() });
+      if (this.clientIsReady) {
+        this.connection.observeV2?.({ kind: 'clientReady', timestamp: new Date().toISOString() });
+        // JS: right after each client_ready, the connect chain's step times.
+        this.connection.v2Timeline?.clientReady();
+      }
       this.clientIsReady?.resolve(true);
     }
   };

@@ -29,6 +29,8 @@ export interface V2SocketContext {
   willRetry?: () => boolean;
   /** The host's last known online state (NetInfo); unknown stays absent. */
   online?: () => boolean | null | undefined;
+  /** The client's JS-style connect chain (session_timings, gateway_check_*). */
+  timeline?: import('./v2-host-events').V2SessionTimeline | null;
 }
 
 /** JS SessionTelemetry.socketEnded: the canonical error of a socket that never opened. */
@@ -87,6 +89,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     this.observeV2({ kind: 'signalingFrame', text: redactPushDeviceToken(text), outbound, timestamp });
   }
   private readonly v2Socket: V2SocketContext;
+  /** The client's connect chain, when Call Report V2 is on. */
+  public get v2Timeline(): import('./v2-host-events').V2SessionTimeline | null {
+    return this.callReportV2 ? this.v2Socket.timeline ?? null : null;
+  }
   private v2Opened = false;
   private v2Ended = false;
   private v2StartedAt = 0;
@@ -141,6 +147,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     // unconditionally accepted any certificate for any host.
     log.debug('[Connection]: Using built-in WebSocket with default TLS certificate validation');
     this.v2StartedAt = Date.now();
+    this.v2Timeline?.socketStarting();
     this.observeV2({ kind: 'socketStarting', url: wsUrl, timestamp: new Date().toISOString() });
     this.socket = createSignalingSocket(wsUrl);
 
@@ -150,6 +157,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       }
 
       this.v2Opened = true;
+      this.v2Timeline?.socketOpened();
       this.observeV2({ kind: 'socketOpened', url: wsUrl, timestamp: new Date().toISOString() });
       log.debug('[Connection]: WebSocket connection opened');
       this.isSocketConnected = true;
