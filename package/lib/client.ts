@@ -135,6 +135,8 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private v2AppStateSubscription?: { remove(): void };
   /** B2: the last NetInfo online state reported, so 48001 fires once per offline transition. */
   private v2LastOnline: boolean | null = null;
+  /** The RPC id announced to Call Report V2 for this connect's login frame. */
+  private v2LoginRpcId: string | undefined;
   /** B2: the connection whose loss was already recorded as 45002. */
   private v2LostConnection: object | null = null;
   /** Gap #2: signaling socket attempts in the current connect chain. */
@@ -904,10 +906,23 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     // Configure the current account before resuming a previously suspended owner. V2
     // failure is isolated from the signaling connection and never prevents login.
     const v2 = this.options.callReportV2;
+    this.v2LoginRpcId = undefined;
     if (v2) {
-      const auth = this.options.login && this.options.password
-        ? v2.configureSip(this.options.login, this.options.password)
-        : this.options.login_token ? v2.configureToken(this.options.login_token) : Promise.resolve();
+      // JS loginStarted(type, resumeSessionId, rpcId): KMP emits login_started when the account
+      // is configured, so the sessid this login resumes and the login frame's RPC id are
+      // announced first (nextLogin precedes configure*); the login frame then uses that id.
+      const loginRpcId = (this.v2LoginRpcId = uuid());
+      const options = this.options;
+      const auth = (async () => {
+        const resumeSessionId = (options as { sessid?: string }).sessid
+          || (await Promise.resolve().then(() => LoginHandler.persistedSessionId()).catch(() => null));
+        // Reporting never blocks the login: a rejected login context only loses those two keys.
+        await Promise.resolve()
+          .then(() => v2.nextLogin(resumeSessionId, loginRpcId))
+          .catch(() => log.warn('[CallReportV2] Login context rejected'));
+        if (options.login && options.password) return v2.configureSip(options.login, options.password);
+        if (options.login_token) return v2.configureToken(options.login_token);
+      })();
       void auth.then(() => {
         if (this.connectionGeneration === connectionGeneration && !this.explicitDisconnectRequested) return v2.resumeTelemetry();
       }).catch(() => log.warn('[CallReportV2] Native resume rejected'));
@@ -1090,6 +1105,8 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       '[TelnyxRTC] Login will include attach_call and sessid (if available) for reliable reconnection'
     );
 
+    const v2LoginRpcId = this.v2LoginRpcId;
+    this.v2LoginRpcId = undefined;
     this.sessionId = await this.loginHandler.login(this.options, (sessionId) => {
       if (this.connectionGeneration === connectionGeneration) {
         this.sessionId = sessionId;
@@ -1098,7 +1115,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         if (sessionId && this.options.callReportV2) this.connection?.setCallReportV2Context(connectionGeneration, sessionId,
           this.options.login && this.options.password ? this.options.login.startsWith('gencred') ? 'gencred' : 'sip_credentials' : 'token');
       }
-    });
+    }, v2LoginRpcId);
     this.throwIfConnectCanceled(connectionGeneration);
     if (!this.sessionId) {
       log.error('Login failed. Please check your credentials and try again.');

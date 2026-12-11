@@ -78,21 +78,32 @@ export class LoginHandler {
     console.log('[LoginHandler] Set from push flag to:', fromPush);
   }
 
+  /** The sessid the next login resumes when nothing newer is in memory (read-only). */
+  public static async persistedSessionId(): Promise<string | null> {
+    try {
+      return await AsyncStorage.getItem(LoginHandler.SESSID_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param rpcId the RPC id chosen when Call Report V2 announced this login (JS loginStarted's
+   *   rpcId); the login frame uses it so login_started.extra.rpc_id names this frame.
+   */
   public login = async (
     options: ClientOptions,
-    onSessionId?: (sessionId: string) => void
+    onSessionId?: (sessionId: string) => void,
+    rpcId?: string
   ): Promise<string | null> => {
     // Ensure sessid is loaded before creating login message
     await this.loadPersistedSessionId();
 
     const message = this.createLoginMessage(options);
+    if (rpcId) (message as { id: string }).id = rpcId;
     this.clientIsReady = createDeferredPromise<boolean>();
 
     this.connection.v2Timeline?.loginStarted();
-    // JS loginStarted(type, resumeSessionId, rpcId): the sessid this login resumes and its RPC id.
-    const resumeSessionId = (options as any).sessid || this.lastSessionId;
-    void this.connection.callReportV2?.nextLogin(resumeSessionId, (message as { id?: string }).id)
-      .catch(() => log.warn('[CallReportV2] Login context rejected'));
     const resp = await this.connection.sendAndWait(message);
     if (!isLoginSuccessResponse(resp)) {
       log.error('Login failed. Please check your credentials and try again.');

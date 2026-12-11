@@ -147,10 +147,36 @@ test('explicit disconnect suspends telemetry and cancels late authentication res
   );
   const connecting = client.connect().catch(() => {});
   client.disconnect();
+  // The account is configured after the login context (nextLogin) is announced.
+  for (let i = 0; i < 20 && !finishAuth; i++) await Promise.resolve();
   finishAuth();
   for (let i = 0; i < 20; i++) await Promise.resolve();
   expect(owner.suspendTelemetry).toHaveBeenCalledTimes(1);
   expect(owner.resumeTelemetry).not.toHaveBeenCalled();
   mockResolvePushState?.(null);
   await connecting;
+});
+
+test('Call Report V2 announces the login context before configuring the account; the login frame uses that RPC id', async () => {
+  const owner = {
+    nextLogin: jest.fn().mockResolvedValue(undefined),
+    configureSip: jest.fn().mockResolvedValue(undefined),
+    resumeTelemetry: jest.fn().mockResolvedValue(undefined),
+    submit: jest.fn().mockResolvedValue(undefined),
+  };
+  const client = new TelnyxRTC({ login: 'user', password: 'password', callReportV2: owner as any });
+  const connecting = client.connect().catch(() => {});
+  for (let i = 0; i < 20 && !owner.configureSip.mock.calls.length; i++) await Promise.resolve();
+  expect(owner.nextLogin).toHaveBeenCalledTimes(1);
+  expect(owner.configureSip).toHaveBeenCalledTimes(1);
+  expect(owner.nextLogin.mock.invocationCallOrder[0]).toBeLessThan(
+    owner.configureSip.mock.invocationCallOrder[0]
+  );
+  const rpcId = owner.nextLogin.mock.calls[0][1];
+  expect(rpcId).toEqual(expect.any(String));
+  mockResolvePushState?.(null);
+  await connecting;
+  const { LoginHandler } = jest.requireMock('../lib/login-handler');
+  const handler = (LoginHandler as jest.Mock).mock.results.at(-1)!.value;
+  expect(handler.login.mock.calls[0][2]).toBe(rpcId);
 });
