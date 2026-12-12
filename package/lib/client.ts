@@ -9,6 +9,7 @@ import {
 } from './v2-host-events';
 import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
 import NetInfo, { NetInfoState, NetInfoSubscription } from '@react-native-community/netinfo';
+import { netInfoOnline, OFFLINE_RETRY_MAX_ATTEMPTS, reconnectDelayMs } from './reconnect-backoff';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { EventEmitter } from 'eventemitter3';
 import log from 'loglevel';
@@ -141,6 +142,16 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private v2LostConnection: object | null = null;
   /** Gap #2: signaling socket attempts in the current connect chain. */
   private v2SocketAttempts = 0;
+  /** The host's last NetInfo reachability (null until known); drives the offline retry. */
+  private networkOnline: boolean | null = null;
+  /** Ends the pending offline retry backoff early (network back, or the connect canceled). */
+  private offlineRetryWake: (() => void) | null = null;
+  /** Generation of the connect() currently in flight, 0 when none. */
+  private connectInFlightGeneration = 0;
+  /** Arms the first offline recovery attempt after a network loss (JS reconnectDelay(1)). */
+  private offlineRecoveryHandle: ReturnType<typeof setTimeout> | null = null;
+  /** True while an offline recovery connect owns the reconnect. */
+  private offlineRecoveryActive = false;
   /** JS SessionTelemetry connect chain: session_timings and gateway_check_* (host events). */
   private readonly v2Timeline: V2SessionTimeline | null;
 
@@ -315,6 +326,8 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       NetInfo.fetch()
         .then((state) => {
           this.lastNetworkType = state.type;
+          // The listener's states are newer than this one-shot read.
+          if (this.networkOnline === null) this.networkOnline = netInfoOnline(state);
           log.debug('[TelnyxRTC] Initial network type set to:', state.type);
           this.observeV2NetworkState(state, true);
         })
@@ -894,6 +907,14 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
    * @see {@link ClientOptions} for the options that can be passed to the constructor.
    */
   public async connect() {
+    return this.connectWithOfflineRetry(0);
+  }
+
+  /**
+   * connect() with the offline retry chain. `retryDelayOffset` shifts the JS backoff when the
+   * chain continues a network-loss recovery whose first delay already elapsed.
+   */
+  private async connectWithOfflineRetry(retryDelayOffset: number) {
     if (this.connection) {
       log.warn('A connection already exists. Please close it before creating a new one.');
       return;
@@ -902,6 +923,15 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     this.observeV2AppLifecycle();
     this.v2Timeline?.connectCalled();
     const connectionGeneration = (this.connectionGeneration += 1);
+    this.connectInFlightGeneration = connectionGeneration;
+    try {
+      await this.runConnect(connectionGeneration, retryDelayOffset);
+    } finally {
+      if (this.connectInFlightGeneration === connectionGeneration) this.connectInFlightGeneration = 0;
+    }
+  }
+
+  private async runConnect(connectionGeneration: number, retryDelayOffset: number) {
     this.explicitDisconnectRequested = false;
     // Configure the current account before resuming a previously suspended owner. V2
     // failure is isolated from the signaling connection and never prevents login.
@@ -949,138 +979,176 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
     this.throwIfConnectCanceled(connectionGeneration);
 
-    // Gap #2: socket attempts count per connect chain (reset once a login succeeds), and a
-    // never-opened attempt is retried only while the network-recovery window is open.
-    const v2Socket = {
-      attempt: (this.v2SocketAttempts += 1),
-      willRetry: () => this.reconnecting,
-      online: () => this.v2LastOnline,
-      timeline: this.v2Timeline,
-    };
-
-    // Use custom voice_sdk_id for push notifications (matching iOS SDK behavior)
-    const pushVoiceSDKId = (this as any)._pushVoiceSDKId;
-    if (this.isCallFromPush && pushVoiceSDKId) {
-      log.debug(
-        '[TelnyxRTC] Creating connection with push notification voice_sdk_id:',
-        pushVoiceSDKId
-      );
-      if (__DEV__) {
-        console.log(
-          '[TelnyxRTC] RELEASE DEBUG - Creating connection with push notification voice_sdk_id:',
-          pushVoiceSDKId
-        );
-      }
-      this.connection = new Connection(pushVoiceSDKId, this.options.environment, this.options.callReportV2, v2Socket);
-    } else {
-      log.debug('[TelnyxRTC] Creating standard connection');
-      if (__DEV__) {
-        console.log(
-          '[TelnyxRTC] RELEASE DEBUG - Creating standard connection, isCallFromPush:',
-          this.isCallFromPush,
-          'pushVoiceSDKId:',
-          pushVoiceSDKId
-        );
-      }
-      this.connection = new Connection(undefined, this.options.environment, this.options.callReportV2, v2Socket);
-    }
-
-    // Store reference to this client in the connection for CallKit UUID access
-    this.connection._client = this;
-
-    this.connection.callReportV2 = this.options.callReportV2;
-    log.debug('[TelnyxRTC] Setting up connection event listeners');
-    this.connection.addListener('telnyx.socket.message', this.onSocketMessage);
-    // Socket error/close are propagated as `telnyx.client.error` so consumers
-    // (e.g. SessionManager) can move to ERROR state and decide what to do
-    // next, but we deliberately do NOT auto-reconnect from here. A previous
-    // implementation triggered an internal reconnect on these events, which
-    // raced against consumer-driven rebuilds (e.g. SessionManager rebuilding
-    // on each VoIP push) and created parallel sessions the gateway then
-    // `punt`-ed. Mid-call network changes are still handled by the NetInfo-
-    // driven onNetworkUnavailable path. Pre-login failures are owned by the
-    // initial connect() promise and ignored here.
-    const v2Connection = this.connection;
-    this.connection.addListener('telnyx.socket.error', (error) => {
-      log.error('[TelnyxRTC] WebSocket connection error:', error);
-      if (this.sessionId) {
-        this.observeV2SocketLost(v2Connection);
-        try {
-          this.emit('telnyx.client.error', error as any);
-        } catch {
-          /* consumers may not be subscribed */
-        }
-      }
-    });
-    this.connection.addListener('telnyx.socket.close', () => {
-      log.debug('[TelnyxRTC] WebSocket connection closed');
-      if (this.sessionId) {
-        this.observeV2SocketLost(v2Connection);
-        try {
-          this.emit('telnyx.client.error', new Error('WebSocket closed'));
-        } catch {
-          /* consumers may not be subscribed */
-        }
-      }
-    });
-
-    // Wait for WebSocket connection to be established
-    if (!this.connection.isConnected) {
-      log.debug('[TelnyxRTC] Waiting for WebSocket connection...');
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          reject(new Error('WebSocket connection timeout after 15 seconds'));
-        }, 15000); // 15 second timeout
-
-        const onOpen = () => {
-          log.debug('[TelnyxRTC] WebSocket connection established');
-          clearTimeout(timeout);
-          this.connection!.removeListener('telnyx.socket.open', onOpen);
-          this.connection!.removeListener('telnyx.socket.error', onError);
-          this.connection!.removeListener('telnyx.socket.close', onClose);
-          resolve();
-        };
-
-        const onError = (error: Event) => {
-          log.error('[TelnyxRTC] WebSocket connection failed:', error);
-          clearTimeout(timeout);
-          this.connection!.removeListener('telnyx.socket.open', onOpen);
-          this.connection!.removeListener('telnyx.socket.error', onError);
-          this.connection!.removeListener('telnyx.socket.close', onClose);
-
-          // Clear push-specific voice_sdk_id on connection failure to allow normal reconnection
-          if ((this as any)._pushVoiceSDKId) {
-            log.debug(
-              '[TelnyxRTC] Clearing push voice_sdk_id after connection failure to enable normal reconnection'
+    // JS parity (BaseSession auto-reconnect; native #903 c069b635): a signaling socket that
+    // never opens while NetInfo reports the host offline is retried with the JS backoff
+    // (reconnectDelayMs), at most OFFLINE_RETRY_MAX_ATTEMPTS sockets per connect, each a real
+    // connect attempt that ends as one socket_failed. The network coming back ends the pending
+    // backoff at once. A failure while online rejects at once, as before.
+    let offlineRetryArmed = false;
+    for (let socketTry = 1; ; socketTry += 1) {
+      const offlineRetryWillRetry = () =>
+        (offlineRetryArmed || this.networkOnline === false) &&
+        socketTry < OFFLINE_RETRY_MAX_ATTEMPTS &&
+        this.connectionGeneration === connectionGeneration &&
+        !this.explicitDisconnectRequested;
+      // Gap #2: socket attempts count per connect chain (reset once a login succeeds), and a
+      // never-opened attempt is retried while the network-recovery window is open or the
+      // offline retry chain continues.
+      const v2Socket = {
+        attempt: (this.v2SocketAttempts += 1),
+        willRetry: () => this.reconnecting || offlineRetryWillRetry(),
+        online: () => this.v2LastOnline,
+        timeline: this.v2Timeline,
+      };
+      try {
+        // Use custom voice_sdk_id for push notifications (matching iOS SDK behavior)
+        const pushVoiceSDKId = (this as any)._pushVoiceSDKId;
+        if (this.isCallFromPush && pushVoiceSDKId) {
+          log.debug(
+            '[TelnyxRTC] Creating connection with push notification voice_sdk_id:',
+            pushVoiceSDKId
+          );
+          if (__DEV__) {
+            console.log(
+              '[TelnyxRTC] RELEASE DEBUG - Creating connection with push notification voice_sdk_id:',
+              pushVoiceSDKId
             );
-            (this as any)._pushVoiceSDKId = null;
           }
-
-          reject(new Error(`WebSocket connection failed: ${error.type}`));
-        };
-
-        const onClose = () => {
-          log.debug('[TelnyxRTC] WebSocket connection closed during connection attempt');
-          clearTimeout(timeout);
-          this.connection!.removeListener('telnyx.socket.open', onOpen);
-          this.connection!.removeListener('telnyx.socket.error', onError);
-          this.connection!.removeListener('telnyx.socket.close', onClose);
-
-          // Clear push-specific voice_sdk_id on connection close to allow normal reconnection
-          if ((this as any)._pushVoiceSDKId) {
-            log.debug(
-              '[TelnyxRTC] Clearing push voice_sdk_id after connection close to enable normal reconnection'
+          this.connection = new Connection(pushVoiceSDKId, this.options.environment, this.options.callReportV2, v2Socket);
+        } else {
+          log.debug('[TelnyxRTC] Creating standard connection');
+          if (__DEV__) {
+            console.log(
+              '[TelnyxRTC] RELEASE DEBUG - Creating standard connection, isCallFromPush:',
+              this.isCallFromPush,
+              'pushVoiceSDKId:',
+              pushVoiceSDKId
             );
-            (this as any)._pushVoiceSDKId = null;
           }
+          this.connection = new Connection(undefined, this.options.environment, this.options.callReportV2, v2Socket);
+        }
 
-          reject(new Error('WebSocket connection closed unexpectedly'));
-        };
+        // Store reference to this client in the connection for CallKit UUID access
+        this.connection._client = this;
 
-        this.connection!.addListener('telnyx.socket.open', onOpen);
-        this.connection!.addListener('telnyx.socket.error', onError);
-        this.connection!.addListener('telnyx.socket.close', onClose);
-      });
+        this.connection.callReportV2 = this.options.callReportV2;
+        log.debug('[TelnyxRTC] Setting up connection event listeners');
+        this.connection.addListener('telnyx.socket.message', this.onSocketMessage);
+        // Socket error/close are propagated as `telnyx.client.error` so consumers
+        // (e.g. SessionManager) can move to ERROR state and decide what to do
+        // next, but we deliberately do NOT auto-reconnect from here. A previous
+        // implementation triggered an internal reconnect on these events, which
+        // raced against consumer-driven rebuilds (e.g. SessionManager rebuilding
+        // on each VoIP push) and created parallel sessions the gateway then
+        // `punt`-ed. Mid-call network changes are still handled by the NetInfo-
+        // driven onNetworkUnavailable path. Pre-login failures are owned by the
+        // initial connect() promise and ignored here.
+        const v2Connection = this.connection;
+        // A socket that never opened while the offline retry continues is owned by this connect:
+        // it is retried, not surfaced as a client error.
+        let socketOpened = false;
+        this.connection.addListener('telnyx.socket.open', () => {
+          socketOpened = true;
+        });
+        const retryOwnsFailure = () => !socketOpened && offlineRetryWillRetry();
+        this.connection.addListener('telnyx.socket.error', (error) => {
+          log.error('[TelnyxRTC] WebSocket connection error:', error);
+          if (this.sessionId && !retryOwnsFailure()) {
+            this.observeV2SocketLost(v2Connection);
+            try {
+              this.emit('telnyx.client.error', error as any);
+            } catch {
+              /* consumers may not be subscribed */
+            }
+          }
+        });
+        this.connection.addListener('telnyx.socket.close', () => {
+          log.debug('[TelnyxRTC] WebSocket connection closed');
+          if (this.sessionId && !retryOwnsFailure()) {
+            this.observeV2SocketLost(v2Connection);
+            try {
+              this.emit('telnyx.client.error', new Error('WebSocket closed'));
+            } catch {
+              /* consumers may not be subscribed */
+            }
+          }
+        });
+
+        // Wait for WebSocket connection to be established
+        if (!this.connection.isConnected) {
+          log.debug('[TelnyxRTC] Waiting for WebSocket connection...');
+          await new Promise<void>((resolve, reject) => {
+            const timeout = setTimeout(() => {
+              reject(new Error('WebSocket connection timeout after 15 seconds'));
+            }, 15000); // 15 second timeout
+
+            const onOpen = () => {
+              log.debug('[TelnyxRTC] WebSocket connection established');
+              clearTimeout(timeout);
+              this.connection!.removeListener('telnyx.socket.open', onOpen);
+              this.connection!.removeListener('telnyx.socket.error', onError);
+              this.connection!.removeListener('telnyx.socket.close', onClose);
+              resolve();
+            };
+
+            const onError = (error: Event) => {
+              log.error('[TelnyxRTC] WebSocket connection failed:', error);
+              clearTimeout(timeout);
+              this.connection!.removeListener('telnyx.socket.open', onOpen);
+              this.connection!.removeListener('telnyx.socket.error', onError);
+              this.connection!.removeListener('telnyx.socket.close', onClose);
+
+              // Clear push-specific voice_sdk_id on connection failure to allow normal reconnection
+              if ((this as any)._pushVoiceSDKId) {
+                log.debug(
+                  '[TelnyxRTC] Clearing push voice_sdk_id after connection failure to enable normal reconnection'
+                );
+                (this as any)._pushVoiceSDKId = null;
+              }
+
+              reject(new Error(`WebSocket connection failed: ${error.type}`));
+            };
+
+            const onClose = () => {
+              log.debug('[TelnyxRTC] WebSocket connection closed during connection attempt');
+              clearTimeout(timeout);
+              this.connection!.removeListener('telnyx.socket.open', onOpen);
+              this.connection!.removeListener('telnyx.socket.error', onError);
+              this.connection!.removeListener('telnyx.socket.close', onClose);
+
+              // Clear push-specific voice_sdk_id on connection close to allow normal reconnection
+              if ((this as any)._pushVoiceSDKId) {
+                log.debug(
+                  '[TelnyxRTC] Clearing push voice_sdk_id after connection close to enable normal reconnection'
+                );
+                (this as any)._pushVoiceSDKId = null;
+              }
+
+              reject(new Error('WebSocket connection closed unexpectedly'));
+            };
+
+            this.connection!.addListener('telnyx.socket.open', onOpen);
+            this.connection!.addListener('telnyx.socket.error', onError);
+            this.connection!.addListener('telnyx.socket.close', onClose);
+          });
+        }
+        break;
+      } catch (error) {
+        this.throwIfConnectCanceled(connectionGeneration);
+        if (this.networkOnline === false) offlineRetryArmed = true;
+        if (!offlineRetryWillRetry()) throw error;
+        // Drop the failed socket (its socket_failed is already recorded) so the next try
+        // starts a fresh Connection, then wait out the JS backoff.
+        const failed = this.connection;
+        this.connection = null;
+        failed?.close();
+        const delayMs = reconnectDelayMs(socketTry + retryDelayOffset);
+        log.debug(
+          `[TelnyxRTC] Offline: socket attempt ${socketTry} failed, retrying in ${delayMs}ms`
+        );
+        await this.waitOfflineRetry(delayMs);
+        this.throwIfConnectCanceled(connectionGeneration);
+      }
     }
 
     this.throwIfConnectCanceled(connectionGeneration);
@@ -1169,8 +1237,11 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
    */
   public disconnect(fromReconnection: boolean = false) {
     this.connectionGeneration += 1;
+    // A connect waiting out an offline backoff is now canceled: let it end at once.
+    this.offlineRetryWake?.();
 
     if (!fromReconnection) {
+      this.cancelOfflineRecovery();
       this.v2AppStateSubscription?.remove();
       this.v2AppStateSubscription = undefined;
       void this.options.callReportV2?.suspendTelemetry().catch(() => log.warn('[CallReportV2] Native suspend rejected'));
@@ -1929,7 +2000,11 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       type: state.type,
       details: state.details,
     });
+    this.networkOnline = netInfoOnline(state);
     this.observeV2NetworkState(state, false);
+    // Offline retry: the network is back, so the pending socket attempt runs now
+    // (native #903: onNetworkAvailable cancels the pending attempt and connects at once).
+    if (this.networkOnline === true) this.offlineRetryWake?.();
 
     // Handle complete network loss
     if (state.isInternetReachable === false || state.isConnected === false) {
@@ -1991,6 +2066,19 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       return;
     }
 
+    // A connect still waiting for its first socket has nothing to tear down: its offline
+    // retry owns the failure (JS: the socket fails and auto-reconnect retries). Cancelling it
+    // here would leave a connect started offline without any session once the network returns.
+    if (
+      this.connectInFlightGeneration !== 0 &&
+      this.connectInFlightGeneration === this.connectionGeneration &&
+      !this.connection?.isConnected &&
+      !this.hasActiveCalls
+    ) {
+      log.debug('[TelnyxRTC] Network unavailable before the socket opened - the connect retries');
+      return;
+    }
+
     log.debug('[TelnyxRTC] Network unavailable - starting reconnection process');
     this.reconnecting = true;
 
@@ -2026,6 +2114,68 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     for (const call of Array.from(this.calls.values())) {
       call.disposePeer();
     }
+
+    // JS parity (native #903 c069b635): while offline, keep making real connect attempts with
+    // the JS backoff instead of waiting for NetInfo to report the network back.
+    if (this.networkOnline === false) this.scheduleOfflineRecovery();
+  }
+
+  /**
+   * Arms the offline recovery: after JS reconnectDelay(1) one connect runs while the
+   * reconnection window is still open and the host still offline; its offline retry chain
+   * continues the backoff. The network coming back first takes the normal reconnect path.
+   */
+  private scheduleOfflineRecovery() {
+    if (this.offlineRecoveryHandle || this.offlineRecoveryActive) return;
+    this.offlineRecoveryHandle = setTimeout(() => {
+      this.offlineRecoveryHandle = null;
+      void this.runOfflineRecovery();
+    }, reconnectDelayMs(1));
+  }
+
+  private cancelOfflineRecovery() {
+    if (this.offlineRecoveryHandle) {
+      clearTimeout(this.offlineRecoveryHandle);
+      this.offlineRecoveryHandle = null;
+    }
+  }
+
+  private async runOfflineRecovery() {
+    if (
+      !this.reconnecting ||
+      this.offlineRecoveryActive ||
+      this.connectInFlightGeneration !== 0 ||
+      this.explicitDisconnectRequested ||
+      this.connection ||
+      this.networkOnline !== false
+    ) {
+      return;
+    }
+    this.offlineRecoveryActive = true;
+    try {
+      log.debug('[TelnyxRTC] Offline - attempting reconnection with backoff');
+      await this.connectWithOfflineRetry(1);
+      log.debug('[TelnyxRTC] Offline recovery: reconnection and relogin successful');
+      this.reconnecting = false;
+      this.cancelReconnectionTimer();
+    } catch (error) {
+      log.debug('[TelnyxRTC] Offline recovery attempt ended:', error);
+    } finally {
+      this.offlineRecoveryActive = false;
+    }
+  }
+
+  /** Waits `delayMs` of offline backoff, or less when the network returns or the connect is canceled. */
+  private waitOfflineRetry(delayMs: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (this.offlineRetryWake === done) this.offlineRetryWake = null;
+        resolve();
+      };
+      const timer = setTimeout(done, delayMs);
+      this.offlineRetryWake = done;
+    });
   }
 
   /**
@@ -2046,6 +2196,14 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       log.debug('[TelnyxRTC] Not in reconnection state, skipping reconnection attempt');
       return;
     }
+
+    if (this.offlineRecoveryActive) {
+      // The offline recovery connect owns this reconnect: its pending attempt runs now.
+      log.debug('[TelnyxRTC] Network available - offline recovery connect continues');
+      this.offlineRetryWake?.();
+      return;
+    }
+    this.cancelOfflineRecovery();
 
     this.reconnecting = false;
 

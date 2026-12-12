@@ -634,7 +634,8 @@ export class Peer {
 
   private onSignalingStateChange = () => {
     const signalingState = this.instance?.signalingState;
-    log.debug('[Peer] Signaling state change', signalingState);
+    // JS Peer.handleSignalingStateChangeEvent logs this at info.
+    log.info('[Peer] Signaling state change', signalingState);
 
     // Report to WebRTCReporter if available
     if (this.reporter && signalingState) {
