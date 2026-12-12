@@ -151,6 +151,11 @@ export class LoginHandler {
     // JS gatewayState(raw, 'result'): the state came back as the result of our gateway poll.
     this.connection.observeV2?.({ kind: 'gateway', state: gatewayResponse.result.params.state,
       payload_extra: { source: 'result' }, timestamp: new Date().toISOString() });
+    // JS clientReady(params) fires on REGED (the client can make and take calls), after the
+    // REGED answer was mirrored, so KMP fills client_ready.extra {call_report_id, gateway_state,
+    // server_result} from it. Right after it, the connect chain's step times (session_timings).
+    this.connection.observeV2?.({ kind: 'clientReady', timestamp: new Date().toISOString() });
+    this.connection.v2Timeline?.clientReady();
 
     // Capture call_report_id from REGED params for call report authentication
     const callReportId = gatewayResponse.result?.params?.call_report_id;
@@ -217,11 +222,6 @@ export class LoginHandler {
 
   private onSocketMessage = (msg: unknown) => {
     if (isClientReadyEvent(msg)) {
-      if (this.clientIsReady) {
-        this.connection.observeV2?.({ kind: 'clientReady', timestamp: new Date().toISOString() });
-        // JS: right after each client_ready, the connect chain's step times.
-        this.connection.v2Timeline?.clientReady();
-      }
       this.clientIsReady?.resolve(true);
     }
   };
