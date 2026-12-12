@@ -152,6 +152,36 @@ describe('V2MediaTracker', () => {
     tracker.reset();
     expect(tracker.next({ sending: true })).toEqual([{ changed: ['initial'], sending: true }]);
   });
+
+  test('a selected-pair switch carries the previous pair; a detail-only update does not (JS / native #903)', () => {
+    const tracker = new V2MediaTracker();
+    const srflx = {
+      candidate_type: 'srflx',
+      address: '198.51.100.1',
+      port: 5000,
+      url: 'stun:stun.example:3478',
+    };
+    const prflx = { candidate_type: 'prflx', address: '198.51.100.2', port: 6000 };
+    const host = { candidate_type: 'host', address: '203.0.113.9', port: 7000 };
+    const first = { local_candidate: srflx, remote_candidate: host, pair_changes: 1 };
+    expect(tracker.next({ sending: true, candidatePair: first })).toEqual([
+      { changed: ['initial'], sending: true },
+      { changed: ['candidate_pair'], ...first },
+    ]);
+    const detail = { ...first, state: 'succeeded' };
+    expect(tracker.next({ sending: true, candidatePair: detail })).toEqual([
+      { changed: ['candidate_pair'], ...detail },
+    ]);
+    const switched = { local_candidate: prflx, remote_candidate: host, pair_changes: 2 };
+    expect(tracker.next({ sending: true, candidatePair: switched })).toEqual([
+      {
+        changed: ['candidate_pair'],
+        ...switched,
+        previous_local_candidate: srflx,
+        previous_remote_candidate: host,
+      },
+    ]);
+  });
 });
 
 const sendingStream = (enabled: boolean) => ({

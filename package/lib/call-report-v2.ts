@@ -135,9 +135,26 @@ export class V2MediaTracker {
       this.previous.set(group, fields);
       snapshots.push(group === 'peer_state'
         ? this.peerSnapshot(fields, previous)
-        : { changed: [group], ...fields });
+        : group === 'candidate_pair'
+          ? { changed: [group], ...fields, ...this.previousPair(fields, previous) }
+          : { changed: [group], ...fields });
     }
     return snapshots;
+  }
+
+  /**
+   * JS call_candidate_pair_changed and native #903 (AndroidV2Capture.observeMedia) carry the
+   * previously selected pair when the selected pair switches; a snapshot of the same pair
+   * (detail-only update) carries none.
+   */
+  private previousPair(fields: MediaFields, previous?: MediaFields): MediaFields {
+    if (!previous?.local_candidate || !previous.remote_candidate) return {};
+    if (stableJson(fields.local_candidate) === stableJson(previous.local_candidate) &&
+      stableJson(fields.remote_candidate) === stableJson(previous.remote_candidate)) return {};
+    return {
+      previous_local_candidate: previous.local_candidate,
+      previous_remote_candidate: previous.remote_candidate,
+    };
   }
 
   private peerSnapshot(fields: MediaFields, previous?: MediaFields): MediaFields {
