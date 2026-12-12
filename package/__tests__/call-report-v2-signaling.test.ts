@@ -67,8 +67,8 @@ test('real Connection reports starting/open, transmitted instance ID, inbound an
   expect(facts.filter((f) => f.kind === 'socketClosed')).toHaveLength(1);
   expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({
     byClient: true,
-    code: null,
-    reason: null,
+    code: 1000,
+    reason: 'client_disconnect',
     failed: false,
   });
   expect(facts.filter((f) => f.kind === 'signalingFrame')).toHaveLength(2);
@@ -188,5 +188,63 @@ describe('socket_closed extra.was_clean (RN Android WebSocket close vs error)', 
     mockCallbacks.open();
     connection.close();
     expect(facts.find((f) => f.kind === 'socketClosed')!.payload_extra).toBeUndefined();
+  });
+});
+
+describe('socket_closed close_code and reason (JS socketEnded CloseEvent, native #903)', () => {
+  const ownerWith = (facts: V2Fact[]) => ({
+    sdkInstanceId: 'actual-instance',
+    submit: jest.fn(async (batch) => {
+      facts.push(...batch);
+    }),
+    updateSignalingContext: jest.fn().mockResolvedValue(undefined),
+  });
+
+  test('a server close frame reports its code and reason (native e9bb9141)', () => {
+    const facts: V2Fact[] = [];
+    new Connection(undefined, 'production', ownerWith(facts));
+    mockCallbacks.open();
+    mockCallbacks.close({ code: 4014, reason: 'gateway_down' });
+    const closed = facts.filter((f) => f.kind === 'socketClosed');
+    expect(closed).toHaveLength(1);
+    expect(closed[0]).toMatchObject({
+      code: 4014,
+      reason: 'gateway_down',
+      byClient: false,
+      failed: false,
+      payload_extra: { was_clean: true },
+    });
+  });
+
+  test('an empty close reason is absent; a close event without a code has none', () => {
+    const facts: V2Fact[] = [];
+    new Connection(undefined, 'production', ownerWith(facts));
+    mockCallbacks.open();
+    mockCallbacks.close({ reason: '' });
+    expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({
+      code: null,
+      reason: null,
+    });
+  });
+
+  test("a client close reports the client's own close: 1000 client_disconnect", () => {
+    const facts: V2Fact[] = [];
+    const connection = new Connection(undefined, 'production', ownerWith(facts));
+    mockCallbacks.open();
+    connection.close();
+    expect(facts.find((f) => f.kind === 'socketClosed')).toMatchObject({
+      code: 1000,
+      reason: 'client_disconnect',
+      byClient: true,
+      failed: false,
+    });
+  });
+
+  test('a socket that never opened stays socket_failed (1006), never socket_closed', () => {
+    const facts: V2Fact[] = [];
+    new Connection(undefined, 'production', ownerWith(facts));
+    mockCallbacks.close({ code: 1006, reason: 'refused' });
+    expect(facts.filter((f) => f.kind === 'socketClosed')).toHaveLength(0);
+    expect(facts.find((f) => f.kind === 'socketFailed')).toMatchObject({ close_code: 1006 });
   });
 });

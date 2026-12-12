@@ -36,6 +36,13 @@ export interface V2SocketContext {
 /** JS SessionTelemetry.socketEnded: the canonical error of a socket that never opened. */
 /** RFC 6455 7.1.5: the connection closed without a Close frame (JS CloseEvent.code of a failed connect). */
 const V2_SOCKET_ABNORMAL_CLOSURE = 1006;
+/**
+ * A client-initiated close: RFC 6455 1000, the code React Native's WebSocket.close() sends by
+ * default. Native Android #903 (TxSocket.destroy) reports the same code with reason
+ * `client_disconnect` for the client's own close.
+ */
+const V2_SOCKET_NORMAL_CLOSURE = 1000;
+const V2_SOCKET_CLIENT_CLOSE_REASON = 'client_disconnect';
 const V2_SOCKET_FAILED_ERROR = {
   name: 'SocketError',
   message: 'WebSocket closed before the connection was established',
@@ -111,17 +118,28 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     return typeof online === 'boolean' ? online : undefined;
   }
 
-  private observeV2SocketEnded(closed: { failed: boolean; byClient: boolean; wasClean?: boolean }): void {
+  private observeV2SocketEnded(closed: {
+    failed: boolean;
+    byClient: boolean;
+    wasClean?: boolean;
+    code?: number | null;
+    reason?: string | null;
+  }): void {
     if (this.v2Ended) return;
     this.v2Ended = true;
     const timestamp = new Date().toISOString();
-    const { wasClean, ...ended } = closed;
+    const { wasClean, code, reason, ...ended } = closed;
     if (this.v2Opened) {
       // JS extra.was_clean: React Native's Android WebSocket has no CloseEvent.wasClean; its
       // `close` without a preceding `error` is OkHttp onClosed (closing handshake completed) and
       // `error` is onFailure. A client-initiated close is reported before the handshake ends,
       // so it carries no was_clean.
-      this.observeV2({ kind: 'socketClosed', code: null, reason: null, ...ended,
+      // JS socketEnded close_code/reason: the CloseEvent's code and reason for a close frame
+      // (native #903 e9bb9141 reports a server close the same way), the client's own close code
+      // and reason for a client close (native TxSocket.destroy), and none for a socket lost
+      // without a close frame. An empty reason is absent (native `reason.ifEmpty { null }`).
+      this.observeV2({ kind: 'socketClosed', code: typeof code === 'number' ? code : null,
+        reason: typeof reason === 'string' && reason !== '' ? reason : null, ...ended,
         ...(wasClean !== undefined && { payload_extra: { was_clean: wasClean } }), timestamp });
       return;
     }
@@ -214,7 +232,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       }
     });
 
-    this.socket.onClose(() => {
+    this.socket.onClose((event) => {
       // TODO: Track an explicit close reason instead of inferring intent from `isClosed`.
       // `close()` marks the Connection closed before asking the transport to
       // close. The iOS URLSession adapter completes that close synchronously,
@@ -223,7 +241,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       // `telnyx.client.error`, causing Commons to replace the client that owns
       // the pending call reattach.
       const closedIntentionally = this.isClosed;
-      if (!closedIntentionally) this.observeV2SocketEnded({ failed: false, byClient: false, wasClean: true });
+      if (!closedIntentionally) {
+        this.observeV2SocketEnded({ failed: false, byClient: false, wasClean: true,
+          code: event?.code, reason: event?.reason });
+      }
 
       log.debug('[Connection]: WebSocket connection closed');
       this.isClosed = true;
@@ -354,7 +375,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   public close = (options: { closedByNetwork?: boolean } = {}) => {
     const byNetwork = options.closedByNetwork === true;
-    if (!this.isClosed) this.observeV2SocketEnded({ failed: byNetwork, byClient: !byNetwork });
+    // A client close reports the client's own close code and reason (native #903
+    // TxSocket.destroy: 1000 client_disconnect). A NetInfo-forced teardown is a socket lost to
+    // the network: like native onFailure, it carries no close frame code or reason.
+    if (!this.isClosed) {
+      this.observeV2SocketEnded(byNetwork
+        ? { failed: true, byClient: false }
+        : { failed: false, byClient: true, code: V2_SOCKET_NORMAL_CLOSURE, reason: V2_SOCKET_CLIENT_CLOSE_REASON });
+    }
     this.isClosed = true;
     this.isSocketConnected = false;
     this.reconnectEnabled = false;
