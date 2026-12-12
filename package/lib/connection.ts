@@ -34,6 +34,8 @@ export interface V2SocketContext {
 }
 
 /** JS SessionTelemetry.socketEnded: the canonical error of a socket that never opened. */
+/** RFC 6455 7.1.5: the connection closed without a Close frame (JS CloseEvent.code of a failed connect). */
+const V2_SOCKET_ABNORMAL_CLOSURE = 1006;
 const V2_SOCKET_FAILED_ERROR = {
   name: 'SocketError',
   message: 'WebSocket closed before the connection was established',
@@ -128,6 +130,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       kind: 'socketFailed',
       attempt: Math.max(1, this.v2Socket.attempt ?? 1),
       will_retry: this.v2Socket.willRetry?.() === true,
+      // JS CloseEvent.code: a socket that never opened cannot have received a Close frame, so its
+      // close is RFC 6455 1006 (abnormal closure) — the code React Native's own WebSocket
+      // dispatches on websocketFailed (CLOSE_ABNORMAL) and native Android c069b635 reports.
+      close_code: V2_SOCKET_ABNORMAL_CLOSURE,
       error_name: V2_SOCKET_FAILED_ERROR.name,
       error_message: V2_SOCKET_FAILED_ERROR.message,
       error_code: V2_SOCKET_FAILED_ERROR.code,

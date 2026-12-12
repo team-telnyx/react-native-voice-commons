@@ -64,6 +64,7 @@ describe('gap #2: a socket that never opened is socket_failed, never socket_clos
       kind: 'socketFailed',
       attempt: 3,
       will_retry: true,
+      close_code: 1006,
       error_name: 'SocketError',
       error_message: 'WebSocket closed before the connection was established',
       error_code: '45001',
@@ -79,7 +80,7 @@ describe('gap #2: a socket that never opened is socket_failed, never socket_clos
     connection.close();
 
     expect(kinds(facts)).toEqual(['socketStarting', 'socketFailed']);
-    expect(facts[1]).toMatchObject({ attempt: 1, will_retry: false });
+    expect(facts[1]).toMatchObject({ attempt: 1, will_retry: false, close_code: 1006 });
     expect((facts[1] as any).online).toBeUndefined();
   });
 
