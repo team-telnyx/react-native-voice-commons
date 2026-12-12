@@ -732,3 +732,29 @@ test('peer state callbacks report transitions with previous ice and peer connect
     previous_peer_connection_state: 'connecting',
   });
 });
+
+test('remote_certificate_algorithm falls back to the remote SDP fingerprint once DTLS connected (native #903)', () => {
+  const { v2PeerState, v2RemoteFingerprintAlgorithm } = jest.requireActual(
+    '../lib/call-report-v2-media'
+  );
+  const sdp = 'v=0\r\na=group:BUNDLE 0\r\na=fingerprint:SHA-256 AB:CD:EF\r\na=setup:actpass\r\n';
+  expect(v2RemoteFingerprintAlgorithm(sdp)).toBe('sha-256');
+  expect(v2RemoteFingerprintAlgorithm(undefined)).toBeUndefined();
+  const pc = {
+    remoteDescription: { sdp },
+    iceConnectionState: 'connected',
+    connectionState: 'connected',
+  };
+  const rows = [{ type: 'certificate', id: 'L', fingerprintAlgorithm: 'sha-256' }];
+  const connected = v2PeerState(pc, { dtlsState: 'connected', localCertificateId: 'L' }, rows);
+  expect(connected.extra).toMatchObject({
+    local_certificate_algorithm: 'sha-256',
+    remote_certificate_algorithm: 'sha-256',
+  });
+  const connecting = v2PeerState(pc, { dtlsState: 'connecting' }, []);
+  expect(connecting.extra?.remote_certificate_algorithm).toBeUndefined();
+  const fromStats = v2PeerState(pc, { dtlsState: 'connected', remoteCertificateId: 'R' }, [
+    { type: 'certificate', id: 'R', fingerprintAlgorithm: 'sha-384' },
+  ]);
+  expect(fromStats.extra.remote_certificate_algorithm).toBe('sha-384');
+});
