@@ -12,6 +12,24 @@
  */
 
 /**
+ * The native close event's code and reason (WebSocket CloseEvent). React
+ * Native's Android WebSocket dispatches the peer's close frame code/reason on
+ * `websocketClosed` and 1006 plus the failure message on `websocketFailed`;
+ * an adapter without them leaves both undefined.
+ */
+export type SignalingSocketCloseEvent = { code?: number; reason?: string };
+
+/** Reads `code`/`reason` from a native close event without trusting its shape. */
+export const closeEventDetails = (event: unknown): SignalingSocketCloseEvent => {
+  if (!event || typeof event !== 'object') return {};
+  const { code, reason } = event as { code?: unknown; reason?: unknown };
+  return {
+    ...(typeof code === 'number' && Number.isInteger(code) && { code }),
+    ...(typeof reason === 'string' && { reason }),
+  };
+};
+
+/**
  * Minimal transport surface consumed by `Connection`. Kept identical to the
  * surface the previous transport exposed so the `Connection` semantics
  * (callback registration before connecting, one-shot `close()` teardown of
@@ -20,7 +38,7 @@
 export interface SignalingSocket {
   onOpen(callback: () => void): void;
   onError(callback: (error: string) => void): void;
-  onClose(callback: () => void): void;
+  onClose(callback: (event: SignalingSocketCloseEvent) => void): void;
   onMessage(callback: (message: string) => void): void;
   connect(): Promise<void>;
   send(message: string): void;
@@ -204,7 +222,7 @@ class DefaultValidatingSocket implements SignalingSocket {
 
   private openListeners: Array<() => void> = [];
   private errorListeners: Array<(error: string) => void> = [];
-  private closeListeners: Array<() => void> = [];
+  private closeListeners: Array<(event: SignalingSocketCloseEvent) => void> = [];
   private messageListeners: Array<(message: string) => void> = [];
 
   constructor(wsUrl: string) {
@@ -219,7 +237,7 @@ class DefaultValidatingSocket implements SignalingSocket {
     this.errorListeners.push(callback);
   }
 
-  public onClose(callback: () => void): void {
+  public onClose(callback: (event: SignalingSocketCloseEvent) => void): void {
     this.closeListeners.push(callback);
   }
 
@@ -284,12 +302,13 @@ class DefaultValidatingSocket implements SignalingSocket {
         settle(() => reject(new Error(error)));
       };
 
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (this.socket === socket) {
           this.socket = null;
           this.ready = false;
         }
-        this.closeListeners.forEach((listener) => listener());
+        const details = closeEventDetails(event);
+        this.closeListeners.forEach((listener) => listener(details));
         settle(() => reject(new Error('Connection closed')));
       };
     });

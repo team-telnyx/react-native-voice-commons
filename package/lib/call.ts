@@ -1,3 +1,9 @@
+import { v2LocalCandidateServer, v2ServerCandidateKey } from './call-report-v2-ice';
+import type { V2IceCandidateInput } from './call-report-v2';
+import { v2AddPairTotals, v2AudioDetails, v2AudioTransceiver, v2CodecDetails, v2Defined, v2PeerState, v2Read } from './call-report-v2-media';
+import { DEFAULT_PROD_ICE_SERVERS } from './ice-servers';
+import { v2EndReason, v2ObservationNow, V2MediaTracker } from './call-report-v2';
+import { V2TimingMarks, v2CallTimingsPayload, v2IceServerInfos, type V2JsonObject, type V2TimingMark } from './v2-host-events';
 import { EventEmitter } from 'eventemitter3';
 import log from 'loglevel';
 import uuid from 'uuid-random';
@@ -24,7 +30,7 @@ import {
 } from './messages/call';
 import { TelnyxRTCMethod } from './messages/methods';
 import { SignalingHealthMonitor } from './signaling-health-monitor';
-import type { CandidateEvidence } from './signaling-health-monitor';
+import type { CandidateEvidence, RecoveryWarning } from './signaling-health-monitor';
 import { createAttachMessage } from './messages/attach';
 import { Peer } from './peer';
 import type { TrickleIceCandidate } from './peer';
@@ -38,6 +44,7 @@ import { CallReportCollector } from './call-report-collector';
 import type { CallReportConfig, CallReportSummary } from './call-report-models';
 import { DEFAULT_CALL_REPORT_CONFIG } from './call-report-models';
 import { QualityMetricsCollector } from './quality-metrics-collector';
+import { QualityWarningMonitor, type TelnyxQualityWarning } from './quality-warning-monitor';
 import type { CallQualityMetrics } from './quality-metrics';
 import { CALL_REPORT_ID, VOICE_SDK_ID } from './global';
 import { DEFAULT_SDK_IDENTITY, type SDKIdentity } from './env';
@@ -46,6 +53,74 @@ type CallEvents = {
   'telnyx.call.state': (call: Call, state: CallState) => void;
   'telnyx.call.qualityMetrics': (metrics: CallQualityMetrics) => void;
 };
+
+/** Coded SDK error vocabulary mirrored from the JS/Flutter error registries. */
+export const V2_SDK_ERROR_CODES = {
+  SDP_CREATE_ANSWER_FAILED: '40002',
+  SDP_SET_REMOTE_DESCRIPTION_FAILED: '40004',
+  MEDIA_MICROPHONE_PERMISSION_DENIED: '42001',
+  MEDIA_DEVICE_NOT_FOUND: '42002',
+  MEDIA_GET_USER_MEDIA_FAILED: '42003',
+  ICE_RESTART_FAILED: '47001',
+  WEBSOCKET_ERROR: '45002',
+  RECONNECTION_EXHAUSTED: '45003',
+  NETWORK_OFFLINE: '48001',
+} as const;
+
+/**
+ * B2: the JS error-registry entries (constants-errors.ts) of the session errors a
+ * network loss raises. They are recorded on every call with an open V2 report so
+ * the call's errors[] carries them, like the native Android netloss contract.
+ */
+export const V2_SESSION_ERRORS = {
+  '45002': { name: 'WEBSOCKET_ERROR', message: 'Connection to server lost', fatal: false },
+  '45003': { name: 'RECONNECTION_EXHAUSTED', message: 'Unable to reconnect to server', fatal: true },
+  '48001': { name: 'NETWORK_OFFLINE', message: 'Device is offline', fatal: false },
+} as const;
+export type V2SessionErrorCode = keyof typeof V2_SESSION_ERRORS;
+
+/**
+ * getUserMedia rejections are not always `Error`s: react-native-webrtc rejects
+ * with its own MediaStreamError, a plain `{ name, message, constraintName }`
+ * class (W3C MediaStreamError shape). Read name/message from any such object.
+ */
+function mediaErrorFields(error: unknown): { name?: string; message?: string } {
+  if (typeof error !== 'object' || error === null) return {};
+  const { name, message } = error as { name?: unknown; message?: unknown };
+  return {
+    ...(typeof name === 'string' && name ? { name } : {}),
+    ...(typeof message === 'string' ? { message } : {}),
+  };
+}
+
+/**
+ * JS-parity getUserMedia classification (js-errors registry): the permission
+ * denial is 42001, a missing/overconstrained device is 42002, and every other
+ * getUserMedia failure keeps 42003.
+ */
+function classifyGetUserMediaError(error: unknown): { code: string; name: string } {
+  const errorName = mediaErrorFields(error).name;
+  if (errorName === 'NotAllowedError' || errorName === 'SecurityError' || errorName === 'PermissionDeniedError') {
+    return { code: V2_SDK_ERROR_CODES.MEDIA_MICROPHONE_PERMISSION_DENIED, name: 'MEDIA_MICROPHONE_PERMISSION_DENIED' };
+  }
+  if (errorName === 'NotFoundError' || errorName === 'DevicesNotFoundError' || errorName === 'OverconstrainedError') {
+    return { code: V2_SDK_ERROR_CODES.MEDIA_DEVICE_NOT_FOUND, name: 'MEDIA_DEVICE_NOT_FOUND' };
+  }
+  return { code: V2_SDK_ERROR_CODES.MEDIA_GET_USER_MEDIA_FAILED, name: 'MEDIA_GET_USER_MEDIA_FAILED' };
+}
+
+const GET_USER_MEDIA_ERROR_NAMES = new Set([
+  'NotAllowedError',
+  'NotFoundError',
+  'NotReadableError',
+  'OverconstrainedError',
+  'AbortError',
+  'SecurityError',
+  'DOMException',
+]);
+
+const isGetUserMediaError = (error: unknown): boolean =>
+  GET_USER_MEDIA_ERROR_NAMES.has(mediaErrorFields(error).name ?? '');
 
 /**
  * Possible states a call can be in.
@@ -71,6 +146,7 @@ type CallConstructorParams = {
   telnyxCallControlId?: string | null;
   callId: string | null;
   callState?: CallState;
+  isReattach?: boolean;
   debug?: boolean;
   /** Deliver call quality metrics while active (also enabled by `debug`). */
   enableQualityMetrics?: boolean;
@@ -123,6 +199,7 @@ export type CreateInboundCall = {
   callId: string;
   inviteCustomHeaders?: { name: string; value: string }[] | null;
   initialState?: CallState;
+  isReattach?: boolean;
   debug?: boolean;
   /** Deliver call quality metrics while active (also enabled by `debug`). */
   enableQualityMetrics?: boolean;
@@ -168,6 +245,7 @@ export class Call extends EventEmitter<CallEvents> {
     callId,
     inviteCustomHeaders = null,
     initialState = 'ringing',
+    isReattach = false,
     debug = false,
     enableQualityMetrics = false,
     callReportConfig,
@@ -186,6 +264,7 @@ export class Call extends EventEmitter<CallEvents> {
       telnyxCallControlId,
       callId,
       callState: initialState,
+      isReattach,
       debug,
       enableQualityMetrics,
       callReportConfig,
@@ -261,6 +340,7 @@ export class Call extends EventEmitter<CallEvents> {
     call.setupTrickleIceCallbacks();
     call.wireIceRecovery();
     call.peer.createPeerConnection();
+    call.noteV2PeerCreated();
     call.peer.setRemoteDescription({ type: 'offer', sdp: remoteSDP });
 
     // Initialize WebRTC reporter if debug mode is enabled
@@ -279,6 +359,37 @@ export class Call extends EventEmitter<CallEvents> {
   private sessionId: string;
   private reporter: WebRTCReporter | null = null;
   private debugEnabled: boolean = false;
+  private v2Handle?: Promise<import('./call-report-v2').V2CallHandle>;
+  private v2Chain: Promise<void> = Promise.resolve();
+  private v2Queued = 0;
+  private v2Timer?: ReturnType<typeof setInterval>;
+  private v2StatsInFlight?: Promise<void>;
+  private v2Finished = false;
+  private v2Answered = false;
+  private v2LocalEnd = false;
+  private v2Cause?: string;
+  private v2CauseCode?: number;
+  private v2SipCode?: number;
+  private v2SipReason?: string;
+  private v2LastState: import('./call-report-v2').V2CallState = 'new';
+  private v2StartedAt = 0;
+  private v2LastSampleAt = 0;
+  private readonly v2MediaTracker = new V2MediaTracker();
+  private v2SelectedPairId?: string;
+  private v2PairChanges = 0;
+  private v2IceStatsTimer?: ReturnType<typeof setTimeout>;
+  private readonly v2PendingLocalIce = new Map<Omit<V2IceCandidateInput, 'callHandle'>, {
+    key: NonNullable<ReturnType<typeof v2ServerCandidateKey>>;
+    timeout: ReturnType<typeof setTimeout>;
+  }>();
+  private v2RemoteCandidateLine?: string;
+  private readonly v2QualityMonitor: QualityWarningMonitor | null;
+  private v2QualitySampleCounter = 0;
+  private v2TerminalInitiator?: string;
+  private v2TerminalRecovering = false;
+  // Gap #3: a reattach leg reports `recovering` (not `requesting`) until it is active.
+  private v2Reattaching = false;
+  private v2TerminalFlush?: Promise<void>;
   private callReportCollector: CallReportCollector | null = null;
   private callReportConfig: CallReportConfig;
   private callReportPostingStarted = false;
@@ -310,6 +421,7 @@ export class Call extends EventEmitter<CallEvents> {
     telnyxSessionId,
     telnyxCallControlId = null,
     callState = 'new',
+    isReattach = false,
     debug = false,
     enableQualityMetrics = false,
     callReportConfig,
@@ -324,8 +436,60 @@ export class Call extends EventEmitter<CallEvents> {
     this.options = options;
     this.sessionId = sessionId;
     this.callId = callId ?? uuid();
+    this.v2QualityMonitor = connection.callReportV2
+      ? new QualityWarningMonitor(this.callId, (warning) => this.observeV2QualityWarning(warning))
+      : null;
+    if (connection.callReportV2) {
+      this.v2StartedAt = this.v2LastSampleAt = v2ObservationNow();
+      this.v2Handle = connection.callReportV2.beginCall(this.callId);
+      // Mark a rejected setup handled immediately, before a later lifecycle callback.
+      this.v2Handle.catch(() => log.warn('[CallReportV2] Call ownership rejected'));
+    }
     this.direction = direction;
     this.state = callState;
+    this.v2LastState = callState === 'connecting' ? 'requesting' : callState === 'dropped' ? 'recovering' : callState === 'ended' ? 'hangup' : callState;
+    this.v2Answered = callState === 'active';
+    const initialTimestamp = new Date().toISOString();
+    // Gap #3 (JS BaseCall: a call built with recoveredCallId starts in State.Recovering).
+    // JS never records `recovering` as last_state, so the reattach leg's stays `new`.
+    this.v2Reattaching = isReattach && callState !== 'active';
+    if (this.v2Reattaching) this.v2LastState = 'new';
+    const initialV2State = this.v2Reattaching ? 'recovering' : this.v2LastState;
+    const customIceServers = !!options.peerConnectionOptions?.iceServers?.length;
+    const iceServersCount = customIceServers ? options.peerConnectionOptions!.iceServers!.length : DEFAULT_PROD_ICE_SERVERS.length;
+    // JS _startedOptions: the remote party's number/name inbound, the app's caller id outbound.
+    const v2Text = (value: unknown) => (typeof value === 'string' && value.length > 0 ? value : undefined);
+    const callerNumber = v2Text(direction === 'inbound' ? options.remoteCallerIdNumber : options.callerIdNumber);
+    const callerName = v2Text(direction === 'inbound' ? options.remoteCallerIdName : options.callerIdName);
+    const destinationNumber = v2Text(options.destinationNumber);
+    const customHeaderNames = (options.customHeaders ?? []).map((header) => header?.name).filter((name): name is string => !!v2Text(name));
+    // Native #903 / JS: raw_call_options is the app's own call options (credential-free: names
+    // only for headers); extra carries the ICE servers the peer will use and reachability.
+    const rawCallOptions: V2JsonObject = {
+      ...(callerName !== undefined && { caller_name: callerName }),
+      ...(callerNumber !== undefined && { caller_number: callerNumber }),
+      ...(customHeaderNames.length > 0 && { custom_header_names: customHeaderNames }),
+      ...(destinationNumber !== undefined && { destination_number: destinationNumber }),
+    };
+    const online = connection.v2Online?.();
+    const startedExtra: V2JsonObject = {
+      ice_servers: v2IceServerInfos(customIceServers ? options.peerConnectionOptions!.iceServers! : DEFAULT_PROD_ICE_SERVERS),
+      ...(online !== undefined && { online }),
+    };
+    this.queueV2(async (owner, callHandle) => owner.submit([
+      { kind: 'callStarted', callHandle, direction,
+        ...(Object.keys(rawCallOptions).length > 0 && { payload_fields: { raw_call_options: rawCallOptions } }),
+        payload_extra: startedExtra, trickleIce: options.peerConnectionOptions?.useTrickleIce === true,
+        forceRelay: options.peerConnectionOptions?.iceTransportPolicy === 'relay', isReattach,
+        audioEnabled: options.audio !== false, videoEnabled: false, iceServersCount, customIceServers,
+        ...(callerNumber !== undefined && { callerNumber }), ...(callerName !== undefined && { callerName }),
+        ...(destinationNumber !== undefined && { destinationNumber }), customHeaderNames,
+        timestamp: initialTimestamp },
+      // JS BaseCall: an inbound leg is created `new`, then the INVITE makes it `ringing`.
+      ...(direction === 'inbound' && initialV2State === 'ringing'
+        ? [{ kind: 'callState' as const, callHandle, state: 'new' as const, timestamp: initialTimestamp }] : []),
+      { kind: 'callState', callHandle, state: initialV2State, timestamp: initialTimestamp },
+    ]));
     this.telnyxLegId = telnyxLegId;
     this.telnyxSessionId = telnyxSessionId;
     this.telnyxCallControlId = telnyxCallControlId;
@@ -371,6 +535,7 @@ export class Call extends EventEmitter<CallEvents> {
         try {
           return await this.peer.restartIce();
         } catch (error) {
+          this.observeV2CodedError(V2_SDK_ERROR_CODES.ICE_RESTART_FAILED, 'ICE_RESTART_FAILED', error);
           this.recordRecoveryEvent('error', 'ICE restart offer creation failed', {
             error: this.describeRecoveryError(error),
           });
@@ -386,6 +551,7 @@ export class Call extends EventEmitter<CallEvents> {
         try {
           await this.peer.setRemoteDescriptionStrict({ type: 'answer', sdp: answerSdp });
         } catch (error) {
+          this.observeV2CodedError(V2_SDK_ERROR_CODES.SDP_SET_REMOTE_DESCRIPTION_FAILED, 'SDP_SET_REMOTE_DESCRIPTION_FAILED', error);
           this.recordRecoveryEvent('error', 'ICE restart remote SDP apply failed', {
             error: this.describeRecoveryError(error),
           });
@@ -415,6 +581,7 @@ export class Call extends EventEmitter<CallEvents> {
       onRecoveryFailed: () => {
         this.recordRecoveryEvent('warn', 'Recovery failed after one reattach attempt');
       },
+      onWarning: (warning) => this.observeV2RecoveryWarning(warning),
     });
 
     this.connection.addListener('telnyx.socket.message', this.onSocketMessage);
@@ -595,6 +762,7 @@ export class Call extends EventEmitter<CallEvents> {
       return this.answerPromise;
     }
 
+    this.markV2Timing('answer-called');
     this.answerPromise = this.performAnswer(customHeaders).finally(() => {
       this.answerPromise = null;
     });
@@ -610,9 +778,22 @@ export class Call extends EventEmitter<CallEvents> {
     log.debug('[Call] Setting state to connecting before answering');
     this.setState('connecting');
 
-    await this.peer
-      .attachLocalStream({ audio: true, video: false })
-      .then((peer) => peer.createAnswer());
+    let attachedPeer;
+    try {
+      attachedPeer = await this.peer.attachLocalStream({ audio: true, video: false });
+    } catch (error) {
+      if (isGetUserMediaError(error)) {
+        this.observeV2MediaFailure(error);
+      }
+      throw error;
+    }
+    this.observeV2MediaGranted();
+    try {
+      await attachedPeer.createAnswer();
+    } catch (error) {
+      this.observeV2CodedError(V2_SDK_ERROR_CODES.SDP_CREATE_ANSWER_FAILED, 'SDP_CREATE_ANSWER_FAILED', error);
+      throw error;
+    }
 
     if (!this.isTrickleIceEnabled()) {
       await this.peer.waitForIceGatheringComplete();
@@ -625,6 +806,7 @@ export class Call extends EventEmitter<CallEvents> {
         }
       : {};
 
+    this.markV2Timing('send-sdp');
     await this.connection.sendAndWait(
       createAnswerMessage({
         callId: this.callId,
@@ -663,10 +845,23 @@ export class Call extends EventEmitter<CallEvents> {
 
     try {
       log.debug('[Call] Attaching local stream and creating answer for reattachment');
-      await this.peer.attachLocalStream({ audio: true, video: false }).then((peer) => {
-        log.debug('[Call] Local stream attached, creating answer');
-        return peer.createAnswer();
-      });
+      let attachedPeer;
+      try {
+        attachedPeer = await this.peer.attachLocalStream({ audio: true, video: false });
+      } catch (error) {
+        if (isGetUserMediaError(error)) {
+          this.observeV2MediaFailure(error);
+        }
+        throw error;
+      }
+      this.observeV2MediaGranted();
+      try {
+        await attachedPeer.createAnswer();
+      } catch (error) {
+        this.observeV2CodedError(V2_SDK_ERROR_CODES.SDP_CREATE_ANSWER_FAILED, 'SDP_CREATE_ANSWER_FAILED', error);
+        throw error;
+      }
+      log.debug('[Call] Local stream attached, creating answer');
 
       if (!this.isTrickleIceEnabled()) {
         log.debug('[Call] Answer created, waiting for ICE gathering');
@@ -728,6 +923,7 @@ export class Call extends EventEmitter<CallEvents> {
    * @param customHeaders Optional custom headers to include with the hangup request
    */
   public hangup = (customHeaders?: { name: string; value: string }[]) => {
+    this.v2LocalEnd = true;
     // State-dependent default cause code (backport of JS SDK PR #528).
     // USER_BUSY/17 for pre-answer (declined) calls — matches JS SDK PR #528
     // to prevent the platform from retrying the INVITE.
@@ -735,6 +931,8 @@ export class Call extends EventEmitter<CallEvents> {
       this.state === 'new' || this.state === 'ringing' || this.state === 'connecting';
     const defaultCause = isPreAnswer ? 'USER_BUSY' : 'NORMAL_CLEARING';
     const defaultCauseCode = isPreAnswer ? 17 : 16;
+    this.v2Cause = defaultCause;
+    this.v2CauseCode = defaultCauseCode;
 
     // Log local hangup to call report
     this.callReportCollector?.log('info', 'Call ended', {
@@ -1028,7 +1226,20 @@ export class Call extends EventEmitter<CallEvents> {
     };
   }
   public invite = async () => {
-    this.peer = await Peer.createOffer(this.options);
+    let reportedPeer: Peer | undefined;
+    try {
+      this.peer = await Peer.createOffer(this.options, this.v2Handle ? (peer) => {
+        this.peer = reportedPeer = peer;
+        this.noteV2PeerCreated();
+      } : undefined);
+    } catch (error) {
+      if (isGetUserMediaError(error)) {
+        this.observeV2MediaFailure(error);
+      }
+      throw error;
+    }
+    if (this.peer !== reportedPeer) this.noteV2PeerCreated();
+    this.observeV2MediaGranted();
     this.setupTrickleIceCallbacks();
     this.wireIceRecovery();
 
@@ -1040,7 +1251,12 @@ export class Call extends EventEmitter<CallEvents> {
     // Store the custom headers we're sending with the invite
     this.inviteCustomHeaders = this.options.customHeaders || null;
 
+    // JS E1 parity: the outbound path is new -> requesting -> trying -> hangup ->
+    // destroy. `requesting` is emitted when the invite is about to be sent and
+    // `trying` on the CALL CREATED reply; the public call state stays untouched.
+    this.observeV2State('requesting');
     try {
+      this.markV2Timing('send-sdp');
       const msg = await this.connection.sendAndWait(
         createInviteMessage({
           attach: false,
@@ -1055,6 +1271,7 @@ export class Call extends EventEmitter<CallEvents> {
         throw new Error(`[Call] Invalid invite ACK message received: ${JSON.stringify(msg)}`);
       }
       this.callId = msg.result.callID;
+      this.observeV2State('trying');
 
       if (this.isTrickleIceEnabled()) {
         this.peer.flushPendingLocalCandidates();
@@ -1063,6 +1280,19 @@ export class Call extends EventEmitter<CallEvents> {
       this.peer.clearPendingLocalCandidates();
       throw error;
     }
+  };
+
+  /**
+   * Emits one V2 `call_state` without changing the public call state. Used for
+   * the JS-parity dialing states (`requesting`, `trying`) that the RN public
+   * state machine has no member for.
+   */
+  private observeV2State = (state: import('./call-report-v2').V2CallState) => {
+    const observedAt = new Date().toISOString();
+    // JS: last_state never records hangup/destroy/purge/recovering.
+    if (!['hangup', 'destroy', 'purge', 'recovering'].includes(state)) this.v2LastState = state;
+    const context = this.v2ContextFacts();
+    this.queueV2(async (owner, callHandle) => owner.submit([...context(callHandle), { kind: 'callState', callHandle, state, timestamp: observedAt }]));
   };
 
   private isTrickleIceEnabled = () => Boolean(this.options.peerConnectionOptions?.useTrickleIce);
@@ -1135,6 +1365,25 @@ export class Call extends EventEmitter<CallEvents> {
   };
 
   private setState = (state: CallState) => {
+    const observedAt = new Date().toISOString();
+    // JS: answering an inbound leg is `answering`; an outbound leg's setup is `requesting`.
+    const mapped: import('./call-report-v2').V2CallState = state === 'connecting'
+      ? (this.direction === 'inbound' ? 'answering' : 'requesting')
+      : state === 'dropped' ? 'recovering' : state === 'ended' ? 'hangup' : state;
+    // Gap #3 (JS parity): JS keeps a leg `active` while offline and moves it to `recovering`
+    // only when the reattach replaces it (endV2ForAttachRecovery) or recovery gives up, so
+    // `dropped` emits no V2 state. A reattach leg stays `recovering` (no `requesting`) until
+    // active. A recovery give-up (JS hangup({isRecovering})) ends from `recovering` with no
+    // Hangup call_state.
+    const v2Silent = state === 'dropped' || (state === 'connecting' && this.v2Reattaching)
+      || (state === 'ended' && this.v2TerminalRecovering);
+    if (state === 'active') this.v2Reattaching = false;
+    if (state !== 'ended' && !v2Silent) this.v2LastState = mapped;
+    if (state === 'active') { this.v2Answered = true; this.startV2Stats(); this.markV2Timing('call-active'); this.maybeSendV2Timings(); }
+    if (!v2Silent) {
+      const context = this.v2ContextFacts();
+      this.queueV2(async (owner, callHandle) => owner.submit([...context(callHandle), { kind: 'callState', callHandle, state: mapped, timestamp: observedAt }]));
+    }
     const prevState = this.state;
     this.state = state;
 
@@ -1192,6 +1441,51 @@ export class Call extends EventEmitter<CallEvents> {
   };
 
   /**
+   * @internal
+   * Ends a call whose reconnection has given up (the client reconnection
+   * timeout, or the reattach fallback exhausting). JS/Android parity: the
+   * recovering state is not terminal on its own, and the give-up terminal is
+   * `network_lost` with Q.850 102 (RECOVERY_ON_TIMER_EXPIRE) and
+   * `sdk:reconnection-timeout`. No BYE is sent — the session is already lost.
+   */
+  public endForReconnectionTimeout = (): void => {
+    if (this.state === 'ended') {
+      return;
+    }
+    log.debug(`[Call] Ending call ${this.callId}: reconnection gave up`);
+    // B2: the give-up is the JS RECONNECTION_EXHAUSTED (45003, fatal), recorded on
+    // the call before its terminal so the call's errors[] carries it.
+    this.observeV2SessionError(V2_SDK_ERROR_CODES.RECONNECTION_EXHAUSTED);
+    this.v2Cause = 'RECOVERY_ON_TIMER_EXPIRE';
+    this.v2CauseCode = 102;
+    this.v2TerminalInitiator = 'sdk:reconnection-timeout';
+    this.v2TerminalRecovering = true;
+    // Gap #3: the drop itself left the report `active`; the give-up ends it from `recovering`.
+    if (!this.v2Finished) this.observeV2State('recovering');
+    this.stopDebugStats();
+    this.stopQualityMetrics();
+    this.closePeerAfterCallReport('done');
+    this.setState('ended');
+  };
+
+  /**
+   * @internal
+   * Gap #3: the backend attach replaced this leg. JS (VertoHandler attach recovery:
+   * `matchedCall.hangup({isRecovering: true, initiator: 'sdk:attach-recovery'})`) moves the
+   * old leg `active -> recovering` and ends it network_lost with no BYE and no
+   * hangup/destroy. Only the V2 report ends here: the public state, the peer and the v1
+   * report are untouched. Resolves once the terminal batch reached the owner, so the
+   * replacement leg's beginCall (which retires same-id handles) is ordered after it.
+   */
+  public endV2ForAttachRecovery = (): Promise<void> => {
+    if (!this.v2Handle || this.v2Finished) return this.v2TerminalFlush ?? Promise.resolve();
+    this.v2TerminalInitiator = 'sdk:attach-recovery';
+    this.v2TerminalRecovering = true;
+    this.observeV2State('recovering');
+    return this.finishV2Report(this.peer);
+  };
+
+  /**
    * Set the call to active state (used when answer event is received)
    */
   public setActive = () => {
@@ -1230,6 +1524,7 @@ export class Call extends EventEmitter<CallEvents> {
       // The collector is bound to this peer connection; a replacement peer
       // (e.g. after a reattach) gets its own collector when it becomes active.
       this.stopQualityMetrics();
+      clearInterval(this.v2Timer); this.v2Timer = undefined;
       this.peer.close();
       this.peer = null;
       log.debug('[Call] Peer connection disposed successfully');
@@ -1251,6 +1546,7 @@ export class Call extends EventEmitter<CallEvents> {
       return;
     }
     this.peer.onIceStateChange = (state: string) => {
+      this.v2QualityMonitor?.onIceConnectionStateChanged(state);
       if (state === 'failed') {
         this.signalingHealthMonitor?.notifyIceFailure('failed');
       } else if (state === 'disconnected') {
@@ -1262,7 +1558,12 @@ export class Call extends EventEmitter<CallEvents> {
       // disposePeer paths, so it is not re-triggered here.
     };
     this.peer.onPeerConnectionStateChange = (state: string) => {
+      this.v2QualityMonitor?.onPeerConnectionStateChanged(state);
       this.signalingHealthMonitor?.notifyPeerConnectionStateChange(state);
+      // The peer connection is connected only once DTLS is (JS dtls-connected mark).
+      // Native #903: call_timings go out from the stats sample that sees DTLS connected, so
+      // that sample's first packet sent/received and ICE state are part of them.
+      if (state === 'connected') { this.v2DtlsConnected = true; this.sendV2TimingsAfterSample(); }
     };
   };
 
@@ -1316,6 +1617,7 @@ export class Call extends EventEmitter<CallEvents> {
     try {
       result = await this.connection.sendAndWait(request);
     } catch (error) {
+      this.observeV2CodedError(V2_SDK_ERROR_CODES.ICE_RESTART_FAILED, 'ICE_RESTART_FAILED', error);
       this.recordRecoveryEvent('error', 'ICE restart Modify request failed', {
         error: this.describeRecoveryError(error),
       });
@@ -1519,13 +1821,22 @@ export class Call extends EventEmitter<CallEvents> {
 
   private handleRingingEvent = (msg: RingingEvent) => {
     log.debug('[Call] Ringing event received', msg);
-    this.setState('ringing');
+    this.markV2Timing('ringing');
+    // The ids first, so the `ringing` call_state (and its listeners) already see them (JS _telnyxIds).
     this.telnyxLegId = msg.params.telnyx_leg_id;
     this.telnyxSessionId = msg.params.telnyx_session_id;
+    this.setState('ringing');
   };
 
   private handleHangupEvent = (msg: ByeEvent) => {
     log.debug('[Call] Hangup event received', msg);
+
+    const params = (msg.params ?? {}) as Partial<ByeEvent['params']>;
+    this.v2Cause = this.v2OptionalCause(params.cause);
+    this.v2CauseCode = this.v2OptionalCode(params.causeCode);
+    this.v2SipCode = this.v2OptionalCode(params.sipCode);
+    this.v2SipReason = this.v2OptionalCause(params.sipReason);
+    this.v2SipCallId = this.v2OptionalCause((params as { sip_call_id?: unknown }).sip_call_id) ?? undefined;
 
     // Log call end details to report collector
     this.callReportCollector?.log('info', 'Call ended', {
@@ -1569,19 +1880,691 @@ export class Call extends EventEmitter<CallEvents> {
     };
   }
 
-  private closePeerAfterCallReport(finalState: 'done' | 'dropped'): void {
-    if (!this.callReportCollector) {
-      this.peer?.close();
+  /**
+   * KMP 0.2.12 C1/C2 context for the next call_state / call_ended, read NOW (JS readPeerStates at
+   * setState time, _telnyxIds): the peer's four states and the provider ids when they changed.
+   * Absent states stay absent; ids are sent only once per value (they are sticky in the bridge).
+   */
+  private v2ContextFacts(): (handle: import('./call-report-v2').V2CallHandle) => import('./call-report-v2').V2Fact[] {
+    type V2PeerStateView = { signalingState?: unknown; iceConnectionState?: unknown; iceGatheringState?: unknown; connectionState?: unknown };
+    const pc = ((): V2PeerStateView | null => {
+      try { return (this.peer?.getPeerConnection?.() as V2PeerStateView | undefined) ?? null; } catch { return null; }
+    })();
+    const text = (value: unknown) => (typeof value === 'string' && value.length > 0 ? value : undefined);
+    const states = pc ? {
+      ...(text(pc.signalingState) && { signaling_state: text(pc.signalingState) }),
+      ...(text(pc.iceConnectionState) && { ice_connection_state: text(pc.iceConnectionState) }),
+      ...(text(pc.iceGatheringState) && { ice_gathering_state: text(pc.iceGatheringState) }),
+      ...(text(pc.connectionState) && { connection_state: text(pc.connectionState) }),
+    } : {};
+    const ids = {
+      ...(text(this.telnyxLegId) && { telnyx_leg_id: text(this.telnyxLegId) }),
+      ...(text(this.telnyxSessionId) && { telnyx_session_id: text(this.telnyxSessionId) }),
+      ...(text(this.v2SipCallId) && { sip_call_id: text(this.v2SipCallId) }),
+    };
+    const idsKey = JSON.stringify(ids);
+    const sendIds = Object.keys(ids).length > 0 && idsKey !== this.v2SentIdsKey;
+    if (sendIds) this.v2SentIdsKey = idsKey;
+    return (call_handle) => [
+      ...(sendIds ? [{ kind: 'callIdentifiers' as const, call_handle, ...ids }] : []),
+      ...(Object.keys(states).length > 0 ? [{ kind: 'peerStates' as const, call_handle, ...states }] : []),
+    ];
+  }
+  private v2SentIdsKey = '';
+  private v2StatsFailures = 0;
+  private v2FinalStatsUsed = false;
+  private v2SipCallId: string | undefined;
+  private queueV2(operation: (owner: import('./call-report-v2').CallReportV2Client, handle: import('./call-report-v2').V2CallHandle) => Promise<void>, terminal = false): void {
+    const owner = this.connection.callReportV2, handle = this.v2Handle;
+    if (!owner || !handle) return;
+    if (!terminal && this.v2Queued >= 64) { log.warn('[CallReportV2] Call ingress dropped'); return; }
+    this.v2Queued++;
+    this.v2Chain = this.v2Chain.then(async () => operation(owner, await handle))
+      .catch(() => { log.warn('[CallReportV2] Native fact rejected'); if (terminal) void owner.shutdown?.().catch(() => {}); })
+      .finally(() => { this.v2Queued--; });
+  }
+  /**
+   * JS call_timings (CallTelemetry._marks/_sendTimings): the call's own marks; the peer keeps
+   * the WebRTC ones (Peer.v2Marks) and both merge when the one call_timings goes out, as soon
+   * as the call is active and DTLS connected (complete), else at the end (complete: false).
+   */
+  private readonly v2TimingMarks = new V2TimingMarks();
+  private v2TimingsSent = false;
+  private v2DtlsConnected = false;
+  /** JS `_firstPacketPerf` / `_firstPacketSentPerf`: the first stats sample with packets. */
+  private v2FirstPacketReceivedAt: number | null = null;
+  private v2FirstPacketSentAt: number | null = null;
+  public markV2Timing(suffix: V2TimingMark): void {
+    if (this.connection.callReportV2) this.v2TimingMarks.mark(suffix);
+  }
+  private maybeSendV2Timings(): void {
+    if (this.v2TimingsSent || this.v2Finished) return;
+    if (!this.v2DtlsConnected || this.v2TimingMarks.marks['call-active'] === undefined) return;
+    const payload = this.takeV2Timings(true, this.peer);
+    if (!payload) return;
+    const timestamp = new Date().toISOString();
+    this.queueV2(async (owner, callHandle) => owner.reportHostEvent('call_timings', payload, callHandle, timestamp));
+  }
+  private sendV2TimingsAfterSample(): void {
+    const peer = this.peer;
+    if (!peer || this.v2TimingsSent || this.v2Finished) { this.maybeSendV2Timings(); return; }
+    void this.sampleV2(peer, true).finally(() => this.maybeSendV2Timings());
+  }
+  /** JS `_tick`: the first sample with received/sent packets dates the first packet marks. */
+  private noteV2FirstPackets(numbers: Record<string, number>, at: number): void {
+    if ((numbers['in.packetsReceived'] ?? 0) > 0) this.v2FirstPacketReceivedAt ??= at;
+    if ((numbers['out.packetsSent'] ?? 0) > 0) this.v2FirstPacketSentAt ??= at;
+  }
+  /** The one call_timings payload (null once taken): the call's marks merged with the peer's. */
+  private takeV2Timings(complete: boolean, peer: Peer | null): import('./v2-host-events').V2JsonObject | null {
+    if (this.v2TimingsSent || !this.connection.callReportV2) return null;
+    this.v2TimingsSent = true;
+    const marks = new V2TimingMarks();
+    marks.merge(this.v2TimingMarks);
+    marks.merge(peer?.v2Marks);
+    return v2CallTimingsPayload(this.v2StartedAt, marks, complete, this.v2FirstPacketReceivedAt, this.v2FirstPacketSentAt);
+  }
+  private noteV2PeerCreated(): void {
+    this.v2LastSampleAt = v2ObservationNow();
+    this.v2MediaTracker.reset();
+    this.v2SelectedPairId = undefined;
+    this.v2RemoteCandidateLine = undefined;
+    this.flushV2LocalIce();
+    const peer = this.peer;
+    if (peer && this.v2Handle) {
+      peer.onV2LocalCandidate = (candidate) => {
+        if (this.peer === peer) this.reportV2LocalIceCandidate(candidate, peer);
+      };
+      peer.onV2PeerStateChange = () => {
+        if (this.peer === peer) this.reportV2PeerStateTransition(peer);
+      };
+    }
+    const timestamp = new Date().toISOString();
+    this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'peerCreated', callHandle, timestamp }]));
+  }
+  /**
+   * Native #903 reports call_peer_state_changed from the peer's state callbacks, so a transition
+   * (checking -> connected, connected -> disconnected ...) carries previous_ice_state /
+   * previous_peer_connection_state. The 1 s stats sample only sees the settled state, so each
+   * ICE / peer connection state event also feeds the peer-state group: the live RTCPeerConnection
+   * states over the last stats-derived content (DTLS details stay those last read from stats).
+   */
+  private reportV2PeerStateTransition(peer: Peer): void {
+    if (!this.v2Handle || this.v2Finished) return;
+    const pc = v2Read(() => peer.getPeerConnection());
+    if (!pc) return;
+    const live = v2PeerState(pc, undefined, []);
+    if (!live) return;
+    const last = this.v2MediaTracker.last('peer_state');
+    const { extra: liveExtra, ...liveStates } = live as Record<string, unknown>;
+    const lastExtra = last?.extra as Record<string, unknown> | undefined;
+    const mergedExtra = { ...lastExtra, ...(liveExtra as Record<string, unknown> | undefined) };
+    const peerState = {
+      ...last,
+      ...liveStates,
+      ...(Object.keys(mergedExtra).length ? { extra: mergedExtra } : {}),
+    };
+    const snapshots = this.v2MediaTracker.next({
+      sending: this.v2SendingState(this.v2LocalAudioTrack()),
+      configuration: peer.v2MediaConfiguration,
+      peerState,
+    });
+    for (const payload of snapshots) {
+      this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
+    }
+  }
+  private startV2Stats(): void {
+    if (!this.v2Handle || this.v2Timer || this.v2Finished) return;
+    this.v2LastSampleAt = v2ObservationNow();
+    this.emitV2InitialMediaSnapshot();
+    this.v2Timer = setInterval(() => { if (this.peer && !this.v2Finished) void this.sampleV2(this.peer); }, 1000);
+  }
+  private emitV2InitialMediaSnapshot(): void {
+    // Rule 2: the call's first media snapshot must carry `sending` when it is
+    // measurable, so the initial record is emitted when the sampling loop arms.
+    for (const payload of this.v2MediaTracker.next({
+      sending: this.v2SendingState(this.v2LocalAudioTrack()), configuration: this.peer?.v2MediaConfiguration,
+    })) {
+      this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
+    }
+  }
+  private sampleV2(peer: Peer, fresh = false): Promise<void> {
+    if (this.v2StatsInFlight) return fresh ? this.v2StatsInFlight.then(() => this.sampleV2(peer)) : this.v2StatsInFlight;
+    const pendingIce = [...this.v2PendingLocalIce.keys()];
+    let pc: ReturnType<Peer['getPeerConnection']>;
+    let stats: Promise<any>;
+    try {
+      pc = peer.getPeerConnection();
+      if (!pc) return Promise.resolve();
+      stats = Promise.resolve(pc.getStats());
+    } catch {
+      log.warn('[CallReportV2] Native stats unavailable');
+      return Promise.resolve();
+    }
+    let timeout: ReturnType<typeof setTimeout>;
+    const sample = Promise.race([stats, new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('V2 stats timeout')), 500);
+    })    ]).then((report: any) => {
+      if (peer !== this.peer) return; // Late replaced-peer callbacks cannot contaminate the current baseline.
+      const rows: any[] = []; report.forEach((row: any) => rows.push(row));
+      if (fresh) this.v2FinalStatsUsed = rows.length > 0;
+      this.flushV2LocalIce(rows, pendingIce);
+      const audio = (type: string) => rows.find((row) => row.type === type && (row.kind ?? row.mediaType) === 'audio');
+      const inRow = audio('inbound-rtp');
+      const outRow = audio('outbound-rtp');
+      const transport = rows.find((row) => row.type === 'transport' && row.selectedCandidatePairId) ??
+        rows.find((row) => row.type === 'transport');
+      const pairId = transport?.selectedCandidatePairId;
+      const pair = this.v2StatsReportFor(rows, pairId);
+      if (typeof pairId === 'string' && pairId.length > 0 && pairId !== this.v2SelectedPairId) {
+        this.v2SelectedPairId = pairId;
+        this.v2PairChanges++;
+      }
+      const numbers: Record<string, number> = {};
+      for (const [prefix, row] of [['in', inRow], ['out', outRow],
+        ['rin', audio('remote-inbound-rtp')], ['rout', audio('remote-outbound-rtp')],
+        ['src', audio('media-source')], ['play', rows.find((row) => row.type === 'media-playout')],
+        ['pair', pair], ['tr', transport]] as const) {
+        if (row) for (const [key, value] of Object.entries(row)) if (typeof value === 'number' && Number.isFinite(value)) numbers[prefix + '.' + key] = value;
+      }
+      v2AddPairTotals(numbers, rows);
+      const now = v2ObservationNow(), intervalMs = Math.max(1, now - this.v2LastSampleAt);
+      this.noteV2FirstPackets(numbers, now);
+      // The ICE transport state in the stats is an observation of ICE connected too (the
+      // react-native-webrtc legacy iceconnectionstatechange can trail the DTLS one).
+      if (transport?.iceState === 'connected' || transport?.iceState === 'completed' ||
+        (pair?.state === 'succeeded' && pair?.nominated === true)) peer.v2Marks.mark('ice-connected');
+      this.v2LastSampleAt = now;
+      const timestamp = new Date().toISOString();
+      // Media-snapshot groups follow the protobuf rule 2 via the pure tracker:
+      // the codec and candidate objects are decoded from the same stats rows.
+      const localCandidateRow = this.v2StatsReportFor(rows, pair?.localCandidateId);
+      const remoteCandidateRow = this.v2StatsReportFor(rows, pair?.remoteCandidateId);
+      const localCandidate = this.v2CandidateObjectFor(localCandidateRow, true);
+      const remoteCandidate = this.v2CandidateObjectFor(remoteCandidateRow);
+      const codecIn = this.v2CodecObjectFor(inRow?.codecId, rows);
+      const codecOut = this.v2CodecObjectFor(outRow?.codecId, rows);
+      const transceiver = v2AudioTransceiver(pc);
+      const inputTrack = v2Read(() => transceiver?.sender?.track) ?? this.v2LocalAudioTrack();
+      const codecDetails = v2CodecDetails(transceiver, inRow, outRow);
+      const snapshots = this.v2MediaTracker.next({
+        sending: this.v2SendingState(inputTrack),
+        audioDetails: v2AudioDetails(transceiver, inputTrack),
+        peerState: v2PeerState(pc, transport, rows),
+        configuration: peer.v2MediaConfiguration,
+        codec: codecIn || codecOut || codecDetails.target_bitrate_bps != null
+          ? { ...v2Defined({ codec_in: codecIn, codec_out: codecOut }), ...codecDetails }
+          : undefined,
+        candidatePair: localCandidate && remoteCandidate
+          ? {
+              local_candidate: localCandidate, remote_candidate: remoteCandidate,
+              pair_changes: this.v2PairChanges,
+              ...this.v2PairDetails(pair),
+            }
+          : undefined,
+      });
+      const sinceGatheringStartedMs = peer.sinceIceGatheringStartedMs ?? undefined;
+      const iceGatheringState = peer.iceGatheringStateName ?? undefined;
+      this.reportV2RemoteIceCandidate(this.v2CandidateSdpLine(remoteCandidateRow), sinceGatheringStartedMs, iceGatheringState);
+      this.feedV2QualityMonitor(inRow, outRow, pair);
+      this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'stats', callHandle, numbers, intervalMs, candidatePairId: pair?.id, timestamp }]));
+      for (const payload of snapshots) {
+        this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
+      }
+    }).catch(() => {
+      // JS _statsFailures: a failed or timed-out getStats() loses this interval only.
+      this.v2StatsFailures++;
+      log.warn('[CallReportV2] Native stats unavailable');
+    }).finally(() => { clearTimeout(timeout!); this.v2StatsInFlight = undefined; });
+    this.v2StatsInFlight = sample;
+    return sample;
+  }
+  private v2OptionalCause(value: unknown): string | undefined {
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+  }
+
+  private v2OptionalCode(value: unknown): number | undefined {
+    const code = Number(value);
+    // Same normalization as the JS SDK telemetry: zero and non-numbers are absent.
+    return Number.isFinite(code) && code > 0 ? code : undefined;
+  }
+
+  private reportV2LocalIceCandidate(candidate: TrickleIceCandidate, peer: Peer): void {
+    if (this.v2Finished) return;
+    const line = candidate?.candidate;
+    if (typeof line !== 'string' || line.length === 0) return;
+    const input: Omit<V2IceCandidateInput, 'callHandle'> = {
+      candidateLine: line,
+      side: 'local',
+      signaled: true,
+      timestamp: new Date().toISOString(),
+      sinceGatheringStartedMs: peer.sinceIceGatheringStartedMs ?? undefined,
+      sdpMid: candidate.sdpMid || undefined,
+      sdpMLineIndex: candidate.sdpMLineIndex != null && candidate.sdpMLineIndex >= 0
+        ? candidate.sdpMLineIndex : undefined,
+      iceGatheringState: peer.iceGatheringStateName || undefined,
+    };
+    const key = v2ServerCandidateKey(line);
+    if (!key) {
+      this.queueV2(async (owner, callHandle) => owner.reportIceCandidate({ ...input, callHandle }));
       return;
     }
 
-    this.stopAndPostCallReport(finalState)
-      .catch((err) => {
-        log.error('[Call] Failed to stop and post call report:', err);
-      })
-      .finally(() => {
-        this.peer?.close();
-      });
+    const timeout = setTimeout(() => this.flushV2LocalIce([], [input]), 1500);
+    this.v2PendingLocalIce.set(input, { key, timeout });
+    if (!this.v2Timer && !this.v2IceStatsTimer) {
+      // Gathering can finish before the call answers and arms regular media sampling.
+      this.v2IceStatsTimer = setTimeout(() => {
+        this.v2IceStatsTimer = undefined;
+        if (this.peer === peer && !this.v2Finished) void this.sampleV2LocalIce(peer);
+      }, 750);
+    }
+  }
+
+  private async sampleV2LocalIce(peer: Peer): Promise<void> {
+    const pending = [...this.v2PendingLocalIce.keys()];
+    try {
+      const report = await peer.getPeerConnection()?.getStats();
+      if (!report || this.peer !== peer || this.v2Finished) return;
+      const rows: any[] = [];
+      report.forEach((row: any) => rows.push(row));
+      this.flushV2LocalIce(rows, pending);
+    } catch {
+      // The per-candidate timeout reports the original observation if stats fail.
+    }
+  }
+
+  private flushV2LocalIce(rows: any[] = [], inputs = [...this.v2PendingLocalIce.keys()]): void {
+    for (const input of inputs) {
+      const pending = this.v2PendingLocalIce.get(input);
+      if (!pending) continue;
+      clearTimeout(pending.timeout);
+      this.v2PendingLocalIce.delete(input);
+      const server = v2LocalCandidateServer(pending.key, rows);
+      this.queueV2(async (owner, callHandle) => owner.reportIceCandidate({ ...input, ...server, callHandle }));
+    }
+    if (!this.v2PendingLocalIce.size) {
+      clearTimeout(this.v2IceStatsTimer);
+      this.v2IceStatsTimer = undefined;
+    }
+  }
+
+  private reportV2RemoteIceCandidate(line: string | null, sinceGatheringStartedMs?: number, gatheringState?: string): void {
+    if (!line || line === this.v2RemoteCandidateLine || this.v2Finished) return;
+    this.v2RemoteCandidateLine = line;
+    this.queueV2(async (owner, callHandle) => owner.reportIceCandidate({
+      callHandle,
+      candidateLine: line,
+      side: 'remote',
+      ...(sinceGatheringStartedMs != null && { sinceGatheringStartedMs }),
+      ...(gatheringState != null && gatheringState.length > 0 && { iceGatheringState: gatheringState }),
+    }));
+  }
+
+  /**
+   * B1: a network change while this call's V2 report is open is attributed to
+   * the call, like JS (`network_changed` goes to every active call, one record
+   * each). Queued on the call's own chain so it stays ordered with the call's
+   * state changes. Returns false when the call has no open V2 report.
+   */
+  public observeV2NetworkChanged(input: Omit<import('./call-report-v2').V2NetworkChangedInput, 'callHandle'>): boolean {
+    if (!this.v2Handle || this.v2Finished) return false;
+    this.queueV2(async (owner, callHandle) => owner.reportNetworkChanged({ ...input, callHandle }));
+    return true;
+  }
+
+  /**
+   * B3: JS media_permission (Peer onMediaAccess -> session.mediaAccess) for this
+   * call's own getUserMedia answer: microphone, granted unless it failed; a refusal
+   * carries the platform error with its JS error-registry code (42001 denial,
+   * 42002 missing device, 42003 otherwise). Emitted before the coded error.
+   */
+  private observeV2MediaPermission(error?: unknown): void {
+    if (this.v2Finished) return;
+    const timestamp = new Date().toISOString();
+    if (error === undefined) {
+      this.queueV2(async (owner, callHandle) =>
+        owner.reportMediaPermission({ callHandle, kind: 'microphone', granted: true, timestamp }));
+      return;
+    }
+    const classified = classifyGetUserMediaError(error);
+    const fields = mediaErrorFields(error);
+    const name = fields.name ?? classified.name;
+    const message = fields.message ?? String(error);
+    this.queueV2(async (owner, callHandle) => owner.reportMediaPermission({
+      callHandle, kind: 'microphone', granted: false, timestamp,
+      error: { name, message: message || classified.name, code: classified.code },
+    }));
+  }
+
+  /**
+   * Answer gate: the host refused RECORD_AUDIO before answering this call, so getUserMedia never
+   * ran. Records exactly what JS records when answer()'s getUserMedia is denied: this call's
+   * media_permission (granted false, NotAllowedError) and the fatal 42001 error. The host then
+   * declines the call itself; reporting never changes the call flow.
+   */
+  public observeV2MicrophoneDenied(): void {
+    const error = Object.assign(new Error('Microphone permission denied'), { name: 'NotAllowedError' });
+    const classified = classifyGetUserMediaError(error);
+    this.observeV2MediaPermission(error);
+    this.observeV2CodedError(classified.code, classified.name, error, true);
+  }
+
+  /** B3: the granted media_permission, only when this call's peer itself ran getUserMedia. */
+  private observeV2MediaGranted(): void {
+    if (this.peer?.takeV2MediaGranted?.()) this.observeV2MediaPermission();
+  }
+
+  /** B2: one coded session error (45002/45003/48001) recorded on this call's V2 report. */
+  public observeV2SessionError(code: V2SessionErrorCode): void {
+    const entry = V2_SESSION_ERRORS[code];
+    this.observeV2CodedError(code, entry.name, new Error(entry.message), entry.fatal);
+  }
+
+  /**
+   * JS SignalingHealthMonitor recovery warnings (36003 with reason/source, 36004 with reason):
+   * the JS telemetry observer sends every telnyx.warning as a `warning` event whose other
+   * fields land in `extra`; native #903 reports them through `emitWarning(code, token, extra)`.
+   */
+  private observeV2RecoveryWarning(warning: RecoveryWarning): void {
+    if (this.v2Finished) return;
+    this.queueV2(async (owner, callHandle) => owner.reportCallWarning({
+      callHandle,
+      code: warning.code,
+      name: warning.name,
+      message: warning.message,
+      extra: warning.extra,
+    }));
+  }
+
+  private observeV2QualityWarning(warning: TelnyxQualityWarning): void {
+    if (this.v2Finished) return;
+    this.queueV2(async (owner, callHandle) => owner.reportCallWarning({
+      callHandle,
+      code: warning.code,
+      ...(warning.name ? { name: warning.name } : {}),
+      ...(warning.metric != null && { metric: warning.metric }),
+      ...(warning.value != null && { value: warning.value }),
+      ...(warning.threshold != null && { threshold: warning.threshold }),
+      ...(warning.message ? { message: warning.message } : {}),
+    }));
+  }
+
+  /** One coded SDK error, attributed to this call. SDK-wide errors have no call lease and stay absent. */
+  private observeV2CodedError(code: string, name: string, error: unknown, isFatal = false): void {
+    if (this.v2Finished) return;
+    const message = mediaErrorFields(error).message ?? String(error);
+    this.queueV2(async (owner, callHandle) => owner.reportError({
+      callHandle,
+      ...(name ? { name } : {}),
+      message: message.length > 0 ? message : name,
+      code,
+      isFatal,
+    }));
+  }
+
+  /**
+   * JS-parity media failure handling (E5): the failure is recorded on this
+   * call's V2 report with the JS-vocabulary code (42001 for a permission
+   * denial, 42002 for a missing device, 42003 otherwise) and the call ends
+   * cleanly with end_reason `failed` (JS `_onMediaError` ->
+   * `hangup({ initiator: 'sdk:media-error' }, false)`). The rejection the
+   * caller already receives is unchanged and the failure is not pushed to any
+   * app-facing error event, mirroring the Android E5 lesson.
+   */
+  private observeV2MediaFailure(error: unknown): void {
+    const classified = classifyGetUserMediaError(error);
+    this.observeV2MediaPermission(error);
+    this.observeV2CodedError(classified.code, classified.name, error, true);
+    if (this.state === 'ended') return;
+    this.v2Cause = this.state === 'new' || this.state === 'ringing' || this.state === 'connecting' ? 'USER_BUSY' : 'NORMAL_CLEARING';
+    this.v2CauseCode = this.v2Cause === 'USER_BUSY' ? 17 : 16;
+    this.v2TerminalInitiator = 'sdk:media-error';
+    this.stopDebugStats();
+    this.stopQualityMetrics();
+    this.closePeerAfterCallReport('done');
+    this.setState('ended');
+  }
+
+  /**
+   * Feeds the per-interval quality-warning monitor from the V2 stats sampler.
+   * The V1 collector cadence (default 5s) is preserved so the Flutter-validated
+   * breach/silence counters keep their wall-clock meaning.
+   */
+  private feedV2QualityMonitor(inRow: any, outRow: any, pair: any): void {
+    const monitor = this.v2QualityMonitor;
+    if (!monitor) return;
+    const intervalSeconds = Math.max(1, this.callReportConfig.callReportInterval || 5);
+    this.v2QualitySampleCounter++;
+    if (this.v2QualitySampleCounter % intervalSeconds !== 0) return;
+    const numberOr = (value: unknown): number | null =>
+      typeof value === 'number' && Number.isFinite(value) ? value : null;
+    monitor.checkStats({
+      intervalStartUtc: '',
+      intervalEndUtc: '',
+      audio: {
+        outbound: outRow ? {
+          packetsSent: outRow.packetsSent ?? 0,
+          bytesSent: outRow.bytesSent ?? 0,
+          audioLevelAvg: numberOr(outRow.audioLevel),
+          bitrateAvg: null,
+        } : null,
+        inbound: inRow ? {
+          packetsReceived: inRow.packetsReceived ?? 0,
+          bytesReceived: inRow.bytesReceived ?? 0,
+          packetsLost: inRow.packetsLost ?? 0,
+          packetsDiscarded: inRow.packetsDiscarded ?? 0,
+          jitterBufferDelay: null,
+          jitterBufferEmittedCount: null,
+          totalSamplesReceived: null,
+          concealedSamples: null,
+          concealmentEvents: null,
+          audioLevelAvg: numberOr(inRow.audioLevel),
+          jitterAvg: typeof inRow.jitter === 'number' && Number.isFinite(inRow.jitter) ? inRow.jitter * 1000 : null,
+          bitrateAvg: null,
+        } : null,
+      },
+      connection: {
+        roundTripTimeAvg: numberOr(pair?.currentRoundTripTime),
+        packetsSent: pair?.packetsSent ?? 0,
+        packetsReceived: pair?.packetsReceived ?? 0,
+        bytesSent: pair?.bytesSent ?? 0,
+        bytesReceived: pair?.bytesReceived ?? 0,
+      },
+      ...(pair?.id ? { ice: { id: pair.id } } : {}),
+    });
+  }
+
+  private v2LocalAudioTrack() {
+    return v2Read(() => this.options.localStream?.getTracks?.().find((track) => track?.kind === 'audio'));
+  }
+
+  private v2SendingState(track?: { enabled: boolean }): boolean | undefined {
+    return v2Read(() => typeof track?.enabled === 'boolean' ? track.enabled : undefined);
+  }
+
+  private v2StatsReportFor(rows: any[], reportId: unknown): any | null {
+    if (typeof reportId !== 'string' || reportId.length === 0) return null;
+    return rows.find((row) => row.id === reportId) ?? null;
+  }
+
+  /** Builds the contract-shaped codec object; null when the row is incomplete. */
+  private v2CodecObjectFor(codecId: unknown, rows: any[]): Record<string, unknown> | null {
+    if (typeof codecId !== 'string' || codecId.length === 0) return null;
+    const row = rows.find((candidate) => candidate.type === 'codec' && candidate.id === codecId);
+    if (!row) return null;
+    const mimeType = row.mimeType ?? row.mime_type;
+    const clockRate = row.clockRate ?? row.clock_rate;
+    const payloadType = row.payloadType ?? row.payload_type;
+    if (
+      typeof mimeType !== 'string' ||
+      typeof clockRate !== 'number' ||
+      typeof payloadType !== 'number' ||
+      typeof row.channels !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      mime_type: mimeType,
+      clock_rate: clockRate,
+      channels: row.channels,
+      payload_type: payloadType,
+      ...(typeof row.sdpFmtpLine === 'string' && { sdp_fmtp_line: row.sdpFmtpLine }),
+    };
+  }
+
+  private v2PairDetails(pair: any): Record<string, unknown> {
+    const extra = v2Defined({
+      pair_state: typeof pair?.state === 'string' ? pair.state : undefined,
+      pair_nominated: typeof pair?.nominated === 'boolean' ? pair.nominated : undefined,
+    });
+    return Object.keys(extra).length ? { extra } : {};
+  }
+
+  /** Builds the contract-shaped candidate object; null when undecodable. */
+  private v2CandidateObjectFor(report: any, local = false): Record<string, unknown> | null {
+    if (!report || typeof report !== 'object') return null;
+    const type = report.candidateType ?? report.candidate_type;
+    const protocol = report.protocol;
+    if (
+      typeof type !== 'string' ||
+      typeof protocol !== 'string' ||
+      type.length === 0 ||
+      protocol.length === 0
+    ) {
+      return null;
+    }
+    if (!['host', 'srflx', 'prflx', 'relay'].includes(type)) return null;
+    if (!['udp', 'tcp'].includes(protocol)) return null;
+    const networkType = report.networkType ?? report.network_type;
+    const relayProtocol = typeof report.relayProtocol === 'string' ? report.relayProtocol.toLowerCase() : undefined;
+    return {
+      candidate_type: type,
+      protocol,
+      ...(local && typeof report.url === 'string' && report.url.length > 0 && { url: report.url }),
+      ...(relayProtocol && ['udp', 'tcp', 'tls'].includes(relayProtocol) && { relay_protocol: relayProtocol }),
+      ...(typeof (report.ip ?? report.address) === 'string' && { address: report.ip ?? report.address }),
+      ...(typeof report.port === 'number' && { port: report.port }),
+      ...(typeof report.foundation === 'string' && { foundation: report.foundation }),
+      ...(typeof report.priority === 'number' && { priority: report.priority }),
+      ...(typeof networkType === 'string' &&
+        ['ethernet', 'wifi', 'cellular', 'vpn', 'unknown'].includes(networkType) && {
+        network_type: networkType,
+      }),
+    };
+  }
+
+  /** Builds an SDP candidate line from a stats report; null when incomplete. */
+  private v2CandidateSdpLine(report: any): string | null {
+    if (!report || typeof report !== 'object') return null;
+    const existing = report.candidate;
+    if (typeof existing === 'string' && existing.length > 0) return existing;
+    const type = report.candidateType ?? report.candidate_type;
+    const protocol = report.protocol;
+    const address = report.ip ?? report.address;
+    const port = report.port;
+    if (
+      typeof type !== 'string' ||
+      typeof protocol !== 'string' ||
+      type.length === 0 ||
+      protocol.length === 0 ||
+      typeof address !== 'string' ||
+      address.length === 0 ||
+      typeof port !== 'number'
+    ) {
+      return null;
+    }
+    const foundation = report.foundation;
+    const priority = report.priority;
+    return (
+      `candidate:${typeof foundation === 'string' && foundation.length > 0 ? foundation : '0'}` +
+      ` 1 ${protocol} ${typeof priority === 'number' ? Math.round(priority) : 0}` +
+      ` ${address} ${Math.round(port)} typ ${type}`
+    );
+  }
+
+  private closePeerAfterCallReport(finalState: 'done' | 'dropped'): void {
+    const endingPeer = this.peer;
+    const v1 = this.callReportCollector ? this.stopAndPostCallReport(finalState).catch((err) => {
+      log.error('[Call] Failed to stop and post call report:', err);
+    }) : Promise.resolve();
+    if (!this.v2Handle) { if (this.callReportCollector) void v1.finally(() => endingPeer?.close()); else endingPeer?.close(); return; }
+    if (this.v2Finished) return;
+    const boundedV2 = this.finishV2Report(endingPeer);
+    void Promise.allSettled([v1, boundedV2]).finally(() => endingPeer?.close());
+  }
+
+  /** Emits the V2 terminal batch once; resolves when it reached the owner (or the deadline). */
+  private finishV2Report(endingPeer: Peer | null): Promise<void> {
+    // JS end(): a call_timings never sent goes out (complete: false) after the final
+    // getStats, right before call_ended; its own batch, and its failure never blocks the end.
+    const timings = this.takeV2Timings(false, endingPeer ?? this.peer);
+    this.v2Finished = true;
+    this.v2QualityMonitor?.close();
+    clearInterval(this.v2Timer); this.v2Timer = undefined;
+    const durationMs = Math.max(0, v2ObservationNow() - this.v2StartedAt), timestamp = new Date().toISOString();
+    const v2 = (endingPeer ? this.sampleV2(endingPeer, true) : Promise.resolve()).then(() => {
+      this.flushV2LocalIce();
+      // 0.2.7 bridge fact: the raw BYE/hangup cause evidence travels with the
+      // classified reason, and `initiator` carries the JS-vocabulary hangup
+      // initiator (app:call.hangup for local ends, remote:telnyx_rtc.bye for the
+      // server BYE, sdk:* for SDK-initiated terminals; dropped calls are tracked
+      // for reattach instead of ending). JS also emits the `destroy` call_state
+      // before call_ended (setState(Destroy) -> _finalize), and a recovery
+      // give-up is classified through `recovering` -> network_lost.
+      const initiator = this.v2TerminalInitiator ?? (this.v2LocalEnd ? 'app:call.hangup' : 'remote:telnyx_rtc.bye');
+      const context = this.v2ContextFacts();
+      this.queueV2(async (owner, callHandle) => {
+        // JS emits the `destroy` call_state before call_ended (setState(Destroy) ->
+        // _finalize) except on a recovery give-up, where the call stays `recovering`
+        // with no hangup/destroy state between the drop and call_ended.
+        const terminalBatch = [
+          ...context(callHandle),
+          ...(this.v2TerminalRecovering ? [] : [{ kind: 'callState' as const, callHandle, state: 'destroy' as const, timestamp }]),
+          { kind: 'callEndedWithCause' as const, call_handle: callHandle,
+          reason: v2EndReason({
+            initiator,
+            execute: true,
+            recovering: this.v2TerminalRecovering,
+            answered: this.v2Answered,
+            direction: this.direction,
+            cause: this.v2Cause,
+            sipCode: this.v2SipCode,
+          }),
+          last_state: this.v2LastState,
+          answered: this.v2Answered, duration_ms: durationMs,
+          ...(this.v2Cause != null && { cause: this.v2Cause }),
+          ...(this.v2CauseCode != null && { cause_code: this.v2CauseCode }),
+          ...(this.v2SipCode != null && { sip_code: this.v2SipCode }),
+          ...(this.v2SipReason != null && { sip_reason: this.v2SipReason }),
+          initiator,
+          // JS/native #903 extra: whether the final getStats (before the peer closes) fed the
+          // totals, the failed sample count, and where the totals came from.
+          payload_extra: {
+            final_stats: this.v2FinalStatsUsed,
+            stats_failures: this.v2StatsFailures,
+            final_stats_source: this.v2FinalStatsUsed ? 'before_peer_disposal'
+              : this.v2TerminalRecovering ? 'last_observed_snapshot' : 'last_observed_snapshot_timeout',
+          },
+          timestamp },
+        ];
+        if (timings) {
+          try {
+            await owner.reportHostEvent('call_timings', timings, callHandle, timestamp);
+          } catch {
+            log.warn('[CallReportV2] call_timings rejected');
+          }
+        }
+        await owner.submit(terminalBatch);
+      }, true);
+      return this.v2Chain;
+    });
+    let bridgeDeadline: ReturnType<typeof setTimeout>;
+    const boundedV2 = Promise.race([v2, new Promise<void>((resolve) => {
+      bridgeDeadline = setTimeout(() => { log.warn('[CallReportV2] Final observation deadline exceeded'); void this.connection.callReportV2?.shutdown?.().catch(() => {}); resolve(); }, 2000);
+    })]).finally(() => clearTimeout(bridgeDeadline!));
+    this.v2TerminalFlush = boundedV2;
+    return boundedV2;
   }
 
   private async stopAndPostCallReport(finalState: 'active' | 'done' | 'dropped'): Promise<void> {

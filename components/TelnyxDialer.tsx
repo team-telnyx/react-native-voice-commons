@@ -21,7 +21,9 @@ import {
   TelnyxCallState,
 } from '../react-voice-commons-sdk/src';
 import { demoColors, radii, sizes, spacing } from './demoTheme';
+import { ensureMicrophonePermission } from '../lib/mic-permission';
 import { InlineCallControls } from './InlineCallControls';
+import { DEMO_CUSTOM_HEADERS } from '../lib/demo-call-headers';
 
 interface TelnyxDialerProps {
   debug?: boolean;
@@ -114,13 +116,17 @@ export const TelnyxDialer: React.FC<TelnyxDialerProps> = ({ debug = false }) => 
       return;
     }
 
+    // No pre-dial microphone gate: like a browser's getUserMedia, the SDK prompts
+    // and, on denial, fails the call with media_permission 42001 in its report.
+
     try {
       setIsStartingCall(true);
       log('TelnyxDialer: Starting call to:', destinationNumber);
       await voipClient.newCall(
         destinationNumber.trim(),
         callerIdName.trim() || undefined,
-        callerIdNumber.trim() || undefined
+        callerIdNumber.trim() || undefined,
+        DEMO_CUSTOM_HEADERS
       );
       setIsStartingCall(false);
     } catch (error) {
@@ -150,6 +156,14 @@ export const TelnyxDialer: React.FC<TelnyxDialerProps> = ({ debug = false }) => 
 
   const handleAnswerCall = async () => {
     if (!activeCall) return;
+
+    if (!(await ensureMicrophonePermission(voipClient.callReportV2))) {
+      Alert.alert(
+        'Microphone Required',
+        'Telnyx needs microphone access to answer calls. Allow the permission and try again.'
+      );
+      return;
+    }
 
     try {
       await activeCall.answer();

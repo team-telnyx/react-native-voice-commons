@@ -12,6 +12,50 @@ class VoicePnBridge: NSObject {
     
     // MARK: - UserDefaults-based methods for VoIP push handling
     
+    // MARK: - Call Report V2 pending push receipts
+
+    /// Takes (and deletes) every durable pending push receipt so JS can replay
+    /// each delivery exactly once. Returns a JSON array string.
+    @objc
+    func takePendingPushReceipts(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        let receipts = TelnyxPushReceiptStore.takePendingReceipts()
+        NSLog("[VoicePnBridge] takePendingPushReceipts returned \(receipts)")
+        resolve(receipts)
+    }
+
+    /// Takes (and deletes) every durable pending call cleanup the missed_call /
+    /// answered_elsewhere pushes recorded, so JS replays the notification
+    /// removal and closes each call exactly once. Returns a JSON array string.
+    @objc
+    func takePendingCallCleanups(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        let cleanups = TelnyxPushReceiptStore.takeCallCleanups()
+        NSLog("[VoicePnBridge] takePendingCallCleanups returned \(cleanups)")
+        resolve(cleanups)
+    }
+
+    /// The recorded incoming push id for a call id, or nil when unknown or
+    /// expired. Never synthesized from the call id.
+    @objc
+    func getIncomingPushIdForCall(_ callId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        resolve(TelnyxPushReceiptStore.incomingPushId(forCallId: callId))
+    }
+
+    /// Call Report V2: marks that a call already produced a `call_started` fact,
+    /// so a later missed / answered-elsewhere cleanup replay for the same call
+    /// never emits a second start record.
+    @objc
+    func markCallStarted(_ callId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        TelnyxPushReceiptStore.markCallStarted(callId, recordedAtMs: Date().timeIntervalSince1970 * 1000)
+        resolve(true)
+    }
+
+    /// Call Report V2: resolves whether a call already produced a
+    /// `call_started` fact in this or a previous launch.
+    @objc
+    func hasCallStarted(_ callId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        resolve(TelnyxPushReceiptStore.hasCallStarted(callId))
+    }
+
     @objc
     func getPendingPushAction(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
         let action = UserDefaults.standard.string(forKey: "pending_push_action")

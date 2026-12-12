@@ -31,6 +31,9 @@ function createMockCall(callId: string, state: string = 'active') {
     setDropped: jest.fn(function (this: any) {
       this.state = 'dropped';
     }),
+    endForReconnectionTimeout: jest.fn(function (this: any) {
+      this.state = 'ended';
+    }),
     disposePeer: jest.fn(),
     reportRecoveryReattachOutcome: jest.fn(),
     cancelRecovery: jest.fn(),
@@ -163,7 +166,9 @@ describe('Recovery reattach fallback (VSDK-679 review fixes)', () => {
     await Promise.resolve();
     await expect(fallback).resolves.toBe(false);
     expect(callA.reportRecoveryReattachOutcome).toHaveBeenCalledWith(false);
-    expect(callA.setDropped).toHaveBeenCalledTimes(1);
+    // B4: the fallback expiry ends the call (network_lost 102) instead of leaving it dropped.
+    expect(callA.endForReconnectionTimeout).toHaveBeenCalledTimes(1);
+    expect(callA.setDropped).not.toHaveBeenCalled();
     expect(client.calls.has('call-a')).toBe(false);
     expect(clientError).toHaveBeenCalledWith(expect.any(Error));
   });

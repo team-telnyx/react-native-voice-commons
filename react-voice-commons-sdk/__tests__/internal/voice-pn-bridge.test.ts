@@ -143,3 +143,61 @@ describe('VoicePnBridge pending push cleanup', () => {
     jest.restoreAllMocks();
   });
 });
+
+describe('VoicePnBridge call started marker', () => {
+  const loadBridge = async (
+    nativeBridge: Record<string, jest.Mock> = {}
+  ): Promise<Record<string, any>> => {
+    jest.resetModules();
+    const { NativeModules } = require('react-native');
+    NativeModules.VoicePnBridge = nativeBridge;
+
+    const { VoicePnBridge } = await import('../../src/internal/voice-pn-bridge');
+    return VoicePnBridge;
+  };
+
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('marks the durable call started flag through native', async () => {
+    const markCallStarted = jest.fn().mockResolvedValue(true);
+    const VoicePnBridge = await loadBridge({ markCallStarted });
+
+    await expect(VoicePnBridge.markCallStarted('call-1')).resolves.toBe(true);
+    expect(markCallStarted).toHaveBeenCalledWith('call-1');
+  });
+
+  it('reads the durable call started flag through native', async () => {
+    const hasCallStarted = jest.fn().mockResolvedValue(true);
+    const VoicePnBridge = await loadBridge({ hasCallStarted });
+
+    await expect(VoicePnBridge.hasCallStarted('call-1')).resolves.toBe(true);
+    expect(hasCallStarted).toHaveBeenCalledWith('call-1');
+  });
+
+  it('treats a failed read as unknown and a failed write as best effort', async () => {
+    const VoicePnBridge = await loadBridge({
+      hasCallStarted: jest.fn().mockRejectedValue(new Error('native failed')),
+      markCallStarted: jest.fn().mockRejectedValue(new Error('native failed')),
+    });
+
+    await expect(VoicePnBridge.hasCallStarted('call-1')).resolves.toBe(false);
+    await expect(VoicePnBridge.markCallStarted('call-1')).resolves.toBe(false);
+  });
+
+  it('skips empty call ids without touching native', async () => {
+    const markCallStarted = jest.fn().mockResolvedValue(true);
+    const hasCallStarted = jest.fn().mockResolvedValue(true);
+    const VoicePnBridge = await loadBridge({ markCallStarted, hasCallStarted });
+
+    await expect(VoicePnBridge.hasCallStarted('')).resolves.toBe(false);
+    await expect(VoicePnBridge.markCallStarted('')).resolves.toBe(false);
+    expect(markCallStarted).not.toHaveBeenCalled();
+    expect(hasCallStarted).not.toHaveBeenCalled();
+  });
+});

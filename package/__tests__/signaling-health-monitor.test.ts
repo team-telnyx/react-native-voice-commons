@@ -1,4 +1,8 @@
-import { SignalingHealthMonitor } from '../lib/signaling-health-monitor';
+import {
+  SignalingHealthMonitor,
+  signalingRecoveryReason,
+  signalingRecoverySource,
+} from '../lib/signaling-health-monitor';
 import type { SignalingHealthMonitorDeps } from '../lib/signaling-health-monitor';
 
 // Mock loglevel (matches repo test conventions)
@@ -57,6 +61,7 @@ function createDeps(overrides: Partial<SignalingHealthMonitorDeps> = {}) {
     onCandidateEvidenceCaptured: jest.fn(),
     onRecovered: jest.fn(),
     onRecoveryFailed: jest.fn(),
+    onWarning: jest.fn(),
   };
 
   Object.assign(mocks, overrides);
@@ -137,6 +142,14 @@ describe('SignalingHealthMonitor', () => {
       expect(mocks.sendUpdateMedia).toHaveBeenCalledWith('offer-sdp');
       expect(mocks.applyRemoteAnswer).toHaveBeenCalledWith('answer-sdp');
       expect(coordinator.state).toBe('verifyingMedia');
+      // JS _triggerIceRestart: a media-only recovery raises 36004 with its trigger.
+      expect(deps.onWarning).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: 36004,
+          name: 'MEDIA_RECOVERY_REQUIRED',
+          extra: { reason: expect.any(String) },
+        })
+      );
     });
 
     it('rejects the trigger when the call is not active', async () => {
@@ -960,6 +973,47 @@ describe('SignalingHealthMonitor', () => {
   });
 
   describe('reattach fallback', () => {
+    it('raises 36003 with reason and probe source when the probe fails (JS _triggerSignalingRecovery)', async () => {
+      const onWarning = jest.fn();
+      const { deps } = createDeps({
+        sendSignalingProbe: jest.fn().mockResolvedValue('timeout' as const),
+        onWarning,
+      });
+      const monitor = new SignalingHealthMonitor(deps);
+
+      monitor.notifyIceFailure('failed');
+      await flush();
+
+      expect(onWarning).toHaveBeenCalledWith({
+        code: 36003,
+        name: 'SIGNALING_RECOVERY_REQUIRED',
+        message: 'Signaling recovery required',
+        extra: { reason: 'probe_timeout', source: 'probe' },
+      });
+      expect(onWarning.mock.calls.some(([w]) => w.code === 36004)).toBe(false);
+    });
+
+    it('maps fallback reasons to JS sources', () => {
+      expect(signalingRecoverySource('signaling-probe-error')).toBe('probe');
+      expect(signalingRecoverySource('no-rtp-growth')).toBe('no_rtp');
+      expect(signalingRecoverySource('restart-timeout')).toBe('peer_failure');
+      expect(signalingRecoverySource('signaling-unavailable')).toBe('peer_failure');
+      expect(signalingRecoveryReason('signaling-probe-timeout')).toBe('probe_timeout');
+      expect(signalingRecoveryReason('signaling-probe-error')).toBe('probe_send_failed');
+      expect(signalingRecoveryReason('restart-timeout')).toBe('restart_timeout');
+    });
+
+    it('a throwing warning observer never stops the fallback', async () => {
+      const { deps, mocks } = createDeps({
+        sendSignalingProbe: jest.fn().mockResolvedValue('error' as const),
+        onWarning: jest.fn(() => {
+          throw new Error('observer');
+        }),
+      });
+      new SignalingHealthMonitor(deps).notifyIceFailure('failed');
+      await flush();
+      expect(mocks.performReattachFallback).toHaveBeenCalledTimes(1);
+    });
     it('reports recovery success when the fallback reattaches', async () => {
       const { deps, mocks } = createDeps({
         sendSignalingProbe: jest.fn().mockResolvedValue('error' as const),

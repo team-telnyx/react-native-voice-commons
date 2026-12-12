@@ -3,6 +3,8 @@ import { TelnyxConnectionState } from './models/connection-state';
 import { Call } from './models/call';
 import { CredentialConfig, TelnyxEnvironment, TokenConfig } from './models/config';
 import { type CustomHeaders } from './internal/calls/call-state-controller';
+import { CallReportV2Telemetry } from './internal/call-report-v2';
+import type { CallReportV2FlushOptions } from './internal/call-report-v2';
 /**
  * Configuration options for TelnyxVoipClient
  */
@@ -15,6 +17,13 @@ export interface TelnyxVoipClientOptions {
   useTrickleIce?: boolean;
   /** Signaling environment used for connections - default: production */
   environment?: TelnyxEnvironment;
+  /**
+   * Call Report V2 telemetry. V1 `/call_report` and V2 are both on by default
+   * until V2 parity is proven; pass `enableCallReportsV2: false` to opt out.
+   * When the native bridge is unavailable (e.g. Expo Go), reporting falls back
+   * silently to no V2 — never crashing the host.
+   */
+  enableCallReportsV2?: boolean;
 }
 /**
  * The main public interface for the react-voice-commons module.
@@ -32,8 +41,44 @@ export declare class TelnyxVoipClient {
   private readonly _callStateController;
   private readonly _options;
   private readonly _pendingCallKitAnswers;
+  private _pendingPushCallKitUUID;
+  private readonly _callReportV2;
+  private _callReportV2Instance;
+  private _nativePushSubscriptions;
   private _disposed;
   private _disposePromise?;
+  /**
+   * Opt-in Call Report V2 telemetry owner for this client. The facade is only
+   * created when `enableCallReportsV2` is set; every observation helper is a
+   * no-op without it, so push flows stay unchanged for V1-only hosts.
+   */
+  get callReportV2(): CallReportV2Telemetry;
+  /**
+   * Record that a usable push token was observed. Hosts that fetch their own
+   * FCM token (Android) or observe PushKit registration call this once per
+   * observation; the facade reports `push_registration.token_available`.
+   */
+  notePushToken(provider: 'fcm' | 'apns'): Promise<void>;
+  /**
+   * Waits at most `options.timeoutMs` (hard cap `CALL_REPORT_V2_FLUSH_TIMEOUT_MS`,
+   * default 4000) for every locally recorded Call Report V2 record to leave this
+   * JS runtime: pending reports settle in the native bridge (records handed to the
+   * shared runtime), then a 2 s linger lets the proxy forward the handed frames
+   * before the transport is closed or the network is blocked again. The linger runs
+   * regardless of the drain outcome, mirroring Android's flush contract.
+   *
+   * This is a handoff plus linger, not an acknowledged flush: the transport-ws
+   * protocol has no per-frame acks, so a returned true means the records left the
+   * local queues, never that the server received them.
+   *
+   * Returns promptly (true, nothing to wait for) when reporting has no owner —
+   * Call Report V2 is disabled, capture-only, or the session never started. Best
+   * effort only; never intended to block a call's critical path: run it off the
+   * app UI flow, e.g. before a call foreground service stops.
+   */
+  awaitCallReportV2Flush(options?: CallReportV2FlushOptions): Promise<boolean>;
+  /** Subscribes to the native push relays so V2 observations stay genuine. */
+  private _observeNativePushEvents;
   /**
    * Check if the app was launched from a push notification.
    *
@@ -82,6 +127,11 @@ export declare class TelnyxVoipClient {
    * Current list of calls (synchronous access).
    */
   get currentCalls(): Call[];
+  /**
+   * True while newCall() is still creating an outgoing call (the SDK is in
+   * getUserMedia, possibly behind the OS microphone prompt) and no Call exists yet.
+   */
+  get isStartingCall(): boolean;
   /**
    * Current active call (synchronous access).
    */
@@ -243,6 +293,10 @@ export declare class TelnyxVoipClient {
   /**
    * Associate the next push-delivered INVITE with its app-facing CallKit UUID.
    * The underlying signaling call ID remains unchanged.
+   * On a cold start there is no TelnyxRTC client yet (SessionManager rebuilds it for
+   * every push), so the UUID is queued here and flushed into the fresh client at
+   * onClientReady — otherwise it is silently lost and the inbound Call never inherits
+   * the app-facing identity.
    * @internal
    */
   setPushNotificationCallKitUUID(callKitUUID: string | null): void;
@@ -262,6 +316,12 @@ export declare class TelnyxVoipClient {
    */
   private _flushPendingCallKitAnswers;
   /**
+   * Forward a CallKit UUID captured before the TelnyxRTC client existed (cold
+   * start) into the freshly created client. SessionManager invokes its ready
+   * callback before connect(), so the UUID is in place before the INVITE.
+   */
+  private _flushPendingPushCallKitUUID;
+  /**
    * Prefer an explicitly supplied token, otherwise hydrate it from PushKit's
    * native storage. PushKit registration starts in AppDelegate before React
    * mounts, so this removes the race between the JS token event and login.
@@ -279,6 +339,13 @@ export declare class TelnyxVoipClient {
    * Throw an error if the client has been disposed
    */
   private _throwIfDisposed;
+  /**
+   * Resolve the Call Report V2 reporting owner for a session. The telemetry
+   * environment follows the same rule as the Flutter SDK: only a non-default
+   * explicit environment wins, otherwise it derives from the signaling host,
+   * so a DEV session never reports production telemetry.
+   */
+  private _ensureCallReportV2;
 }
 /**
  * Create or retrieve the shared TelnyxVoipClient instance.

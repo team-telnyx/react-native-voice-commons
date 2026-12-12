@@ -1,0 +1,31 @@
+// Test-only app. Include alongside :telnyx-v2 and :react-native-nitro-modules in
+// the existing RN0.79 consumer; no public package, credentials or signaling needed.
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+android {
+  namespace 'com.telnyx.v2jsiprobe'
+  compileSdk 35
+  defaultConfig {
+    applicationId 'com.telnyx.v2jsiprobe'
+    minSdk 24
+    targetSdk 35
+    versionCode 1
+    versionName '1.0'
+    ndk { abiFilters 'arm64-v8a' }
+  }
+  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+  kotlinOptions { jvmTarget = '17' }
+  packagingOptions { jniLibs.pickFirsts += ['**/libc++_shared.so'] }
+}
+repositories {
+  mavenLocal {
+    content { includeGroup 'com.telnyx.webrtc.mobile.shared' }
+    metadataSources { mavenPom(); artifact(); ignoreGradleMetadataRedirection() }
+  }
+}
+dependencies {
+  implementation 'com.facebook.react:react-android:0.79.6'
+  implementation 'com.facebook.react:hermes-android:0.79.6'
+  implementation project(':react-native-nitro-modules')
+  implementation project(':telnyx-v2')
+}

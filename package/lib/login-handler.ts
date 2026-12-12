@@ -78,21 +78,38 @@ export class LoginHandler {
     console.log('[LoginHandler] Set from push flag to:', fromPush);
   }
 
+  /** The sessid the next login resumes when nothing newer is in memory (read-only). */
+  public static async persistedSessionId(): Promise<string | null> {
+    try {
+      return await AsyncStorage.getItem(LoginHandler.SESSID_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param rpcId the RPC id chosen when Call Report V2 announced this login (JS loginStarted's
+   *   rpcId); the login frame uses it so login_started.extra.rpc_id names this frame.
+   */
   public login = async (
     options: ClientOptions,
-    onSessionId?: (sessionId: string) => void
+    onSessionId?: (sessionId: string) => void,
+    rpcId?: string
   ): Promise<string | null> => {
     // Ensure sessid is loaded before creating login message
     await this.loadPersistedSessionId();
 
     const message = this.createLoginMessage(options);
+    if (rpcId) (message as { id: string }).id = rpcId;
     this.clientIsReady = createDeferredPromise<boolean>();
 
+    this.connection.v2Timeline?.loginStarted();
     const resp = await this.connection.sendAndWait(message);
     if (!isLoginSuccessResponse(resp)) {
       log.error('Login failed. Please check your credentials and try again.');
       return null;
     }
+    this.connection.v2Timeline?.loginSucceeded();
 
     // Store the sessid from login response for future use
     this.lastSessionId = resp.result.sessid;
@@ -109,11 +126,36 @@ export class LoginHandler {
       this.waitingForClientReady = false;
     }
 
-    const gatewayResponse = await this.connection.sendAndWait(createGetGatewayStateMessage());
+    const gatewayRequest = createGetGatewayStateMessage();
+    const timeline = this.connection.v2Timeline;
+    timeline?.gatewayCheckStarted(gatewayRequest.id);
+    let gatewayResponse: unknown;
+    try {
+      gatewayResponse = await this.connection.sendAndWait(gatewayRequest);
+    } catch (error) {
+      timeline?.gatewayCheckFailed(gatewayRequest.id, error instanceof Error ? error : { message: String(error) });
+      throw error;
+    }
     if (!isValidGatewayStateResponse(gatewayResponse)) {
+      const rpcError = (gatewayResponse as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+      timeline?.gatewayCheckFailed(gatewayRequest.id, {
+        name: 'GatewayStateError',
+        message: String(rpcError?.message ?? 'Invalid gateway state response'),
+        ...(rpcError?.code != null && { code: String(rpcError.code) }),
+      });
       log.error('Invalid gateway state response');
       return null;
     }
+    timeline?.gatewayCheckSucceeded(gatewayRequest.id, gatewayResponse.result.params);
+
+    // JS gatewayState(raw, 'result'): the state came back as the result of our gateway poll.
+    this.connection.observeV2?.({ kind: 'gateway', state: gatewayResponse.result.params.state,
+      payload_extra: { source: 'result' }, timestamp: new Date().toISOString() });
+    // JS clientReady(params) fires on REGED (the client can make and take calls), after the
+    // REGED answer was mirrored, so KMP fills client_ready.extra {call_report_id, gateway_state,
+    // server_result} from it. Right after it, the connect chain's step times (session_timings).
+    this.connection.observeV2?.({ kind: 'clientReady', timestamp: new Date().toISOString() });
+    this.connection.v2Timeline?.clientReady();
 
     // Capture call_report_id from REGED params for call report authentication
     const callReportId = gatewayResponse.result?.params?.call_report_id;

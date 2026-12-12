@@ -1,0 +1,26 @@
+{
+  "name": "@telnyx/react-native-call-report-v2-local",
+  "version": "0.0.0",
+  "private": true,
+  "main": "index.ts",
+  "files": [
+    "android",
+    "ios",
+    "nitrogen",
+    "lib",
+    "nitro.json",
+    "react-native.config.js",
+    "TelnyxCallReportV2RN.podspec",
+    "scripts"
+  ],
+  "peerDependencies": {
+    "react-native": ">=0.76.0",
+    "react-native-nitro-modules": "0.16.0"
+  },
+  "devDependencies": {
+    "nitro-codegen": "0.16.0"
+  },
+  "scripts": {
+    "generate": "node scripts/generate.mjs"
+  }
+}

@@ -19,6 +19,16 @@ export class CallStateController {
   private readonly _calls = new BehaviorSubject<Call[]>([]);
   private readonly _callMap = new Map<string, Call>();
   private _disposed = false;
+  /** Outgoing calls whose SDK newCall (getUserMedia, which may show the OS mic prompt) is still pending. */
+  private _startingCalls = 0;
+
+  /**
+   * True while an outgoing call is being created and has no Call yet: the SDK is
+   * still in getUserMedia, whose Android permission dialog pauses the activity.
+   */
+  get isStartingCall(): boolean {
+    return this._startingCalls > 0;
+  }
   private _listenerClient?: TelnyxRTC;
 
   // Callbacks for waiting for invite logic (used for push notifications)
@@ -234,7 +244,9 @@ export class CallStateController {
           useTrickleIce: this._sessionManager.useTrickleIce,
         },
       };
-      const telnyxCall = await this._sessionManager.telnyxClient.newCall(callOptions);
+      const telnyxCall = await this._startingCall(() =>
+        this._sessionManager.telnyxClient!.newCall(callOptions)
+      );
 
       // Create our wrapper Call object
       const call = new Call(
@@ -244,7 +256,8 @@ export class CallStateController {
         false, // outgoing call
         false, // not reattached
         callerName || destination, // use destination as fallback for caller name
-        callerNumber // original caller number
+        callerNumber, // original caller number
+        this._sessionManager.callReportV2
       );
 
       // Add to our call tracking
@@ -254,6 +267,15 @@ export class CallStateController {
     } catch (error) {
       console.error('Failed to create new call:', error);
       throw error;
+    }
+  }
+
+  private async _startingCall<T>(start: () => Promise<T>): Promise<T> {
+    this._startingCalls++;
+    try {
+      return await start();
+    } finally {
+      this._startingCalls--;
     }
   }
 
@@ -395,11 +417,21 @@ export class CallStateController {
 
   private _handleTelnyxIncomingCall = (telnyxCall: TelnyxCall, msg: any): void => {
     console.log('CallStateController: Incoming call received:', telnyxCall.callId);
+    void this._sessionManager.callReportV2?.noteAttachmentResolved(telnyxCall.callId, 'succeeded');
+    // A real call began here: the package emitted its call_started fact for it,
+    // so a missed / answered-elsewhere cleanup replay must never emit a second one.
+    void this._sessionManager.callReportV2?.noteCallStarted(telnyxCall.callId);
     this._handleIncomingCall(telnyxCall, msg, false);
   };
 
   private _handleTelnyxReattachedCall = (telnyxCall: TelnyxCall, msg: any): void => {
     console.log('CallStateController: Reattached call received:', telnyxCall.callId);
+    void this._sessionManager.callReportV2?.noteAttachmentResolved(
+      telnyxCall.callId,
+      'succeeded',
+      'reattached_call_matches_pushed_invite'
+    );
+    void this._sessionManager.callReportV2?.noteCallStarted(telnyxCall.callId);
     this._handleIncomingCall(telnyxCall, msg, true);
   };
 
@@ -512,7 +544,8 @@ export class CallStateController {
       true, // incoming call
       isReattached, // pass the reattached flag
       finalCallerName, // use caller name or fallback to number
-      finalCallerNumber // use caller number
+      finalCallerNumber, // use caller number
+      this._sessionManager.callReportV2
     );
 
     // Add to our call tracking - CallKit integration happens in _addCall

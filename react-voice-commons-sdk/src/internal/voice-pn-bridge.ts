@@ -12,10 +12,40 @@ export interface CallActionEvent {
   timestamp: number;
 }
 
-export interface VoicePnBridgeInterface {
+/** One durable push-delivery receipt persisted by the native push callback. */
+export interface PendingPushReceiptRecord {
+  push_id?: string;
+  call_id?: string;
+  message_kind?: string;
+  channel?: string;
+  provider?: string;
+  received_at_ms?: number;
+}
+
+/**
+ * One durable call cleanup a missed_call / answered_elsewhere push performed
+ * while JS was not necessarily running: the incoming-call notification was
+ * removed, so the SDK replays the removal record and closes the call exactly
+ * once at its next start.
+ */
+export interface PendingCallCleanupRecord {
+  push_id?: string;
+  call_id?: string;
+  message_kind?: string;
+  removed_at_ms?: number;
+}
+
+interface VoicePnBridgeInterface {
+  takePendingPushReceipts(): Promise<string | null>;
+  takePendingCallCleanups(): Promise<string | null>;
+  getIncomingPushIdForCall(callId: string): Promise<string | null>;
+  markCallStarted(callId: string): Promise<boolean>;
+  hasCallStarted(callId: string): Promise<boolean>;
   getPendingPushAction(): Promise<{
     action: string | null;
     metadata: string | null;
+    /** Call Report V2 push-delivery record for the most recent voice push (Android). */
+    telemetry?: string | null;
   }>;
   setPendingPushAction(action: string, metadata: string): Promise<boolean>;
   clearPendingPushAction(): Promise<boolean>;
@@ -30,6 +60,8 @@ export interface VoicePnBridgeInterface {
 
   // Call control methods (Android specific)
   endCall(callId: string | null): Promise<boolean>;
+  deferCallServiceStopForFlush(callId: string | null): Promise<boolean>;
+  signalCallServiceFlushDone(): Promise<boolean>;
   showOngoingCallNotification(
     callerName: string | null,
     callerNumber: string | null,
@@ -56,21 +88,104 @@ export interface VoicePnBridgeInterface {
   isSpeakerEnabled(): Promise<boolean>;
 }
 
-const NativeBridge: VoicePnBridgeInterface = NativeModules.VoicePnBridge;
+/**
+ * The native bridge may be absent in plain Node test environments (or when the
+ * host has not registered the module); every accessor keeps guarding for that.
+ */
+const NativeBridge: VoicePnBridgeInterface = (NativeModules?.VoicePnBridge ??
+  {}) as VoicePnBridgeInterface;
 
 /**
  * Enhanced VoicePnBridge with call control and event handling capabilities
  */
 export class VoicePnBridge {
   /**
+   * Call Report V2: takes (and deletes) every durable pending push receipt so
+   * the SDK can replay each delivery exactly once. Ids and timestamps only.
+   */
+  static async takePendingPushReceipts(): Promise<PendingPushReceiptRecord[]> {
+    try {
+      const raw = await NativeBridge.takePendingPushReceipts();
+      return parsePendingPushReceipts(raw);
+    } catch (error) {
+      console.error('VoicePnBridge: Error taking pending push receipts:', error);
+      return [];
+    }
+  }
+
+  /**
+   * Call Report V2: takes (and deletes) every durable pending call cleanup so
+   * the SDK can replay each missed / answered-elsewhere close exactly once.
+   * Ids and timestamps only.
+   */
+  static async takePendingCallCleanups(): Promise<PendingCallCleanupRecord[]> {
+    try {
+      const raw = await NativeBridge.takePendingCallCleanups();
+      return parsePendingPushReceipts(raw) as PendingCallCleanupRecord[];
+    } catch (error) {
+      console.error('VoicePnBridge: Error taking pending call cleanups:', error);
+      return [];
+    }
+  }
+
+  /**
+   * The recorded incoming push id for a call id, or null when unknown or
+   * expired. Unknown mappings are never synthesized from the call id.
+   */
+  static async getIncomingPushIdForCall(callId: string): Promise<string | null> {
+    if (!callId) return null;
+    try {
+      return (await NativeBridge.getIncomingPushIdForCall(callId)) || null;
+    } catch (error) {
+      console.error('VoicePnBridge: Error reading the incoming push id:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Call Report V2: marks that a call already produced a `call_started`, in the
+   * durable native store, so a later missed / answered-elsewhere cleanup replay
+   * for the same call never emits a second start record. Best effort.
+   */
+  static async markCallStarted(callId: string): Promise<boolean> {
+    if (!callId) return false;
+    try {
+      return (await NativeBridge.markCallStarted(callId)) || false;
+    } catch (error) {
+      console.error('VoicePnBridge: Error marking the call started:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Call Report V2: resolves whether a call already produced a `call_started`
+   * in this or a previous launch, per the durable native store. Unknown is
+   * never synthesized from the call id.
+   */
+  static async hasCallStarted(callId: string): Promise<boolean> {
+    if (!callId) return false;
+    try {
+      return (await NativeBridge.hasCallStarted(callId)) || false;
+    } catch (error) {
+      console.error('VoicePnBridge: Error reading the call started marker:', error);
+      return false;
+    }
+  }
+
+  /**
    * Get any pending push notification action from native side
    */
-  static async getPendingPushAction(): Promise<{ action?: string; metadata?: string }> {
+  static async getPendingPushAction(): Promise<{
+    action?: string;
+    metadata?: string;
+    telemetry?: string;
+  }> {
     try {
       const result = await NativeBridge.getPendingPushAction();
       return {
         action: result?.action || undefined,
         metadata: result?.metadata || undefined,
+        telemetry: result?.telemetry || undefined,
       };
     } catch (error) {
       console.error('VoicePnBridge: Error getting pending push action:', error);
@@ -144,6 +259,37 @@ export class VoicePnBridge {
       return await NativeBridge.endCall(callId || null);
     } catch (error) {
       console.error('VoicePnBridge: Error ending call:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Call Report V2: defer the Android call foreground service stop until the JS
+   * layer finishes its bounded flush. Resolves true when the service runs and the
+   * stop is now deferred; false when no service runs so the caller may proceed
+   * with the immediate cleanup. The native side replaces the ongoing-call
+   * notification with a silent "call ended" one immediately and stops the service
+   * at the hard cap even when JS is suspended.
+   */
+  static async deferCallServiceStopForFlush(callId?: string): Promise<boolean> {
+    try {
+      return (await NativeBridge.deferCallServiceStopForFlush(callId || null)) || false;
+    } catch (error) {
+      console.error('VoicePnBridge: Error deferring the call service stop:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Call Report V2: signal the pending deferred call service stop that the flush
+   * finished (any outcome). The service then stops unless a new call superseded
+   * the wait. Best effort; never throws.
+   */
+  static async signalCallServiceFlushDone(): Promise<boolean> {
+    try {
+      return (await NativeBridge.signalCallServiceFlushDone()) || false;
+    } catch (error) {
+      console.error('VoicePnBridge: Error signalling the call service flush done:', error);
       return false;
     }
   }
@@ -415,6 +561,23 @@ export class VoicePnBridge {
    */
   static removeAllCallActionListeners(): void {
     DeviceEventEmitter.removeAllListeners('TelnyxCallAction');
+  }
+}
+
+/**
+ * Parses a stored receipts JSON array. Malformed or non-array input yields no
+ * receipts; the replay is skipped rather than guessed.
+ */
+function parsePendingPushReceipts(raw: string | null | undefined): PendingPushReceiptRecord[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is PendingPushReceiptRecord => !!entry && typeof entry === 'object'
+    );
+  } catch {
+    return [];
   }
 }
 

@@ -395,3 +395,51 @@ export const redactSensitiveFields = (value: unknown): unknown => {
 
   return walk(value, 0);
 };
+
+// V2 parity gap #7 (Android 27927f52): the login frame carries the push token under
+// `params.userVariables.push_device_token`, and the shared runtime sanitizer only knows
+// credential-like keys. Keys compare case-insensitively with `-`/`_` ignored, so
+// `push_device_token`, `pushDeviceToken` and `PUSH-DEVICE-TOKEN` all match.
+const PUSH_DEVICE_TOKEN_KEY = 'pushdevicetoken';
+const canonicalKey = (key: string): string => key.replace(/[-_]/g, '').toLowerCase();
+// Fallback for frames that do not parse (or nest past the bound): quoted non-empty values.
+const RAW_PUSH_DEVICE_TOKEN_RE = /("push[-_]*device[-_]*token"\s*:\s*")(?:\\.|[^"\\])+("?)/gi;
+
+/**
+ * Returns the telemetry copy of a raw signaling frame with every non-empty push device
+ * token value, at any depth, replaced by `[REDACTED]`; empty strings and `null` pass
+ * through. Frames without a token come back unchanged (same string). Only the telemetry
+ * copy is redacted: never pass the result to the socket. Never throws.
+ */
+export const redactPushDeviceToken = (text: string): string => {
+  if (!canonicalKey(text).includes(PUSH_DEVICE_TOKEN_KEY)) return text;
+  let changed = false;
+  let tooDeep = false;
+  const walk = (value: unknown, depth: number): unknown => {
+    if (value === null || typeof value !== 'object') return value;
+    if (depth > MAX_REDACTION_DEPTH) {
+      tooDeep = true;
+      return value;
+    }
+    if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1));
+    const copy: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      const empty = item === null || item === '';
+      if (canonicalKey(key) === PUSH_DEVICE_TOKEN_KEY && !empty) {
+        copy[key] = REDACTED_VALUE;
+        changed = true;
+      } else {
+        copy[key] = walk(item, depth + 1);
+      }
+    }
+    return copy;
+  };
+  const rawFallback = () => text.replace(RAW_PUSH_DEVICE_TOKEN_RE, `$1${REDACTED_VALUE}$2`);
+  try {
+    const redacted = walk(JSON.parse(text), 0);
+    if (tooDeep) return rawFallback();
+    return changed ? JSON.stringify(redacted) : text;
+  } catch {
+    return rawFallback();
+  }
+};

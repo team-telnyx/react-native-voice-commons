@@ -2,6 +2,8 @@ import { Observable } from 'rxjs';
 import * as TelnyxSDK from '@telnyx/react-native-voice-sdk';
 import { TelnyxConnectionState } from '../../models/connection-state';
 import { Config, CredentialConfig, TelnyxEnvironment, TokenConfig } from '../../models/config';
+import type { CallReportV2Telemetry } from '../call-report-v2';
+import type { CallReportV2Client } from '@telnyx/react-native-voice-sdk';
 export interface SessionManagerOptions {
   /** Environment used when a config or stored restore does not specify one */
   defaultEnvironment?: TelnyxEnvironment;
@@ -24,8 +26,22 @@ export declare class SessionManager {
   private _connectPromise?;
   private _onClientReady?;
   private _onDisconnect?;
+  private _callReportV2?;
+  private _callReportV2Provider?;
   private readonly _defaultEnvironment;
   constructor(options?: SessionManagerOptions);
+  /**
+   * Observe native push telemetry through the owner client when Call Report V2
+   * is enabled. Absent a telemetry owner, every observation is a no-op.
+   */
+  get callReportV2(): CallReportV2Telemetry | undefined;
+  setCallReportV2Telemetry(telemetry: CallReportV2Telemetry): void;
+  /**
+   * Resolve the V2 reporting owner for a session connect. The provider receives
+   * the exact config that will drive signaling, so the telemetry environment
+   * can never drift from the signaling environment.
+   */
+  setCallReportV2Provider(provider: (config: Config) => Promise<CallReportV2Client | null>): void;
   /**
    * Observable stream of connection state changes
    */

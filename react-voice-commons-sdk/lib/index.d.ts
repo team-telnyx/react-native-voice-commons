@@ -45,4 +45,11 @@ export { CallQualityLevel } from '@telnyx/react-native-voice-sdk';
 export type { CallQualityMetrics, QualityStatsRecord } from '@telnyx/react-native-voice-sdk';
 export * from './callkit';
 export { VoicePnBridge } from './internal/voice-pn-bridge';
+export type { CallReportV2FlushOptions } from './internal/call-report-v2';
+export {
+  CALL_REPORT_V2_FLUSH_TIMEOUT_MS,
+  CALL_REPORT_V2_FLUSH_LINGER_MS,
+  CALL_REPORT_V2_FGS_FLUSH_MAX_MS,
+  CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS,
+} from './internal/call-report-v2';
 export { useAppReadyNotifier } from './hooks/useAppReadyNotifier';

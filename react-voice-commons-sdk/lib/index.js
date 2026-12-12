@@ -38,6 +38,10 @@ var __exportStar =
   };
 Object.defineProperty(exports, '__esModule', { value: true });
 exports.useAppReadyNotifier =
+  exports.CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS =
+  exports.CALL_REPORT_V2_FGS_FLUSH_MAX_MS =
+  exports.CALL_REPORT_V2_FLUSH_LINGER_MS =
+  exports.CALL_REPORT_V2_FLUSH_TIMEOUT_MS =
   exports.VoicePnBridge =
   exports.CallQualityLevel =
   exports.createTokenConfig =
@@ -231,6 +235,31 @@ Object.defineProperty(exports, 'VoicePnBridge', {
   enumerable: true,
   get: function () {
     return voice_pn_bridge_1.VoicePnBridge;
+  },
+});
+var call_report_v2_1 = require('./internal/call-report-v2');
+Object.defineProperty(exports, 'CALL_REPORT_V2_FLUSH_TIMEOUT_MS', {
+  enumerable: true,
+  get: function () {
+    return call_report_v2_1.CALL_REPORT_V2_FLUSH_TIMEOUT_MS;
+  },
+});
+Object.defineProperty(exports, 'CALL_REPORT_V2_FLUSH_LINGER_MS', {
+  enumerable: true,
+  get: function () {
+    return call_report_v2_1.CALL_REPORT_V2_FLUSH_LINGER_MS;
+  },
+});
+Object.defineProperty(exports, 'CALL_REPORT_V2_FGS_FLUSH_MAX_MS', {
+  enumerable: true,
+  get: function () {
+    return call_report_v2_1.CALL_REPORT_V2_FGS_FLUSH_MAX_MS;
+  },
+});
+Object.defineProperty(exports, 'CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS', {
+  enumerable: true,
+  get: function () {
+    return call_report_v2_1.CALL_REPORT_V2_FGS_FLUSH_SETTLE_MS;
   },
 });
 // Export hooks

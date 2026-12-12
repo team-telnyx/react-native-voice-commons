@@ -6,7 +6,7 @@ import type { DeferredPromise } from './promise';
 import log from 'loglevel';
 import { updateVoiceSDKId, VOICE_SDK_ID } from './global';
 import { createSignalingSocket, type SignalingSocket } from './signaling-socket';
-import { redactSensitiveFields } from './redact';
+import { redactPushDeviceToken, redactSensitiveFields } from './redact';
 
 // Re-exported for backwards compatibility with in-package importers that
 // reference the redaction helper off the connection module.
@@ -18,6 +18,36 @@ type ConnectionEvents = {
   'telnyx.socket.error': (ev: Event) => void;
   'telnyx.socket.message': (message: unknown) => void;
 };
+
+const LOGIN_METHODS = new Set(['login', 'anonymous_login']);
+
+/** Gap #2: what the client knows about one signaling socket attempt, for socket_failed. */
+export interface V2SocketContext {
+  /** 1-based socket attempt in the current connect/reconnect chain. */
+  attempt?: number;
+  /** Whether the SDK will connect again after this attempt fails. */
+  willRetry?: () => boolean;
+  /** The host's last known online state (NetInfo); unknown stays absent. */
+  online?: () => boolean | null | undefined;
+  /** The client's JS-style connect chain (session_timings, gateway_check_*). */
+  timeline?: import('./v2-host-events').V2SessionTimeline | null;
+}
+
+/** JS SessionTelemetry.socketEnded: the canonical error of a socket that never opened. */
+/** RFC 6455 7.1.5: the connection closed without a Close frame (JS CloseEvent.code of a failed connect). */
+const V2_SOCKET_ABNORMAL_CLOSURE = 1006;
+/**
+ * A client-initiated close: RFC 6455 1000, the code React Native's WebSocket.close() sends by
+ * default. Native Android #903 (TxSocket.destroy) reports the same code with reason
+ * `client_disconnect` for the client's own close.
+ */
+const V2_SOCKET_NORMAL_CLOSURE = 1000;
+const V2_SOCKET_CLIENT_CLOSE_REASON = 'client_disconnect';
+const V2_SOCKET_FAILED_ERROR = {
+  name: 'SocketError',
+  message: 'WebSocket closed before the connection was established',
+  code: '45001',
+} as const;
 
 export class Connection extends EventEmitter<ConnectionEvents> {
   public socket: SignalingSocket;
@@ -42,8 +72,99 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   private transactions: Map<string, DeferredPromise<unknown>>;
   private messageQueue: unknown[];
 
-  constructor(voiceSDKId?: string, environment: TelnyxEnvironment = 'production') {
+  public callReportV2?: import('./call-report-v2').CallReportV2Client;
+  public reportedVoiceSdkId: string | null = null;
+  private v2Context?: { generation: number; sessionId: string; loginType: import('./call-report-v2').V2LoginType };
+  public setCallReportV2Context(generation: number, sessionId: string, loginType: import('./call-report-v2').V2LoginType): void {
+    this.v2Context = { generation, sessionId, loginType };
+    this.publishV2Context();
+  }
+  private publishV2Context(): void {
+    if (!this.v2Context || !this.callReportV2) return;
+    const { generation, sessionId, loginType } = this.v2Context;
+    void this.callReportV2.updateSignalingContext(generation, this.reportedVoiceSdkId, sessionId, loginType)
+      .catch(() => log.warn('[CallReportV2] Signaling context rejected'));
+  }
+  public observeV2(fact: import('./call-report-v2').V2Fact): void {
+    void this.callReportV2?.submit([fact]).catch(() => log.warn('[CallReportV2] Signaling fact rejected'));
+  }
+  /**
+   * Gap #7: the telemetry copy of a raw signaling frame never carries the push device
+   * token. `text` is only ever this copy; the frame on the socket is untouched.
+   */
+  private observeV2SignalingFrame(text: string, outbound: boolean): void {
+    if (!this.callReportV2) return;
+    const timestamp = new Date().toISOString();
+    this.observeV2({ kind: 'signalingFrame', text: redactPushDeviceToken(text), outbound, timestamp });
+  }
+  private readonly v2Socket: V2SocketContext;
+  /** The client's connect chain, when Call Report V2 is on. */
+  public get v2Timeline(): import('./v2-host-events').V2SessionTimeline | null {
+    return this.callReportV2 ? this.v2Socket.timeline ?? null : null;
+  }
+  private v2Opened = false;
+  private v2Ended = false;
+  private v2StartedAt = 0;
+
+  /**
+   * Gap #2 (JS SessionTelemetry.socketEnded): a socket that never opened ends as
+   * socket_failed (coded 45001 SocketError with attempt, will_retry and
+   * extra.elapsed_ms/online/was_clean), never as socket_closed; an opened socket
+   * keeps its socket_closed record. Reported once per socket.
+   */
+  /** The host's last known reachability (JS navigator.onLine), when known. */
+  public v2Online(): boolean | undefined {
+    const online = this.v2Socket.online?.();
+    return typeof online === 'boolean' ? online : undefined;
+  }
+
+  private observeV2SocketEnded(closed: {
+    failed: boolean;
+    byClient: boolean;
+    wasClean?: boolean;
+    code?: number | null;
+    reason?: string | null;
+  }): void {
+    if (this.v2Ended) return;
+    this.v2Ended = true;
+    const timestamp = new Date().toISOString();
+    const { wasClean, code, reason, ...ended } = closed;
+    if (this.v2Opened) {
+      // JS extra.was_clean: React Native's Android WebSocket has no CloseEvent.wasClean; its
+      // `close` without a preceding `error` is OkHttp onClosed (closing handshake completed) and
+      // `error` is onFailure. A client-initiated close is reported before the handshake ends,
+      // so it carries no was_clean.
+      // JS socketEnded close_code/reason: the CloseEvent's code and reason for a close frame
+      // (native #903 e9bb9141 reports a server close the same way), the client's own close code
+      // and reason for a client close (native TxSocket.destroy), and none for a socket lost
+      // without a close frame. An empty reason is absent (native `reason.ifEmpty { null }`).
+      this.observeV2({ kind: 'socketClosed', code: typeof code === 'number' ? code : null,
+        reason: typeof reason === 'string' && reason !== '' ? reason : null, ...ended,
+        ...(wasClean !== undefined && { payload_extra: { was_clean: wasClean } }), timestamp });
+      return;
+    }
+    const online = this.v2Socket.online?.();
+    this.observeV2({
+      kind: 'socketFailed',
+      attempt: Math.max(1, this.v2Socket.attempt ?? 1),
+      will_retry: this.v2Socket.willRetry?.() === true,
+      // JS CloseEvent.code: a socket that never opened cannot have received a Close frame, so its
+      // close is RFC 6455 1006 (abnormal closure) — the code React Native's own WebSocket
+      // dispatches on websocketFailed (CLOSE_ABNORMAL) and native Android c069b635 reports.
+      close_code: V2_SOCKET_ABNORMAL_CLOSURE,
+      error_name: V2_SOCKET_FAILED_ERROR.name,
+      error_message: V2_SOCKET_FAILED_ERROR.message,
+      error_code: V2_SOCKET_FAILED_ERROR.code,
+      was_clean: false,
+      elapsed_ms: Math.max(0, Date.now() - this.v2StartedAt),
+      ...(typeof online === 'boolean' && { online }),
+      timestamp,
+    });
+  }
+  constructor(voiceSDKId?: string, environment: TelnyxEnvironment = 'production', callReportV2?: import('./call-report-v2').CallReportV2Client, v2Socket: V2SocketContext = {}) {
     super();
+    this.callReportV2 = callReportV2;
+    this.v2Socket = v2Socket;
     this.customVoiceSDKId = voiceSDKId;
     this.signalingHost = resolveSignalingHost(environment);
     const wsUrl = this.buildWebsocketURL();
@@ -61,6 +182,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     // validation follow platform defaults (VSDK-909). The previous transport
     // unconditionally accepted any certificate for any host.
     log.debug('[Connection]: Using built-in WebSocket with default TLS certificate validation');
+    this.v2StartedAt = Date.now();
+    this.v2Timeline?.socketStarting();
+    this.observeV2({ kind: 'socketStarting', url: wsUrl, timestamp: new Date().toISOString() });
     this.socket = createSignalingSocket(wsUrl);
 
     this.socket.onOpen(() => {
@@ -68,6 +192,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
+      this.v2Opened = true;
+      this.v2Timeline?.socketOpened();
+      this.observeV2({ kind: 'socketOpened', url: wsUrl, timestamp: new Date().toISOString() });
       log.debug('[Connection]: WebSocket connection opened');
       this.isSocketConnected = true;
       this._lastActivityAt = Date.now();
@@ -92,6 +219,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
+      this.observeV2SocketEnded({ failed: true, byClient: false, wasClean: false });
       log.error('[Connection]: WebSocket error occurred', error);
       this.rejectPendingTransactions(new Error('Connection error'));
       try {
@@ -104,7 +232,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       }
     });
 
-    this.socket.onClose(() => {
+    this.socket.onClose((event) => {
       // TODO: Track an explicit close reason instead of inferring intent from `isClosed`.
       // `close()` marks the Connection closed before asking the transport to
       // close. The iOS URLSession adapter completes that close synchronously,
@@ -113,6 +241,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       // `telnyx.client.error`, causing Commons to replace the client that owns
       // the pending call reattach.
       const closedIntentionally = this.isClosed;
+      if (!closedIntentionally) {
+        this.observeV2SocketEnded({ failed: false, byClient: false, wasClean: true,
+          code: event?.code, reason: event?.reason });
+      }
 
       log.debug('[Connection]: WebSocket connection closed');
       this.isClosed = true;
@@ -129,6 +261,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         return;
       }
 
+      this.observeV2SignalingFrame(message, false);
       const parsedMessage = this.safeParseMessage(message);
       log.debug('Received message:', redactSensitiveFields(parsedMessage));
       const now = Date.now();
@@ -149,6 +282,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       }
 
       if (parsedMessage.voice_sdk_id) {
+        if (typeof parsedMessage.voice_sdk_id === 'string') {
+          this.reportedVoiceSdkId = parsedMessage.voice_sdk_id;
+          this.publishV2Context();
+        }
         updateVoiceSDKId(parsedMessage.voice_sdk_id);
       }
       try {
@@ -193,7 +330,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     // to the marker and never silently drops the message, and the
     // un-redactable original must never reach the log either.
     try {
-      const wire = JSON.stringify(msg);
+      const value = msg as { method?: string; params?: Record<string, unknown> };
+      const transmitted = this.callReportV2 && value?.method && LOGIN_METHODS.has(value.method) && value.params
+        ? { ...value, params: { ...value.params, sdk_instance_id: this.callReportV2.sdkInstanceId } } : msg;
+      const wire = JSON.stringify(transmitted);
       let logCopy: unknown = '[REDACTED]';
       try {
         logCopy = redactSensitiveFields(JSON.parse(wire));
@@ -203,6 +343,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
 
       log.debug('Sending message to gateway', logCopy);
       this.socket.send(wire);
+      this.observeV2SignalingFrame(wire, true);
       // Only stamp activity AFTER a successful send so a throwing/queued
       // send doesn't make a dead socket look fresh to isFresh() callers.
       this._lastActivityAt = Date.now();
@@ -227,7 +368,21 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     return deferred.promise;
   };
 
-  public close = () => {
+  /**
+   * Closes the signaling socket. `closedByNetwork` marks a teardown forced by
+   * NetInfo reporting connectivity loss: the V2 `socket_closed` record then says
+   * `closed_by: network` (failed, not client-initiated) instead of `client`.
+   */
+  public close = (options: { closedByNetwork?: boolean } = {}) => {
+    const byNetwork = options.closedByNetwork === true;
+    // A client close reports the client's own close code and reason (native #903
+    // TxSocket.destroy: 1000 client_disconnect). A NetInfo-forced teardown is a socket lost to
+    // the network: like native onFailure, it carries no close frame code or reason.
+    if (!this.isClosed) {
+      this.observeV2SocketEnded(byNetwork
+        ? { failed: true, byClient: false }
+        : { failed: false, byClient: true, code: V2_SOCKET_NORMAL_CLOSURE, reason: V2_SOCKET_CLIENT_CLOSE_REASON });
+    }
     this.isClosed = true;
     this.isSocketConnected = false;
     this.reconnectEnabled = false;

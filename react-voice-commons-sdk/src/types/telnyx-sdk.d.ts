@@ -31,6 +31,9 @@ declare module '@telnyx/react-native-voice-sdk' {
     credential?: string;
   }
 
+  /** Resolves the signaling host for a telemetry environment. */
+  export function resolveSignalingHost(environment?: 'production' | 'development'): string;
+
   export interface ClientOptions {
     environment?: 'production' | 'development';
     login?: string;
@@ -54,6 +57,193 @@ declare module '@telnyx/react-native-voice-sdk' {
     iceServers?: TelnyxIceServer[];
     sdkName?: string;
     sdkVersion?: string;
+    /** Explicit Call Report V2 reporting owner; omitted preserves V1-only hosts. */
+    callReportV2?: CallReportV2Client | null;
+  }
+
+  /** Correlation for one push delivery across the observations it produces. */
+  export interface V2PushContext {
+    pushId?: string;
+    providerMessageId?: string;
+    provider?: string;
+    channel?: string;
+    messageKind?: string;
+  }
+
+  export interface V2NotificationInstrumentation {
+    receipt?: string;
+    presentation?: string;
+    actions?: string;
+    dismissal?: string;
+  }
+
+  export interface V2PushNotificationObservation {
+    stage: 'received' | 'processing_started' | 'processing_result';
+    observationSource: string;
+    push?: V2PushContext;
+    outcome?: string;
+    reason?: string;
+    durationMs?: number;
+    appState?: string;
+    observationId?: string;
+    extra?: Record<string, unknown>;
+    timestamp?: string;
+  }
+
+  export interface V2CallNotificationObservation {
+    stage:
+      | 'configured'
+      | 'presentation_requested'
+      | 'presentation_result'
+      | 'action'
+      | 'dismissed'
+      | 'removal_requested'
+      | 'capabilities_changed';
+    observationSource: string;
+    push?: V2PushContext;
+    surface?: string;
+    uiOwner?: string;
+    customUi?: boolean;
+    action?: string;
+    actionId?: string;
+    outcome?: string;
+    reason?: string;
+    durationMs?: number;
+    instrumentation?: V2NotificationInstrumentation;
+    observationId?: string;
+    extra?: Record<string, unknown>;
+    timestamp?: string;
+  }
+
+  export interface V2PushAttachmentObservation {
+    stage: 'started' | 'result';
+    observationSource: string;
+    push?: V2PushContext;
+    outcome?: string;
+    reason?: string;
+    durationMs?: number;
+    errorCode?: string;
+    attemptId?: string;
+    observationId?: string;
+    extra?: Record<string, unknown>;
+    timestamp?: string;
+  }
+
+  export interface V2CallActionObservation {
+    action: string;
+    observationSource: string;
+    push?: V2PushContext;
+    interactionSource?: string;
+    observationId?: string;
+    extra?: Record<string, unknown>;
+    timestamp?: string;
+  }
+
+  export interface V2PushRegistrationObservation {
+    state: string;
+    observationSource: string;
+    provider?: string;
+    outcome?: string;
+    reason?: string;
+    errorCode?: string;
+    observationId?: string;
+    extra?: Record<string, unknown>;
+    timestamp?: string;
+  }
+
+  export interface V2PushDiagnosticObservation {
+    diagnosticKind: string;
+    observationSource: string;
+    outcome?: string;
+    reason?: string;
+    durationMs?: number;
+    errorCode?: string;
+    action?: string;
+    push?: V2PushContext;
+    observationId?: string;
+    extra?: Record<string, unknown>;
+    timestamp?: string;
+  }
+
+  /**
+   * Local-candidate Call Report V2 facade. Only present in a host that opted in;
+   * every reporting method only carries genuinely observed fields.
+   */
+  export class CallReportV2Client {
+    readonly sdkInstanceId: string;
+    constructor(configuration: {
+      nativeClientKey: string;
+      sdkInstanceId: string;
+      environment?: 'production' | 'development';
+      signalingHost?: string;
+      loginType: 'sip_credentials' | 'gencred' | 'token' | 'anonymous';
+      captureOnly?: boolean;
+      enabled?: boolean;
+    });
+    submit(facts: readonly unknown[]): Promise<void>;
+    reportPushRegistration(input: Omit<V2PushRegistrationObservation, 'kind'>): Promise<void>;
+    reportPushNotificationReceived(
+      input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>
+    ): Promise<void>;
+    reportPushNotificationProcessingStarted(
+      input: Omit<V2PushNotificationObservation, 'kind' | 'stage' | 'outcome' | 'durationMs'>
+    ): Promise<void>;
+    reportPushNotificationProcessingResult(
+      input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>
+    ): Promise<void>;
+    reportCallNotification(input: Omit<V2CallNotificationObservation, 'kind'>): Promise<void>;
+    /** JS `media_permission`: one answer to a microphone/camera access request. */
+    reportMediaPermission(input: {
+      callHandle?: string;
+      kind: 'microphone' | 'camera';
+      granted: boolean;
+      afterRecovery?: boolean;
+      error?: { name?: string; message?: string; code?: string };
+      timestamp?: string;
+    }): Promise<void>;
+    /**
+     * Opens the native call lease for a call id the SDK owns no call object
+     * for (for example a missed call closed from its push), for reports that
+     * name the same call handle.
+     */
+    beginCall(callId: string): Promise<string>;
+    reportCallEndedWithCause(input: {
+      callHandle: string;
+      reason: string;
+      lastState: string;
+      answered: boolean;
+      durationMs: number;
+      cause?: string;
+      causeCode?: number;
+      sipCode?: number;
+      sipReason?: string;
+      initiator?: string;
+      timestamp?: string;
+    }): Promise<void>;
+    reportPushAttachmentStarted(
+      input: Omit<V2PushAttachmentObservation, 'kind' | 'stage' | 'outcome' | 'durationMs'>
+    ): Promise<string>;
+    reportPushAttachmentResult(
+      input: Omit<V2PushAttachmentObservation, 'kind' | 'stage'> & { attemptId: string }
+    ): Promise<void>;
+    reportCallAction(input: Omit<V2CallActionObservation, 'kind'>): Promise<void>;
+    reportPushDiagnostic(input: Omit<V2PushDiagnosticObservation, 'kind'>): Promise<void>;
+    /**
+     * Resolves once every operation already issued through this owner has settled in
+     * the native bridge (records handed to the shared runtime). Best effort: it is not
+     * a server acknowledgement — the transport-ws protocol has no per-frame acks.
+     */
+    awaitNativeHandoff(): Promise<void>;
+    /**
+     * Registers the host's push-delivery correlation. Observations that name a call
+     * id borrow that delivery's push context; unknown stays absent.
+     */
+    setNativePushContextProvider(
+      provider: ((callId?: string | null) => V2PushContext | undefined) | null
+    ): void;
+    suspendTelemetry(): Promise<void>;
+    resumeTelemetry(): Promise<void>;
+    shutdown(): Promise<void>;
   }
 
   export enum CallState {

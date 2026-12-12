@@ -27,6 +27,7 @@ declare class CallKitCoordinator {
   private pendingSwap;
   private pendingHeldRequests;
   private autoAnswerCallUUIDs;
+  private reportedV2Actions;
   private voipClient;
   static getInstance(): CallKitCoordinator;
   private constructor();
@@ -140,6 +141,19 @@ declare class CallKitCoordinator {
    * Get reference to the SDK client (for queuing actions when call doesn't exist yet)
    */
   private getSDKClient;
+  /**
+   * Call Report V2: a genuine CallKit action callback observed on the notification
+   * surface. CallKit is not a notification dismissal. One action is reported once.
+   */
+  private noteCallKitNotificationAction;
+  /** Call Report V2: the answer/end requested through the CallKit bridge. */
+  private noteCallKitCallAction;
+  /** Returns true only for the first report of one observed action on one call. */
+  private beginV2ActionReport;
+  /** Call Report V2: the CallKit presentation request for an SDK-presented call. */
+  private noteCallKitPresentationRequested;
+  /** Call Report V2: the CallKit presentation API result for a presented call. */
+  private noteCallKitPresentation;
   private normalizeUUID;
   private actionKey;
   private selectCall;

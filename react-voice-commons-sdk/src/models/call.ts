@@ -4,6 +4,8 @@ import { TelnyxCallState, CallStateHelpers } from './call-state';
 import { Call as TelnyxCall } from '@telnyx/react-native-voice-sdk';
 import type { CallQualityMetrics } from '@telnyx/react-native-voice-sdk';
 import { Platform } from 'react-native';
+import type { CallReportV2Telemetry } from '../internal/call-report-v2';
+import { callServiceFlushController } from '../internal/call-service-flush';
 
 /**
  * Represents a call with reactive state streams.
@@ -32,7 +34,8 @@ export class Call {
     private readonly _isIncoming: boolean,
     isReattached: boolean = false,
     private readonly _originalCallerName?: string,
-    private readonly _originalCallerNumber?: string
+    private readonly _originalCallerNumber?: string,
+    private readonly _callReportV2?: CallReportV2Telemetry
   ) {
     // Set initial state based on whether this is a reattached call
     if (isReattached) {
@@ -139,6 +142,21 @@ export class Call {
    */
   get telnyxCall(): TelnyxCall {
     return this._telnyxCall;
+  }
+
+  /**
+   * The app refused the microphone before answering this call (Android RECORD_AUDIO denied):
+   * records the call's media_permission denial and error 42001 in the V2 call report, like JS
+   * answer() does when getUserMedia is denied. Telemetry only; the app still declines the call.
+   */
+  noteMicrophoneDenied(): void {
+    try {
+      (
+        this._telnyxCall as unknown as { observeV2MicrophoneDenied?: () => void }
+      ).observeV2MicrophoneDenied?.();
+    } catch {
+      // Reporting never affects the call flow.
+    }
   }
 
   /**
@@ -262,7 +280,9 @@ export class Call {
         }
       }
 
-      // Fallback for Android or when CallKit is not available
+      // Fallback for Android or when CallKit is not available. The SDK-boundary
+      // answer request is reported once from the app UI.
+      this.noteV2CallAction('answer', 'host_ui');
       console.log('Call: Setting state to CONNECTING before answering');
       this._callState.next(TelnyxCallState.CONNECTING);
 
@@ -272,6 +292,22 @@ export class Call {
       console.error('Failed to answer call:', error);
       throw error;
     }
+  }
+
+  /**
+   * Call Report V2: report the answer/end requested through this wrapper when the
+   * CallKit coordinator is not the one fulfilling it. Unknown stays absent.
+   */
+  private noteV2CallAction(action: 'answer' | 'end', interactionSource: string): void {
+    if (!this._callReportV2) return;
+    void this._callReportV2
+      .noteCallAction({
+        action,
+        observationSource: 'sdk_entry',
+        interactionSource,
+        callId: this._callId,
+      })
+      .catch(() => undefined);
   }
 
   /**
@@ -294,18 +330,20 @@ export class Call {
         }
       }
 
-      // Fallback for Android or when CallKit is not available
+      // Fallback for Android or when CallKit is not available. The SDK-boundary
+      // end request is reported once from the app UI (notification buttons
+      // included — they are host UI surfaces too).
+      this.noteV2CallAction('end', 'host_ui');
       await this._telnyxCall.hangup(customHeaders);
 
-      // On Android, also notify the native side to hide ongoing notification
+      // On Android, end the call service after the Call Report V2 flush
       if (Platform.OS === 'android') {
         try {
-          const { VoicePnBridge } = await import('../internal/voice-pn-bridge');
-          await VoicePnBridge.endCall(this._callId);
-          console.log('Call: Notified Android to hide ongoing notification');
+          await callServiceFlushController.endCall(this._callId, this._callReportV2);
+          console.log('Call: Android call service stop deferred for the Call Report V2 flush');
         } catch (error) {
-          console.error('Call: Failed to notify Android about call end:', error);
-          // Don't fail the hangup if notification hiding fails
+          console.error('Call: Failed to end the Android call service:', error);
+          // Don't fail the hangup if the service stop fails
         }
       }
     } catch (error) {
@@ -487,6 +525,9 @@ export class Call {
         // Show ongoing call notification on Android when call becomes active
         // This covers both locally answered calls and calls that become active from remote side
         if (Platform.OS === 'android') {
+          // A call (re)starting keeps the service up: any pending flush-driven stop
+          // is superseded so the ended call's service stop cannot fire for it.
+          callServiceFlushController.keepServiceForNewCall();
           (async () => {
             try {
               const { VoicePnBridge } = await import('../internal/voice-pn-bridge');
@@ -545,14 +586,10 @@ export class Call {
         if (Platform.OS === 'android') {
           (async () => {
             try {
-              const { VoicePnBridge } = await import('../internal/voice-pn-bridge');
-              await VoicePnBridge.endCall(this._callId);
-              console.log('Call: Cleaned up ongoing call notification (call terminated)');
+              await callServiceFlushController.endCall(this._callId, this._callReportV2);
+              console.log('Call: Android call service stop deferred for the Call Report V2 flush');
             } catch (error) {
-              console.error(
-                'Call: Failed to clean up ongoing call notification on termination:',
-                error
-              );
+              console.error('Call: Failed to end the Android call service on termination:', error);
             }
           })();
         }

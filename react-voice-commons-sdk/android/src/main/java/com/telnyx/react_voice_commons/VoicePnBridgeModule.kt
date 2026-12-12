@@ -28,15 +28,16 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     fun getPendingPushAction(promise: Promise) {
         try {
             val (action, metadata) = VoicePnManager.getPendingPushAction(reactApplicationContext)
-            
+
             Log.d(TAG, "Retrieved pending action: '$action'")
             Log.d(TAG, "Retrieved metadata: '$metadata'")
             Log.d(TAG, "Metadata length: ${metadata?.length ?: 0}")
-            
+
             val result = Arguments.createMap()
             result.putString("action", action)
             result.putString("metadata", metadata)
-            
+            result.putString("telemetry", VoicePnManager.getPendingPushTelemetry(reactApplicationContext))
+
             promise.resolve(result)
         } catch (e: Exception) {
             Log.e(TAG, "Error getting pending push action", e)
@@ -44,6 +45,80 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
         }
     }
     
+    /**
+     * Call Report V2: takes (and deletes) every durable pending push receipt so
+     * JS can replay each delivery exactly once. Ids and timestamps only.
+     */
+    @ReactMethod
+    fun takePendingPushReceipts(promise: Promise) {
+        try {
+            promise.resolve(TelnyxPushReceiptStore.takeReceipts(reactApplicationContext))
+        } catch (e: Exception) {
+            promise.reject("TAKE_PENDING_PUSH_RECEIPTS_ERROR", e.message, e)
+        }
+    }
+
+    /**
+     * Call Report V2: takes (and deletes) every durable pending call cleanup
+     * the missed_call / answered_elsewhere pushes recorded, so JS replays the
+     * notification removal and closes each call exactly once.
+     */
+    @ReactMethod
+    fun takePendingCallCleanups(promise: Promise) {
+        try {
+            promise.resolve(TelnyxPushReceiptStore.takeCallCleanups(reactApplicationContext))
+        } catch (e: Exception) {
+            promise.reject("TAKE_PENDING_CALL_CLEANUPS_ERROR", e.message, e)
+        }
+    }
+
+    /**
+     * Call Report V2: marks that a call already produced a `call_started` fact,
+     * so a later missed / answered-elsewhere cleanup replay for the same call
+     * never emits a second start record.
+     */
+    @ReactMethod
+    fun markCallStarted(callId: String, promise: Promise) {
+        try {
+            TelnyxPushReceiptStore.markCallStarted(reactApplicationContext, callId, System.currentTimeMillis())
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("MARK_CALL_STARTED_ERROR", e.message, e)
+        }
+    }
+
+    /**
+     * Call Report V2: resolves whether a call already produced a `call_started`
+     * fact in this or a previous launch.
+     */
+    @ReactMethod
+    fun hasCallStarted(callId: String, promise: Promise) {
+        try {
+            promise.resolve(TelnyxPushReceiptStore.hasCallStarted(reactApplicationContext, callId, System.currentTimeMillis()))
+        } catch (e: Exception) {
+            promise.reject("HAS_CALL_STARTED_ERROR", e.message, e)
+        }
+    }
+
+    /**
+     * Call Report V2: the recorded incoming push id for a call id, or null when
+     * unknown or expired. Never synthesized from the call id.
+     */
+    @ReactMethod
+    fun getIncomingPushIdForCall(callId: String?, promise: Promise) {
+        try {
+            promise.resolve(
+                TelnyxPushReceiptStore.incomingPushIdFor(
+                    reactApplicationContext,
+                    callId,
+                    System.currentTimeMillis()
+                )
+            )
+        } catch (e: Exception) {
+            promise.reject("GET_INCOMING_PUSH_ID_ERROR", e.message, e)
+        }
+    }
+
     @ReactMethod
     fun setPendingPushAction(action: String, metadata: String, promise: Promise) {
         try {
@@ -60,6 +135,7 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     fun clearPendingPushAction(promise: Promise) {
         try {
             val result = VoicePnManager.clearPendingPushAction(reactApplicationContext)
+            VoicePnManager.clearPendingPushTelemetry(reactApplicationContext)
             promise.resolve(result)
         } catch (e: Exception) {
             promise.reject("CLEAR_PENDING_PUSH_ACTION_ERROR", e.message, e)
@@ -110,32 +186,61 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     fun endCall(callId: String?, promise: Promise) {
         try {
             Log.d(TAG, "endCall called from React Native for callId: $callId")
-            
-            // Hide any ongoing call notification and stop the foreground service
+
+            // Hide any ongoing call notification and stop the foreground service.
+            // The deferred-stop controller supersedes any pending Call Report V2
+            // flush wait so the service is never stopped twice.
             TelnyxNotificationHelper.hideOngoingCallNotificationFromContext(reactApplicationContext)
-            
-            // Stop the foreground service that's keeping the notification alive
-            try {
-                val serviceIntent = Intent(reactApplicationContext, CallForegroundService::class.java).apply {
-                    setAction(CallForegroundService.ACTION_STOP_FOREGROUND_SERVICE)
-                }
-                reactApplicationContext.startService(serviceIntent)
-                Log.d(TAG, "Stopped CallForegroundService from endCall")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to stop CallForegroundService from endCall", e)
-                // Don't fail the call end if service stop fails
-            }
-            
+
+            CallServiceFlushController.stopNow(reactApplicationContext)
+
             // Store the call action for any listeners (using same pattern)
             VoicePnManager.setPendingCallAction(reactApplicationContext, "call_ended_from_rn", callId, System.currentTimeMillis())
-            
+
             promise.resolve(true)
         } catch (e: Exception) {
             Log.e(TAG, "Error ending call", e)
             promise.reject("END_CALL_ERROR", e.message, e)
         }
     }
-    
+
+    /**
+     * Call Report V2 (t057): defer the call foreground service stop until the JS
+     * layer finishes its bounded Call Report V2 flush. Returns true when the
+     * service runs and the stop is now deferred; false when no service runs so the
+     * caller may proceed with the immediate cleanup. The controller replaces the
+     * ongoing-call notification with a silent "call ended" one immediately and
+     * stops the service at the hard cap even when JS is suspended.
+     */
+    @ReactMethod
+    fun deferCallServiceStopForFlush(callId: String?, promise: Promise) {
+        try {
+            val deferred = CallServiceFlushController.deferStop(reactApplicationContext)
+            Log.d(TAG, "deferCallServiceStopForFlush(callId: $callId) -> $deferred")
+            promise.resolve(deferred)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error deferring call service stop", e)
+            // Never fail a call end on flush plumbing.
+            promise.resolve(false)
+        }
+    }
+
+    /**
+     * Call Report V2 (t057): the JS flush finished (any outcome). Resolves the
+     * pending deferred stop early — the service then stops unless a new call
+     * superseded the wait.
+     */
+    @ReactMethod
+    fun signalCallServiceFlushDone(promise: Promise) {
+        try {
+            CallServiceFlushController.signalFlushDone()
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error signalling call service flush done", e)
+            promise.resolve(false)
+        }
+    }
+
     /**
      * React Native → Android: Show ongoing call notification
      */
@@ -187,28 +292,21 @@ class VoicePnBridgeModule(reactContext: ReactApplicationContext) : ReactContextB
     fun hideOngoingCallNotification(promise: Promise) {
         try {
             Log.d(TAG, "hideOngoingCallNotification called from React Native")
-            
+
             TelnyxNotificationHelper.hideOngoingCallNotificationFromContext(reactApplicationContext)
-            
-            // Also stop the foreground service
-            try {
-                val serviceIntent = Intent(reactApplicationContext, CallForegroundService::class.java).apply {
-                    setAction(CallForegroundService.ACTION_STOP_FOREGROUND_SERVICE)
-                }
-                reactApplicationContext.startService(serviceIntent)
-                Log.d(TAG, "Stopped CallForegroundService")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to stop CallForegroundService", e)
-                // Don't fail the notification hiding if service stop fails
-            }
-            
+
+            // Also stop the foreground service. The deferred-stop controller
+            // supersedes any pending Call Report V2 flush wait so the service is
+            // never stopped twice.
+            CallServiceFlushController.stopNow(reactApplicationContext)
+
             promise.resolve(true)
         } catch (e: Exception) {
             Log.e(TAG, "Error hiding ongoing call notification", e)
             promise.reject("HIDE_ONGOING_NOTIFICATION_ERROR", e.message, e)
         }
     }
-    
+
     /**
      * React Native → Android: Hide any incoming call notification
      */
