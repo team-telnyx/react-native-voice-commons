@@ -87,6 +87,8 @@ export class Peer {
    * reported to telemetry even when they are not signaled.
    */
   public onV2LocalCandidate: ((candidate: TrickleIceCandidate) => void) | null = null;
+  /** Call Report V2: an ICE or peer connection state transition (native #903 state callbacks). */
+  public onV2PeerStateChange: (() => void) | null = null;
   /** B3: getUserMedia granted this peer's stream; read once by the call's V2 report. */
   private v2MediaGranted = false;
 
@@ -665,7 +667,14 @@ export class Peer {
       if (iceConnectionState === 'connected' || iceConnectionState === 'completed') this.v2Marks.mark('ice-connected');
       this.onIceStateChange?.(iceConnectionState);
     }
+    this.notifyV2PeerStateChange();
   };
+
+  private notifyV2PeerStateChange(): void {
+    try {
+      this.onV2PeerStateChange?.();
+    } catch { /* reporting never affects the call */ }
+  }
 
   private onConnectionStateChange = () => {
     const connectionState = this.instance?.connectionState;
@@ -678,5 +687,6 @@ export class Peer {
       if (connectionState === 'connected') this.v2Marks.mark('dtls-connected');
       this.onPeerConnectionStateChange?.(connectionState);
     }
+    this.notifyV2PeerStateChange();
   };
 }

@@ -155,6 +155,11 @@ export class V2MediaTracker {
     return { changed, ...fields, ...previousStates };
   }
 
+  /** The last emitted content of one group (peer-state transitions merge into it). */
+  last(group: 'codec' | 'candidate_pair' | 'peer_state' | 'sending'): MediaFields | undefined {
+    return this.previous.get(group);
+  }
+
   reset(): void {
     this.sent = false;
     this.previous.clear();

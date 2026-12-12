@@ -702,3 +702,33 @@ describe('call media and ICE observations', () => {
     }
   });
 });
+
+test('peer state callbacks report transitions with previous ice and peer connection states (native #903)', async () => {
+  const { call, peer, facts } = buildCall(jest.fn().mockResolvedValue(new Map()));
+  (call as any).options.localStream = sendingStream(true);
+  const pc: Record<string, unknown> = {
+    getStats: jest.fn(),
+    iceConnectionState: 'checking',
+    connectionState: 'connecting',
+    signalingState: 'stable',
+    iceGatheringState: 'complete',
+  };
+  peer.getPeerConnection = () => pc;
+  (call as any).noteV2PeerCreated();
+  peer.onV2PeerStateChange();
+  Object.assign(pc, { iceConnectionState: 'connected', connectionState: 'connected' });
+  peer.onV2PeerStateChange();
+  peer.onV2PeerStateChange(); // unchanged: no snapshot
+  await flush();
+  const payloads = facts
+    .filter((f) => f.kind === 'mediaSnapshot')
+    .map((f) => (f as Record<string, any>).payload);
+  expect(payloads.map((p) => p.changed)).toEqual([['initial'], ['ice_state'], ['ice_state']]);
+  expect(payloads[1]).toMatchObject({ ice_state: 'checking', peer_connection_state: 'connecting' });
+  expect(payloads[2]).toMatchObject({
+    ice_state: 'connected',
+    previous_ice_state: 'checking',
+    peer_connection_state: 'connected',
+    previous_peer_connection_state: 'connecting',
+  });
+});

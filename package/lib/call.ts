@@ -1974,9 +1974,43 @@ export class Call extends EventEmitter<CallEvents> {
       peer.onV2LocalCandidate = (candidate) => {
         if (this.peer === peer) this.reportV2LocalIceCandidate(candidate, peer);
       };
+      peer.onV2PeerStateChange = () => {
+        if (this.peer === peer) this.reportV2PeerStateTransition(peer);
+      };
     }
     const timestamp = new Date().toISOString();
     this.queueV2(async (owner, callHandle) => owner.submit([{ kind: 'peerCreated', callHandle, timestamp }]));
+  }
+  /**
+   * Native #903 reports call_peer_state_changed from the peer's state callbacks, so a transition
+   * (checking -> connected, connected -> disconnected ...) carries previous_ice_state /
+   * previous_peer_connection_state. The 1 s stats sample only sees the settled state, so each
+   * ICE / peer connection state event also feeds the peer-state group: the live RTCPeerConnection
+   * states over the last stats-derived content (DTLS details stay those last read from stats).
+   */
+  private reportV2PeerStateTransition(peer: Peer): void {
+    if (!this.v2Handle || this.v2Finished) return;
+    const pc = v2Read(() => peer.getPeerConnection());
+    if (!pc) return;
+    const live = v2PeerState(pc, undefined, []);
+    if (!live) return;
+    const last = this.v2MediaTracker.last('peer_state');
+    const { extra: liveExtra, ...liveStates } = live as Record<string, unknown>;
+    const lastExtra = last?.extra as Record<string, unknown> | undefined;
+    const mergedExtra = { ...lastExtra, ...(liveExtra as Record<string, unknown> | undefined) };
+    const peerState = {
+      ...last,
+      ...liveStates,
+      ...(Object.keys(mergedExtra).length ? { extra: mergedExtra } : {}),
+    };
+    const snapshots = this.v2MediaTracker.next({
+      sending: this.v2SendingState(this.v2LocalAudioTrack()),
+      configuration: peer.v2MediaConfiguration,
+      peerState,
+    });
+    for (const payload of snapshots) {
+      this.queueV2(async (owner, callHandle) => owner.reportMediaSnapshot({ callHandle, payload }));
+    }
   }
   private startV2Stats(): void {
     if (!this.v2Handle || this.v2Timer || this.v2Finished) return;
