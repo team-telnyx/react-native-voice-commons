@@ -381,6 +381,8 @@ export interface V2CallWarningInput {
   value?: number;
   threshold?: number;
   message?: string;
+  /** JS warning event fields beyond the warning itself (e.g. 36003 reason/source), in `extra`. */
+  extra?: Readonly<Record<string, string>>;
   timestamp?: string;
 }
 
@@ -942,6 +944,7 @@ function v2CallWarningFact(input: V2CallWarningInput): V2Fact {
     ...(input.value != null && { value: input.value }),
     ...(input.threshold != null && { threshold: input.threshold }),
     ...(input.message != null && input.message !== '' && { message: input.message }),
+    ...(input.extra && Object.keys(input.extra).length > 0 && { payload_extra: { ...input.extra } }),
   }, input.timestamp);
 }
 

@@ -30,7 +30,7 @@ import {
 } from './messages/call';
 import { TelnyxRTCMethod } from './messages/methods';
 import { SignalingHealthMonitor } from './signaling-health-monitor';
-import type { CandidateEvidence } from './signaling-health-monitor';
+import type { CandidateEvidence, RecoveryWarning } from './signaling-health-monitor';
 import { createAttachMessage } from './messages/attach';
 import { Peer } from './peer';
 import type { TrickleIceCandidate } from './peer';
@@ -581,6 +581,7 @@ export class Call extends EventEmitter<CallEvents> {
       onRecoveryFailed: () => {
         this.recordRecoveryEvent('warn', 'Recovery failed after one reattach attempt');
       },
+      onWarning: (warning) => this.observeV2RecoveryWarning(warning),
     });
 
     this.connection.addListener('telnyx.socket.message', this.onSocketMessage);
@@ -2258,6 +2259,22 @@ export class Call extends EventEmitter<CallEvents> {
   public observeV2SessionError(code: V2SessionErrorCode): void {
     const entry = V2_SESSION_ERRORS[code];
     this.observeV2CodedError(code, entry.name, new Error(entry.message), entry.fatal);
+  }
+
+  /**
+   * JS SignalingHealthMonitor recovery warnings (36003 with reason/source, 36004 with reason):
+   * the JS telemetry observer sends every telnyx.warning as a `warning` event whose other
+   * fields land in `extra`; native #903 reports them through `emitWarning(code, token, extra)`.
+   */
+  private observeV2RecoveryWarning(warning: RecoveryWarning): void {
+    if (this.v2Finished) return;
+    this.queueV2(async (owner, callHandle) => owner.reportCallWarning({
+      callHandle,
+      code: warning.code,
+      name: warning.name,
+      message: warning.message,
+      extra: warning.extra,
+    }));
   }
 
   private observeV2QualityWarning(warning: TelnyxQualityWarning): void {
