@@ -484,6 +484,10 @@ enum TelnyxPushLease {
             if let pendingAction = manager.pendingAnswerActions.removeValue(forKey: uuid) {
                 NSLog("TelnyxVoice: reportCallConnected - fulfilling deferred CXAnswerCallAction")
                 pendingAction.fulfill()
+                // CallKit activates the audio session asynchronously after fulfill(), so schedule
+                // the same post-connection verification used by the non-deferred branch. Without
+                // it an answered call whose activation fails stays muted and sends no mic RTP.
+                manager.verifyAudioAfterConnection(for: uuid)
             } else {
                 manager.verifyAudioAfterConnection(for: uuid)
             }
@@ -1028,7 +1032,8 @@ enum TelnyxPushLease {
             }
         }
 
-        fileprivate func verifyAudioAfterConnection(for callUUID: UUID) {
+        // Internal (not file-private) so the XCTest target can exercise the recovery path.
+        func verifyAudioAfterConnection(for callUUID: UUID) {
             // didActivate is asynchronous after CXAnswerCallAction.fulfill(). Verify shortly
             // afterwards so either callback ordering converges on the same idempotent state.
             let verificationGeneration = currentAudioLifecycleGeneration()
@@ -1895,7 +1900,10 @@ enum TelnyxPushLease {
 
         public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
             NSLog("TelnyxVoice: Audio session activated by CallKit")
-            _ = advanceAudioLifecycleGeneration()
+            // Do not advance the audio lifecycle generation here. reportCallConnected schedules
+            // post-connection verification before CallKit delivers didActivate; bumping the
+            // generation would cancel that verification, so a failed activation would leave
+            // WebRTC audio disabled. didDeactivate and call end still invalidate stale work.
             activateWebRTCAudio(audioSession, reason: "CallKit didActivate")
 
             // Emit audio session activated event to React Native
