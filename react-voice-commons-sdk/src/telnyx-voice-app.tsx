@@ -5,6 +5,7 @@ import { TelnyxConnectionState } from './models/connection-state';
 import { Call } from './models/call';
 import { TelnyxCallState } from './models/call-state';
 import { TelnyxVoiceProvider } from './context/TelnyxVoiceContext';
+import { shouldPreserveReattachingCall } from './internal/calls/dropped-call-recovery';
 
 let sharedBackgroundClient: TelnyxVoipClient | null = null;
 let sharedBackgroundDisposePromise: Promise<void> | null = null;
@@ -209,6 +210,10 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
           call.currentState === 'RINGING' ||
           call.currentState === 'CONNECTING'
       );
+    const hasReattachingCall = shouldPreserveReattachingCall(
+      activeCalls,
+      voipClient.currentConnectionState
+    );
 
     // Also check if there's an incoming call from push notification being processed
     let isCallFromPush = false;
@@ -221,17 +226,21 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
       }
     }
 
-    if (hasOngoingCall || isCallFromPush) {
-      log('Active calls or push call detected - skipping background disconnection', {
-        callCount: activeCalls.length,
-        hasOngoingCall,
-        isCallFromPush,
-        callStates: activeCalls.map((call) => ({
-          callId: call.callId,
-          currentState: call.currentState,
-          destination: call.destination,
-        })),
-      });
+    if (hasOngoingCall || hasReattachingCall || isCallFromPush) {
+      log(
+        'Active calls, recoverable dropped call, or push call detected - skipping background disconnection',
+        {
+          callCount: activeCalls.length,
+          hasOngoingCall,
+          hasReattachingCall,
+          isCallFromPush,
+          callStates: activeCalls.map((call) => ({
+            callId: call.callId,
+            currentState: call.currentState,
+            destination: call.destination,
+          })),
+        }
+      );
       return;
     }
 
@@ -281,6 +290,15 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
     // Check current connection state and reconnect if needed
     const currentState = voipClient.currentConnectionState;
     log(`Current connection state: ${currentState}`);
+
+    // A dropped call still inside its reattach window is owned by the SDK's
+    // reconnect flow. Logging in again would rebuild the client and discard
+    // the call the SDK is trying to reattach.
+    const hasReattachingCall = shouldPreserveReattachingCall(voipClient.currentCalls, currentState);
+    if (hasReattachingCall) {
+      log('Dropped call is still recoverable - skipping auto-reconnection');
+      return;
+    }
 
     // If we're not connected and have stored credentials, attempt reconnection
     if (currentState !== TelnyxConnectionState.CONNECTED) {
