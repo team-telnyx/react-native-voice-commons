@@ -3,8 +3,13 @@ import { TelnyxCallState } from '../../models/call-state';
 import { TelnyxConnectionState } from '../../models/connection-state';
 
 // TelnyxRTC keeps a dropped call reattachable for 60 seconds after network
-// loss. Allow a small margin for the reattach event to reach this layer.
+// loss (TelnyxRTC.RECONNECT_TIMEOUT in @telnyx/react-native-voice-sdk). Allow a
+// small margin for the reattach event to reach this layer. Keep in step with it.
 export const DROPPED_CALL_REATTACH_WINDOW_MS = 65000;
+
+// Extra delay before re-checking a deferred decision, so the window has
+// certainly closed when the re-check runs.
+export const DROPPED_CALL_RECHECK_MARGIN_MS = 250;
 
 // Fallback for Call-like objects without a drop timestamp (for example a
 // partially mocked client): the first time a dropped call is observed is the
@@ -54,4 +59,30 @@ export function shouldPreserveReattachingCall(
   }
 
   return calls.some((call) => isDroppedCallRecovering(call, now));
+}
+
+/**
+ * How long until no dropped call can be reattached any more, or null when none
+ * can be now. A decision deferred because of a reattaching call is re-checked
+ * after this delay: the SDK's own recovery can fail silently inside the window,
+ * and AppState handlers only run again on the next transition.
+ */
+export function getReattachWindowRemainingMs(
+  calls: readonly Call[],
+  connectionState: TelnyxConnectionState,
+  now: number = Date.now()
+): number | null {
+  if (connectionState === TelnyxConnectionState.DISCONNECTED) {
+    return null;
+  }
+
+  let remaining: number | null = null;
+  for (const call of calls) {
+    if (!isDroppedCallRecovering(call, now)) {
+      continue;
+    }
+    const left = DROPPED_CALL_REATTACH_WINDOW_MS - (now - resolveDroppedAt(call, now));
+    remaining = remaining === null ? left : Math.max(remaining, left);
+  }
+  return remaining;
 }

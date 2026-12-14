@@ -5,7 +5,10 @@ import { TelnyxConnectionState } from './models/connection-state';
 import { Call } from './models/call';
 import { TelnyxCallState } from './models/call-state';
 import { TelnyxVoiceProvider } from './context/TelnyxVoiceContext';
-import { shouldPreserveReattachingCall } from './internal/calls/dropped-call-recovery';
+import {
+  DROPPED_CALL_RECHECK_MARGIN_MS,
+  getReattachWindowRemainingMs,
+} from './internal/calls/dropped-call-recovery';
 
 let sharedBackgroundClient: TelnyxVoipClient | null = null;
 let sharedBackgroundDisposePromise: Promise<void> | null = null;
@@ -137,6 +140,14 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const backgroundDetectorIgnore = useRef(false);
 
+  // A background or resume decision deferred because the SDK may still reattach a dropped
+  // call is re-checked when the reattach window closes. AppState handlers run only on
+  // transitions, so without this a failed reattach would leave the socket open in the
+  // background, or the app disconnected in the foreground, until the next transition.
+  const reattachRecheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleAppBackgroundedRef = useRef<() => Promise<void>>(async () => {});
+  const reconnectIfNeededRef = useRef<() => Promise<void>>(async () => {});
+
   const log = useCallback(
     (message: string, ...args: any[]) => {
       if (debug) {
@@ -146,11 +157,42 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
     [debug]
   );
 
+  const cancelReattachRecheck = useCallback(() => {
+    if (reattachRecheckTimerRef.current) {
+      clearTimeout(reattachRecheckTimerRef.current);
+      reattachRecheckTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleReattachRecheck = useCallback(
+    (delayMs: number, kind: 'background' | 'resume') => {
+      cancelReattachRecheck();
+      reattachRecheckTimerRef.current = setTimeout(() => {
+        reattachRecheckTimerRef.current = null;
+        const isActive = appStateRef.current === 'active';
+        if (kind === 'background' && !isActive) {
+          log('Reattach window closed while in background - re-checking disconnection');
+          void handleAppBackgroundedRef.current();
+        } else if (kind === 'resume' && isActive) {
+          log('Reattach window closed while in foreground - re-checking reconnection');
+          void reconnectIfNeededRef.current();
+        }
+      }, delayMs + DROPPED_CALL_RECHECK_MARGIN_MS);
+    },
+    [cancelReattachRecheck, log]
+  );
+
   // Handle app state changes
   const handleAppStateChange = useCallback(
     async (nextAppState: AppStateStatus) => {
       const previousAppState = appStateRef.current;
       appStateRef.current = nextAppState;
+
+      // Moving into or out of the foreground re-evaluates from scratch, so a pending re-check is
+      // stale. inactive -> background keeps it: iOS passes through inactive on the way out.
+      if ((nextAppState === 'active') !== (previousAppState === 'active')) {
+        cancelReattachRecheck();
+      }
 
       log(`App state changed from ${previousAppState} to ${nextAppState}`);
       log(`Background detector ignore flag: ${backgroundDetectorIgnore.current}`);
@@ -186,7 +228,7 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
         await handleAppResumed();
       }
     },
-    [enableAutoReconnect, onAppStateChanged, log]
+    [enableAutoReconnect, onAppStateChanged, cancelReattachRecheck, log]
   );
 
   // Handle app going to background - disconnect like the old implementation
@@ -210,10 +252,11 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
           call.currentState === 'RINGING' ||
           call.currentState === 'CONNECTING'
       );
-    const hasReattachingCall = shouldPreserveReattachingCall(
+    const reattachWindowRemainingMs = getReattachWindowRemainingMs(
       activeCalls,
       voipClient.currentConnectionState
     );
+    const hasReattachingCall = reattachWindowRemainingMs !== null;
 
     // Also check if there's an incoming call from push notification being processed
     let isCallFromPush = false;
@@ -241,6 +284,9 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
           })),
         }
       );
+      if (!hasOngoingCall && !isCallFromPush && hasReattachingCall) {
+        scheduleReattachRecheck(reattachWindowRemainingMs, 'background');
+      }
       return;
     }
 
@@ -253,7 +299,8 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
     } catch (e) {
       log('Error disconnecting on background:', e);
     }
-  }, [voipClient, log]);
+  }, [voipClient, scheduleReattachRecheck, log]);
+  handleAppBackgroundedRef.current = handleAppBackgrounded;
 
   // Handle app resuming from background
   const handleAppResumed = useCallback(async () => {
@@ -263,6 +310,11 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
     // This handles the case where the user accepted a call while the app was backgrounded
     await checkForInitialPushNotification(true); // Pass true for fromAppResume
 
+    await reconnectIfNeededRef.current();
+  }, [voipClient, log]);
+
+  // Reconnect after a resume unless something else owns the connection
+  const reconnectIfNeeded = useCallback(async () => {
     // If we're ignoring (e.g., from push call) or handling foreground call, don't auto-reconnect
     if (backgroundDetectorIgnore.current || isHandlingForegroundCallRef.current) {
       log(
@@ -294,9 +346,14 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
     // A dropped call still inside its reattach window is owned by the SDK's
     // reconnect flow. Logging in again would rebuild the client and discard
     // the call the SDK is trying to reattach.
-    const hasReattachingCall = shouldPreserveReattachingCall(voipClient.currentCalls, currentState);
-    if (hasReattachingCall) {
-      log('Dropped call is still recoverable - skipping auto-reconnection');
+    // The SDK's attempt can fail silently inside the window, so re-check when it closes.
+    const reattachWindowRemainingMs = getReattachWindowRemainingMs(
+      voipClient.currentCalls,
+      currentState
+    );
+    if (reattachWindowRemainingMs !== null) {
+      log('Dropped call is still recoverable - deferring auto-reconnection');
+      scheduleReattachRecheck(reattachWindowRemainingMs, 'resume');
       return;
     }
 
@@ -304,7 +361,8 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
     if (currentState !== TelnyxConnectionState.CONNECTED) {
       await attemptAutoReconnection();
     }
-  }, [voipClient, log]);
+  }, [voipClient, scheduleReattachRecheck, log]);
+  reconnectIfNeededRef.current = reconnectIfNeeded;
 
   // Attempt to reconnect using stored credentials
   const attemptAutoReconnection = useCallback(async () => {
@@ -596,6 +654,11 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
     const connectionStateSubscription = voipClient.connectionState$.subscribe((state) => {
       setCurrentConnectionState(state);
 
+      // An explicit disconnect or a new login ends any recovery we were waiting on.
+      if (state === TelnyxConnectionState.DISCONNECTED) {
+        cancelReattachRecheck();
+      }
+
       // Just log connection changes, let the app handle navigation
       log(`Connection state changed to: ${state}`);
     });
@@ -721,10 +784,18 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
         appStateSubscription.remove();
       }
       clearTimeout(timeoutId);
+      cancelReattachRecheck();
       // Clean up background client instance
       void disposeBackgroundClient();
     };
-  }, [voipClient, handleAppStateChange, disposeBackgroundClient, skipWebBackgroundDetection, log]);
+  }, [
+    voipClient,
+    handleAppStateChange,
+    disposeBackgroundClient,
+    skipWebBackgroundDetection,
+    cancelReattachRecheck,
+    log,
+  ]);
 
   // Simply return the children wrapped in context provider - all lifecycle management is handled internally
   return <TelnyxVoiceProvider voipClient={voipClient}>{children}</TelnyxVoiceProvider>;

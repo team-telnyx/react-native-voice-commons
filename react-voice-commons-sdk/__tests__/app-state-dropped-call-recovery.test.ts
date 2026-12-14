@@ -47,6 +47,7 @@ import { Call } from '../src/models/call';
 import { TelnyxCallState } from '../src/models/call-state';
 import { TelnyxConnectionState } from '../src/models/connection-state';
 import { useAppStateHandler } from '../src/hooks/useAppStateHandler';
+import { DROPPED_CALL_REATTACH_WINDOW_MS } from '../src/internal/calls/dropped-call-recovery';
 
 const createDroppedCall = (): Call => {
   let emitState: ((call: unknown, state: string) => void) | undefined;
@@ -118,5 +119,39 @@ describe('useAppStateHandler dropped call recovery', () => {
     await triggerBackground();
 
     expect(voipClient.logout).toHaveBeenCalledTimes(1);
+  });
+
+  describe('when the window closes while the app stays in the background', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('disconnects if the call was not reattached', async () => {
+      const call = createDroppedCall();
+      const voipClient = createVoipClient([call]);
+
+      useAppStateHandler({ voipClient: voipClient as any });
+      await triggerBackground();
+      expect(voipClient.logout).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(DROPPED_CALL_REATTACH_WINDOW_MS + 1000);
+      expect(voipClient.logout).toHaveBeenCalledTimes(1);
+    });
+
+    it('stays connected if the app returned to the foreground first', async () => {
+      const call = createDroppedCall();
+      const voipClient = createVoipClient([call]);
+
+      useAppStateHandler({ voipClient: voipClient as any });
+      await triggerBackground();
+      await mockAppStateListener?.('active');
+
+      await jest.advanceTimersByTimeAsync(DROPPED_CALL_REATTACH_WINDOW_MS + 1000);
+      expect(voipClient.logout).not.toHaveBeenCalled();
+    });
   });
 });
