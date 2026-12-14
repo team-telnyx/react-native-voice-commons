@@ -4,9 +4,40 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, hive/dev]
 
 jobs:
+  push-regression-tests:
+    name: SDK Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Core SDK tests
+        working-directory: package
+        run: |
+          npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+          npm test -- --runInBand
+      - name: Commons tests
+        working-directory: react-voice-commons-sdk
+        run: |
+          npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+          npm test -- --runInBand
+
+  ios-push-lease-tests:
+    name: iOS Push Lease Host Tests
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Compile and exercise production push-lease methods
+        working-directory: react-voice-commons-sdk
+        run: python3 scripts/test-ios-push-lease.py
+
   formatting-and-lint:
     name: Formatting & Lint Check
     runs-on: ubuntu-latest
