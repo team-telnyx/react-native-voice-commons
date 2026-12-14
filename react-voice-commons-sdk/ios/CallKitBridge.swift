@@ -484,13 +484,10 @@ enum TelnyxPushLease {
             if let pendingAction = manager.pendingAnswerActions.removeValue(forKey: uuid) {
                 NSLog("TelnyxVoice: reportCallConnected - fulfilling deferred CXAnswerCallAction")
                 pendingAction.fulfill()
-                // CallKit activates the audio session asynchronously after fulfill(), so schedule
-                // the same post-connection verification used by the non-deferred branch. Without
-                // it an answered call whose activation fails stays muted and sends no mic RTP.
-                manager.verifyAudioAfterConnection(for: uuid)
-            } else {
-                manager.verifyAudioAfterConnection(for: uuid)
             }
+            // Answered calls need this as much as outgoing ones: CallKit activates the session
+            // asynchronously after fulfill(), and the verification waits for that activation.
+            manager.verifyAudioAfterConnection(for: uuid)
 
             // The push-answer connection has consumed its push metadata.
             manager.clearPendingPushData(for: callUUID)
@@ -805,6 +802,21 @@ enum TelnyxPushLease {
         public lazy var pendingHeldActions = LockedDictionary<UUID, CXSetHeldCallAction>(
             lock: stateLock)
         private var audioLifecycleGeneration = 0
+        // True between CallKit's didActivate and didDeactivate. While it is false the app must not
+        // activate the session itself: CallKit owns activation and grants it call priority.
+        private var callKitAudioSessionActive = false
+
+        private func setCallKitAudioSessionActive(_ active: Bool) {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            callKitAudioSessionActive = active
+        }
+
+        private func isCallKitAudioSessionActive() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return callKitAudioSessionActive
+        }
 
         private func advanceAudioLifecycleGeneration() -> Int {
             stateLock.lock()
@@ -1032,12 +1044,52 @@ enum TelnyxPushLease {
             }
         }
 
-        // Internal (not file-private) so the XCTest target can exercise the recovery path.
-        func verifyAudioAfterConnection(for callUUID: UUID) {
-            // didActivate is asynchronous after CXAnswerCallAction.fulfill(). Verify shortly
-            // afterwards so either callback ordering converges on the same idempotent state.
+        /// Hands a session CallKit has already activated to WebRTC (VSDK-1396).
+        ///
+        /// Nothing here may depend on the app activating the session itself. Earlier code called
+        /// setActive(true) first and enabled WebRTC audio only if that succeeded, so one failed
+        /// call left the audio unit stopped for the whole call: no microphone capture and no
+        /// outbound RTP, on answered and outgoing calls alike.
+        fileprivate func enableWebRTCAudioForCallKitSession(
+            _ audioSession: AVAudioSession,
+            reason: String
+        ) {
+            // Normally a no-op: kept so a session that missed pre-activation setup still recovers.
+            configureCallAudioSession(reason: reason)
+
+            let rtcAudioSession = RTCAudioSession.sharedInstance()
+            // Tell WebRTC first, every time. This marks its session active and ends any
+            // interruption it recorded while CallKit took the session; WebRTC keeps capture
+            // stopped while it believes the session is interrupted.
+            rtcAudioSession.audioSessionDidActivate(audioSession)
+
+            rtcAudioSession.lockForConfiguration()
+            let wasAudioEnabled = rtcAudioSession.isAudioEnabled
+            do {
+                // WebRTC now sees the session as active, so this does not touch AVAudioSession. It
+                // only balances the activation count that didDeactivate's setActive(false) releases.
+                try rtcAudioSession.setActive(true)
+            } catch {
+                NSLog("TelnyxVoice: CallKit audio (\(reason)) setActive bookkeeping error: \(error)")
+            }
+            rtcAudioSession.isAudioEnabled = true
+            rtcAudioSession.unlockForConfiguration()
+
+            let route = audioSession.currentRoute
+            NSLog(
+                "TelnyxVoice: WebRTC audio enabled on CallKit session (\(reason)); wasEnabled=\(wasAudioEnabled) category=\(audioSession.category.rawValue) mode=\(audioSession.mode.rawValue) inputAvailable=\(audioSession.isInputAvailable) inputs=\(route.inputs.map { $0.portType.rawValue }) outputs=\(route.outputs.map { $0.portType.rawValue })"
+            )
+        }
+
+        private static let audioVerificationInterval: TimeInterval = 0.75
+        private static let audioVerificationMaxAttempts = 4
+
+        fileprivate func verifyAudioAfterConnection(for callUUID: UUID, attempt: Int = 1) {
+            // CallKit calls didActivate asynchronously, after the start or answer action is
+            // fulfilled. Check shortly afterwards so either ordering ends with WebRTC audio on.
             let verificationGeneration = currentAudioLifecycleGeneration()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + TelnyxCallKitManager.audioVerificationInterval) {
+                [weak self] in
                 guard let self,
                     self.currentAudioLifecycleGeneration() == verificationGeneration,
                     self.activeCalls[callUUID] != nil
@@ -1046,13 +1098,27 @@ enum TelnyxPushLease {
                 rtcAudioSession.lockForConfiguration()
                 let isAudioEnabled = rtcAudioSession.isAudioEnabled
                 rtcAudioSession.unlockForConfiguration()
+
                 if isAudioEnabled {
                     NSLog("TelnyxVoice: audio verification passed for \(callUUID)")
+                } else if self.isCallKitAudioSessionActive() {
+                    // CallKit activated the session but WebRTC audio was turned off afterwards.
+                    NSLog("TelnyxVoice: audio verification re-enabling WebRTC audio for \(callUUID)")
+                    self.enableWebRTCAudioForCallKitSession(
+                        AVAudioSession.sharedInstance(), reason: "connected-call verification")
+                } else if attempt < TelnyxCallKitManager.audioVerificationMaxAttempts {
+                    // Activating the session ourselves now would race CallKit's own activation.
+                    NSLog(
+                        "TelnyxVoice: audio verification waiting for CallKit activation for \(callUUID) (attempt \(attempt))"
+                    )
+                    self.verifyAudioAfterConnection(for: callUUID, attempt: attempt + 1)
                 } else if AVAudioSession.sharedInstance().category != .playAndRecord {
                     NSLog("TelnyxVoice: audio verification skipped for inactive CallKit session \(callUUID)")
                 } else {
-                    NSLog("TelnyxVoice: audio verification recovering disabled audio for \(callUUID)")
-                    self.activateWebRTCAudio(reason: "connected-call verification")
+                    NSLog(
+                        "TelnyxVoice: CallKit never activated audio for \(callUUID); activating directly"
+                    )
+                    self.activateWebRTCAudio(reason: "connected-call verification fallback")
                 }
             }
         }
@@ -1736,6 +1802,7 @@ enum TelnyxPushLease {
             NSLog("📞 TelnyxVoice: CALLKIT PROVIDER RESET - Provider: \(provider)")
             NSLog("TelnyxVoice: CallKit provider reset - ending all active calls")
             activeCalls.removeAll()
+            setCallKitAudioSessionActive(false)
             pendingAnswerActions.values.forEach { $0.fail() }
             pendingAnswerActions.removeAll()
             pendingHeldActions.values.forEach { $0.fail() }
@@ -1900,11 +1967,10 @@ enum TelnyxPushLease {
 
         public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
             NSLog("TelnyxVoice: Audio session activated by CallKit")
-            // Do not advance the audio lifecycle generation here. reportCallConnected schedules
-            // post-connection verification before CallKit delivers didActivate; bumping the
-            // generation would cancel that verification, so a failed activation would leave
-            // WebRTC audio disabled. didDeactivate and call end still invalidate stale work.
-            activateWebRTCAudio(audioSession, reason: "CallKit didActivate")
+            // No lifecycle generation bump here: a pending connected-call verification must survive
+            // activation so it can still repair audio. didDeactivate and call end invalidate it.
+            setCallKitAudioSessionActive(true)
+            enableWebRTCAudioForCallKitSession(audioSession, reason: "CallKit didActivate")
 
             // Emit audio session activated event to React Native
             CallKitBridge.shared?.emitAudioSessionEvent(
@@ -1919,6 +1985,7 @@ enum TelnyxPushLease {
         public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
             NSLog("TelnyxVoice: Audio session deactivated by CallKit")
             _ = advanceAudioLifecycleGeneration()
+            setCallKitAudioSessionActive(false)
 
             let rtcAudioSession = RTCAudioSession.sharedInstance()
 

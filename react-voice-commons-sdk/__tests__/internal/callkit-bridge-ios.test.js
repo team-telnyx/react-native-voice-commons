@@ -82,6 +82,12 @@ const didActivate = extractFunction(
   'public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession)'
 );
 const activateWebRTCAudio = extractFunction('fileprivate func activateWebRTCAudio(');
+const enableForCallKit = extractFunction('fileprivate func enableWebRTCAudioForCallKitSession(');
+const verifyAudio = extractFunction('fileprivate func verifyAudioAfterConnection(');
+const didDeactivate = extractFunction(
+  'public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession)'
+);
+const providerDidReset = extractFunction('public func providerDidReset(');
 const performIncomingRegistrationIfOwned = extractFunction(
   'fileprivate func performIncomingRegistrationIfOwned('
 );
@@ -98,33 +104,67 @@ describe('iOS CallKitBridge audio lifecycle', () => {
     expect(initialDisable).toBeGreaterThan(providerGuard);
   });
 
-  it('verifies audio only when no deferred answer action was fulfilled', () => {
-    expect(reportCallConnected).toContain('manager.verifyAudioAfterConnection(for: uuid)');
-    expect(reportCallConnected).toContain(
-      '} else {\n                manager.verifyAudioAfterConnection(for: uuid)'
-    );
-  });
-
-  it('verifies audio after fulfilling a deferred answer action', () => {
-    // Answered calls take the deferred-answer branch, so verification that only lives in the
-    // else branch never runs for them. Reporting connected must still schedule it after
-    // fulfilling the action, otherwise a call whose CallKit activation fails stays muted and
-    // sends no microphone RTP.
+  it('verifies audio once after connecting, for answered and outgoing calls alike', () => {
+    // VSDK-1396: answered calls fail the same way as outgoing ones, so the deferred-answer
+    // branch must not skip verification.
     const fulfilledIndex = reportCallConnected.indexOf('pendingAction.fulfill()');
-    const elseIndex = reportCallConnected.indexOf('} else {', fulfilledIndex);
-
-    expect(fulfilledIndex).toBeGreaterThanOrEqual(0);
-    expect(elseIndex).toBeGreaterThan(fulfilledIndex);
-    expect(reportCallConnected.slice(fulfilledIndex, elseIndex)).toContain(
+    const verifyIndex = reportCallConnected.indexOf(
       'manager.verifyAudioAfterConnection(for: uuid)'
     );
+
+    expect(fulfilledIndex).toBeGreaterThanOrEqual(0);
+    expect(verifyIndex).toBeGreaterThan(fulfilledIndex);
+    expect(countOccurrences(reportCallConnected, 'verifyAudioAfterConnection')).toBe(1);
+    expect(reportCallConnected).not.toContain('} else {');
   });
 
-  it('does not let CallKit activation discard the post-connection verification', () => {
-    // reportCallConnected schedules verification before didActivate can run. If activation
-    // advanced the lifecycle generation, that pending verification would be skipped and a
-    // failed activation would leave the microphone disabled.
+  it('hands every CallKit activation to WebRTC without depending on its own setActive', () => {
+    expect(didActivate).toContain('setCallKitAudioSessionActive(true)');
+    expect(didActivate).toContain('enableWebRTCAudioForCallKitSession(audioSession');
+    expect(didActivate).not.toContain('activateWebRTCAudio(');
+    // A pending connected-call verification must survive activation.
     expect(didActivate).not.toContain('advanceAudioLifecycleGeneration');
+
+    // WebRTC is told about the activation first and unconditionally: it clears a stale
+    // interruption, which otherwise keeps capture stopped.
+    const didActivateIndex = enableForCallKit.indexOf('audioSessionDidActivate(audioSession)');
+    const lockIndex = enableForCallKit.indexOf('lockForConfiguration()');
+    expect(didActivateIndex).toBeGreaterThanOrEqual(0);
+    expect(lockIndex).toBeGreaterThan(didActivateIndex);
+    expect(enableForCallKit).not.toContain('if activationSucceeded');
+    expect(enableForCallKit).not.toContain('if !wasAudioEnabled');
+
+    // Audio is enabled whatever the bookkeeping setActive call returns.
+    const catchIndex = enableForCallKit.indexOf('} catch {');
+    const enableIndex = enableForCallKit.indexOf('rtcAudioSession.isAudioEnabled = true');
+    expect(catchIndex).toBeGreaterThanOrEqual(0);
+    expect(enableIndex).toBeGreaterThan(catchIndex);
+  });
+
+  it('tracks whether CallKit currently owns an active audio session', () => {
+    expect(didDeactivate).toContain('setCallKitAudioSessionActive(false)');
+    expect(providerDidReset).toContain('setCallKitAudioSessionActive(false)');
+  });
+
+  it('waits for CallKit activation before activating the session itself', () => {
+    const passedIndex = verifyAudio.indexOf('audio verification passed');
+    const callKitActiveIndex = verifyAudio.indexOf('self.isCallKitAudioSessionActive()');
+    const retryIndex = verifyAudio.indexOf(
+      'attempt < TelnyxCallKitManager.audioVerificationMaxAttempts'
+    );
+    const fallbackIndex = verifyAudio.indexOf('self.activateWebRTCAudio(');
+
+    expect(passedIndex).toBeGreaterThanOrEqual(0);
+    expect(callKitActiveIndex).toBeGreaterThan(passedIndex);
+    expect(retryIndex).toBeGreaterThan(callKitActiveIndex);
+    expect(fallbackIndex).toBeGreaterThan(retryIndex);
+    expect(verifyAudio).toContain(
+      'self.verifyAudioAfterConnection(for: callUUID, attempt: attempt + 1)'
+    );
+    // Repairing a CallKit-activated session goes through the CallKit path, not a new activation.
+    expect(verifyAudio.slice(callKitActiveIndex, retryIndex)).toContain(
+      'self.enableWebRTCAudioForCallKitSession('
+    );
   });
 
   it('does not report audio enabled when activation fails', () => {
