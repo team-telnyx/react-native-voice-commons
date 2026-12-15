@@ -119,6 +119,56 @@ describe('OutboundAudioMonitor', () => {
     await tick(5);
     expect(readPacketCounts).toHaveBeenCalledTimes(calls);
   });
+
+  it('discards a read still pending across a stop and restart', async () => {
+    let resolveOldRead!: (counts: AudioPacketCounts) => void;
+    const readPacketCounts = jest
+      .fn<Promise<AudioPacketCounts | null>, []>()
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveOldRead = resolve)))
+      .mockResolvedValueOnce({ sent: 100, received: 200 })
+      .mockResolvedValue({ sent: 150, received: 250 });
+    const onStall = jest.fn();
+    const monitor = new OutboundAudioMonitor({
+      readPacketCounts,
+      isMuted: () => false,
+      onStall,
+      intervalMs: INTERVAL,
+    });
+
+    monitor.start();
+    await tick();
+    monitor.stop();
+    monitor.start();
+    resolveOldRead({ sent: 100, received: 100 });
+
+    await tick();
+    expect(readPacketCounts).toHaveBeenCalledTimes(2);
+    expect(onStall).not.toHaveBeenCalled();
+
+    await tick();
+    expect(readPacketCounts).toHaveBeenCalledTimes(3);
+    expect(onStall).not.toHaveBeenCalled();
+    monitor.stop();
+  });
+
+  it('keeps one polling loop when restarted from a stall report', async () => {
+    const { monitor, readPacketCounts, onStall } = createMonitor([
+      { sent: 0, received: 0 },
+      { sent: 0, received: 50 },
+      { sent: 50, received: 100 },
+    ]);
+    onStall.mockImplementationOnce(() => {
+      monitor.stop();
+      monitor.start();
+    });
+    monitor.start();
+    await tick(2);
+    expect(onStall).toHaveBeenCalledTimes(1);
+
+    await tick();
+    expect(readPacketCounts).toHaveBeenCalledTimes(3);
+    monitor.stop();
+  });
 });
 
 describe('readAudioPacketCounts', () => {

@@ -37,6 +37,7 @@ export class OutboundAudioMonitor {
   private stalledIntervals = 0;
   private reports = 0;
   private running = false;
+  private generation = 0;
 
   constructor(private readonly options: OutboundAudioMonitorOptions) {
     this.intervalMs = options.intervalMs ?? OUTBOUND_AUDIO_CHECK_INTERVAL_MS;
@@ -54,6 +55,7 @@ export class OutboundAudioMonitor {
       return;
     }
     this.running = true;
+    this.generation += 1;
     this.previous = null;
     this.stalledIntervals = 0;
     this.reports = 0;
@@ -62,6 +64,7 @@ export class OutboundAudioMonitor {
 
   stop(): void {
     this.running = false;
+    this.generation += 1;
     this.previous = null;
     if (this.timer) {
       clearTimeout(this.timer);
@@ -80,6 +83,8 @@ export class OutboundAudioMonitor {
       return;
     }
 
+    // A read can outlive stop() and start(); its result belongs to the old active period.
+    const generation = this.generation;
     let counts: AudioPacketCounts | null = null;
     try {
       counts = await this.options.readPacketCounts();
@@ -87,10 +92,10 @@ export class OutboundAudioMonitor {
       counts = null;
     }
 
-    if (this.running && counts) {
+    if (counts && generation === this.generation) {
       this.evaluate(counts);
     }
-    if (this.running) {
+    if (generation === this.generation) {
       this.schedule();
     }
   }
