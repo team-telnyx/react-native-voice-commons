@@ -23,7 +23,7 @@
 - Fix iOS calls that could connect without sending microphone audio. WebRTC audio now turns on every time CallKit activates the audio session; before, one failed activation call left it off for the whole call. Answered calls now also get the audio check that outgoing calls had.
 - Fix iOS calls that could stay silent after a hold. Hold and resume no longer wait for the server before CallKit can reactivate audio, and audio is checked after resuming. If the server rejects the change, CallKit returns to the previous state.
 - Keep a dropped call reconnecting when the app goes inactive or to the background, for example when Control Center is opened. If the call can't be recovered in time, the app returns to its normal connection handling.
-- Keep pending push details separate for each call on iOS and Android, so a second push can't replace or clear the first call's details.
+- Clear pending push details only for the call they belong to on iOS and Android, so finishing an older call can't erase a newer call's details. Android also keeps pending push details by call ID; on iOS a new push still replaces the previous one.
 
 ### Security
 
