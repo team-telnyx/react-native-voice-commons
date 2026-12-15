@@ -1,6 +1,43 @@
 import Foundation
 import React
 
+/// Keys and lifetime for push data that is consumed by the connection answering a VoIP push.
+///
+/// A push payload carries routing hints (`voice_sdk_id`) and the attach metadata for the
+/// pending call. Those values belong to the CallKit call that is answering that push, so
+/// they are stored together with the owning call ID and an issuance timestamp. Readers
+/// ignore expired leases and cleanup only removes the lease owned by the call being
+/// finished. This keeps a later ordinary login from inheriting a stale push identity.
+enum TelnyxPushLease {
+    static let actionKey = "pending_push_action"
+    static let metadataKey = "pending_push_metadata"
+    static let voipPushKey = "pending_voip_push"
+    static let voipActionKey = "pending_voip_action"
+    static let ownerKey = "pending_push_owner_call_id"
+    static let pushCallIdKey = "pending_push_call_id"
+    static let issuedAtKey = "pending_push_issued_at"
+    static let callKitUUIDKey = "@pending_callkit_uuid"
+    static let callKitAnswerKey = "pending_callkit_answer"
+
+    /// Upper bound for a push lease that never reaches a terminal CallKit outcome. Normal
+    /// flows are cleared explicitly when the push-answer connection completes, ends, is
+    /// rejected, times out, or fails; this only prevents an abandoned lease from surviving
+    /// indefinitely across app restarts.
+    static let ttl: TimeInterval = 600
+
+    static let allKeys = [
+        actionKey,
+        metadataKey,
+        voipPushKey,
+        voipActionKey,
+        ownerKey,
+        pushCallIdKey,
+        issuedAtKey,
+        callKitUUIDKey,
+        callKitAnswerKey,
+    ]
+}
+
 #if os(iOS)
     import CallKit
     import AVFoundation
@@ -73,6 +110,7 @@ import React
                 "CallKitDidPerformAnswerCallAction",
                 "CallKitDidPerformEndCallAction",
                 "CallKitDidPerformHeldCallAction",
+                "CallKitDidPerformSetMutedCallAction",
                 "CallKitDidReceivePush",
                 "AudioSessionActivated",
                 "AudioSessionDeactivated",
@@ -120,6 +158,15 @@ import React
                 "callData": callData ?? [:],
             ]
             sendEvent(withName: "CallKitDidPerformHeldCallAction", body: eventData)
+            return true
+        }
+
+        @discardableResult
+        public func emitMutedCallEvent(callUUID: UUID, isMuted: Bool) -> Bool {
+            guard hasListeners else { return false }
+            sendEvent(
+                withName: "CallKitDidPerformSetMutedCallAction",
+                body: ["callUUID": callUUID.uuidString, "isMuted": isMuted])
             return true
         }
 
@@ -258,19 +305,13 @@ import React
 
             let manager = getCallKitManager()
             let completeAction = {
-                guard let action = manager.pendingHeldActions.removeValue(forKey: uuid) else {
+                guard manager.heldActionsAwaitingSignaling.removeValue(forKey: uuid) != nil else {
                     reject("NO_PENDING_HELD_ACTION", "No pending held action for UUID", nil)
                     return
                 }
 
-                if success {
-                    if var callData = manager.activeCalls[uuid] {
-                        callData["isOnHold"] = action.isOnHold
-                        manager.activeCalls[uuid] = callData
-                    }
-                    action.fulfill()
-                } else {
-                    action.fail()
+                if !success {
+                    NSLog("TelnyxVoice: held-state signaling failed for \(uuid)")
                 }
                 resolve(["success": success, "callUUID": callUUID])
             }
@@ -402,6 +443,7 @@ import React
 
             callController.request(transaction) { error in
                 if let error = error {
+                    manager.clearPendingPushData(for: callUUID)
                     reject("ANSWER_CALL_ERROR", error.localizedDescription, error)
                 } else {
                     resolve(["success": true, "callUUID": callUUID])
@@ -446,11 +488,28 @@ import React
             if let pendingAction = manager.pendingAnswerActions.removeValue(forKey: uuid) {
                 NSLog("TelnyxVoice: reportCallConnected - fulfilling deferred CXAnswerCallAction")
                 pendingAction.fulfill()
-            } else {
-                manager.verifyAudioAfterConnection(for: uuid)
             }
+            // Answered calls need this as much as outgoing ones: CallKit activates the session
+            // asynchronously after fulfill(), and the verification waits for that activation.
+            manager.verifyAudioAfterConnection(for: uuid)
+
+            // The push-answer connection has consumed its push metadata.
+            manager.clearPendingPushData(for: callUUID)
 
             resolve(["success": true])
+        }
+
+        @objc func restartAudioDevice(
+            _ callUUID: String, reason: String,
+            resolver resolve: @escaping RCTPromiseResolveBlock,
+            rejecter reject: @escaping RCTPromiseRejectBlock
+        ) {
+            let uuid = UUID(uuidString: callUUID)
+            DispatchQueue.main.async {
+                let restarted = self.getCallKitManager().restartWebRTCAudio(
+                    for: uuid, reason: reason)
+                resolve(["restarted": restarted])
+            }
         }
 
         #if DEBUG
@@ -492,7 +551,8 @@ import React
             provider.reportCall(with: uuid, endedAt: Date(), reason: endReason)
             manager.activeCalls.removeValue(forKey: uuid)
             manager.pendingAnswerActions.removeValue(forKey: uuid)?.fail()
-            manager.pendingHeldActions.removeValue(forKey: uuid)?.fail()
+            manager.heldActionsAwaitingSignaling.removeValue(forKey: uuid)
+            manager.clearPendingPushData(for: callUUID)
             resolve(["success": true])
         }
 
@@ -756,9 +816,25 @@ import React
         public lazy var activeCalls = LockedDictionary<UUID, [String: Any]>(lock: stateLock)
         public lazy var pendingAnswerActions = LockedDictionary<UUID, CXAnswerCallAction>(
             lock: stateLock)
-        public lazy var pendingHeldActions = LockedDictionary<UUID, CXSetHeldCallAction>(
+        // isOnHold already applied in CallKit, until JS reports the server result.
+        public lazy var heldActionsAwaitingSignaling = LockedDictionary<UUID, Bool>(
             lock: stateLock)
         private var audioLifecycleGeneration = 0
+        // True between CallKit's didActivate and didDeactivate. While it is false the app must not
+        // activate the session itself: CallKit owns activation and grants it call priority.
+        private var callKitAudioSessionActive = false
+
+        private func setCallKitAudioSessionActive(_ active: Bool) {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            callKitAudioSessionActive = active
+        }
+
+        private func isCallKitAudioSessionActive() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return callKitAudioSessionActive
+        }
 
         private func advanceAudioLifecycleGeneration() -> Int {
             stateLock.lock()
@@ -986,11 +1062,52 @@ import React
             }
         }
 
-        fileprivate func verifyAudioAfterConnection(for callUUID: UUID) {
-            // didActivate is asynchronous after CXAnswerCallAction.fulfill(). Verify shortly
-            // afterwards so either callback ordering converges on the same idempotent state.
+        /// Hands a session CallKit has already activated to WebRTC (VSDK-1396).
+        ///
+        /// Nothing here may depend on the app activating the session itself. Earlier code called
+        /// setActive(true) first and enabled WebRTC audio only if that succeeded, so one failed
+        /// call left the audio unit stopped for the whole call: no microphone capture and no
+        /// outbound RTP, on answered and outgoing calls alike.
+        fileprivate func enableWebRTCAudioForCallKitSession(
+            _ audioSession: AVAudioSession,
+            reason: String
+        ) {
+            // Normally a no-op: kept so a session that missed pre-activation setup still recovers.
+            configureCallAudioSession(reason: reason)
+
+            let rtcAudioSession = RTCAudioSession.sharedInstance()
+            // Tell WebRTC first, every time. This marks its session active and ends any
+            // interruption it recorded while CallKit took the session; WebRTC keeps capture
+            // stopped while it believes the session is interrupted.
+            rtcAudioSession.audioSessionDidActivate(audioSession)
+
+            rtcAudioSession.lockForConfiguration()
+            let wasAudioEnabled = rtcAudioSession.isAudioEnabled
+            do {
+                // WebRTC now sees the session as active, so this does not touch AVAudioSession. It
+                // only balances the activation count that didDeactivate's setActive(false) releases.
+                try rtcAudioSession.setActive(true)
+            } catch {
+                NSLog("TelnyxVoice: CallKit audio (\(reason)) setActive bookkeeping error: \(error)")
+            }
+            rtcAudioSession.isAudioEnabled = true
+            rtcAudioSession.unlockForConfiguration()
+
+            let route = audioSession.currentRoute
+            NSLog(
+                "TelnyxVoice: WebRTC audio enabled on CallKit session (\(reason)); wasEnabled=\(wasAudioEnabled) category=\(audioSession.category.rawValue) mode=\(audioSession.mode.rawValue) inputAvailable=\(audioSession.isInputAvailable) inputs=\(route.inputs.map { $0.portType.rawValue }) outputs=\(route.outputs.map { $0.portType.rawValue })"
+            )
+        }
+
+        private static let audioVerificationInterval: TimeInterval = 0.75
+        private static let audioVerificationMaxAttempts = 4
+
+        fileprivate func verifyAudioAfterConnection(for callUUID: UUID, attempt: Int = 1) {
+            // CallKit calls didActivate asynchronously, after the start or answer action is
+            // fulfilled. Check shortly afterwards so either ordering ends with WebRTC audio on.
             let verificationGeneration = currentAudioLifecycleGeneration()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + TelnyxCallKitManager.audioVerificationInterval) {
+                [weak self] in
                 guard let self,
                     self.currentAudioLifecycleGeneration() == verificationGeneration,
                     self.activeCalls[callUUID] != nil
@@ -999,15 +1116,77 @@ import React
                 rtcAudioSession.lockForConfiguration()
                 let isAudioEnabled = rtcAudioSession.isAudioEnabled
                 rtcAudioSession.unlockForConfiguration()
+
                 if isAudioEnabled {
                     NSLog("TelnyxVoice: audio verification passed for \(callUUID)")
+                } else if self.isCallKitAudioSessionActive() {
+                    // CallKit activated the session but WebRTC audio was turned off afterwards.
+                    NSLog("TelnyxVoice: audio verification re-enabling WebRTC audio for \(callUUID)")
+                    self.enableWebRTCAudioForCallKitSession(
+                        AVAudioSession.sharedInstance(), reason: "connected-call verification")
+                } else if attempt < TelnyxCallKitManager.audioVerificationMaxAttempts {
+                    // Activating the session ourselves now would race CallKit's own activation.
+                    NSLog(
+                        "TelnyxVoice: audio verification waiting for CallKit activation for \(callUUID) (attempt \(attempt))"
+                    )
+                    self.verifyAudioAfterConnection(for: callUUID, attempt: attempt + 1)
                 } else if AVAudioSession.sharedInstance().category != .playAndRecord {
                     NSLog("TelnyxVoice: audio verification skipped for inactive CallKit session \(callUUID)")
                 } else {
-                    NSLog("TelnyxVoice: audio verification recovering disabled audio for \(callUUID)")
-                    self.activateWebRTCAudio(reason: "connected-call verification")
+                    NSLog(
+                        "TelnyxVoice: CallKit never activated audio for \(callUUID); activating directly"
+                    )
+                    self.activateWebRTCAudio(reason: "connected-call verification fallback")
                 }
             }
+        }
+
+        /// Starts each call with WebRTC audio off, as the native SDK does, so capture waits for
+        /// CallKit's didActivate. Skipped while CallKit has a session active for another call.
+        fileprivate func resetWebRTCAudioForNewCall(reason: String) {
+            guard !isCallKitAudioSessionActive() else { return }
+            let rtcAudioSession = RTCAudioSession.sharedInstance()
+            rtcAudioSession.lockForConfiguration()
+            let wasAudioEnabled = rtcAudioSession.isAudioEnabled
+            rtcAudioSession.isAudioEnabled = false
+            rtcAudioSession.unlockForConfiguration()
+            if wasAudioEnabled {
+                NSLog("TelnyxVoice: WebRTC audio was still enabled at \(reason); reset until CallKit activates")
+            }
+        }
+
+        /// Rebuilds WebRTC's audio unit on the active CallKit session.
+        fileprivate func restartWebRTCAudio(for callUUID: UUID?, reason: String) -> Bool {
+            let audioSession = AVAudioSession.sharedInstance()
+            guard isCallKitAudioSessionActive() else {
+                NSLog(
+                    "TelnyxVoice: audio restart (\(reason)) skipped: CallKit audio session is not active"
+                )
+                if let callUUID {
+                    verifyAudioAfterConnection(for: callUUID)
+                }
+                return false
+            }
+
+            let rtcAudioSession = RTCAudioSession.sharedInstance()
+            rtcAudioSession.lockForConfiguration()
+            let wasAudioEnabled = rtcAudioSession.isAudioEnabled
+            rtcAudioSession.isAudioEnabled = false
+            rtcAudioSession.unlockForConfiguration()
+
+            // Balanced pair: also clears any stale WebRTC interruption.
+            rtcAudioSession.audioSessionDidDeactivate(audioSession)
+            rtcAudioSession.audioSessionDidActivate(audioSession)
+
+            rtcAudioSession.lockForConfiguration()
+            rtcAudioSession.isAudioEnabled = true
+            rtcAudioSession.unlockForConfiguration()
+
+            let route = audioSession.currentRoute
+            NSLog(
+                "TelnyxVoice: WebRTC audio restarted (\(reason)); wasEnabled=\(wasAudioEnabled) category=\(audioSession.category.rawValue) mode=\(audioSession.mode.rawValue) inputAvailable=\(audioSession.isInputAvailable) inputs=\(route.inputs.map { $0.portType.rawValue }) outputs=\(route.outputs.map { $0.portType.rawValue })"
+            )
+            return true
         }
 
         #if DEBUG
@@ -1086,7 +1265,7 @@ import React
                 self.activeCalls.removeValue(forKey: callUUID)
 
                 self.pendingAnswerActions.removeValue(forKey: callUUID)?.fail()
-                self.pendingHeldActions.removeValue(forKey: callUUID)?.fail()
+                self.heldActionsAwaitingSignaling.removeValue(forKey: callUUID)
 
                 completion?()
             }
@@ -1146,7 +1325,7 @@ import React
                 self.activeCalls.removeValue(forKey: callUUID)
 
                 self.pendingAnswerActions.removeValue(forKey: callUUID)?.fail()
-                self.pendingHeldActions.removeValue(forKey: callUUID)?.fail()
+                self.heldActionsAwaitingSignaling.removeValue(forKey: callUUID)
 
                 NSLog("TelnyxVoice: Ended stale CallKit call for missed call UUID: \(callUUID)")
                 self.clearPendingPushData(for: callId)
@@ -1249,42 +1428,187 @@ import React
             return true
         }
 
-        fileprivate func clearPendingPushData(for callId: String?) {
+        func clearPendingPushData(for callId: String?) {
+            pendingVoipPushLock.lock()
+            defer { pendingVoipPushLock.unlock() }
+
             if hasPendingPushData(forDifferentCallThan: callId) {
-                NSLog("TelnyxVoice: Skipping pending push cleanup for missed call; pending data belongs to a different call")
+                NSLog(
+                    "TelnyxVoice: Skipping pending push cleanup; pending data belongs to a different call"
+                )
                 return
             }
 
-            UserDefaults.standard.removeObject(forKey: "pending_push_action")
-            UserDefaults.standard.removeObject(forKey: "pending_push_metadata")
-            UserDefaults.standard.removeObject(forKey: "pending_voip_push")
-            UserDefaults.standard.removeObject(forKey: "pending_voip_action")
-            UserDefaults.standard.removeObject(forKey: "@pending_callkit_uuid")
+            clearPendingPushKeysLocked()
+        }
+
+        /// Caller must hold `pendingVoipPushLock`.
+        private func clearPendingPushKeysLocked() {
+            TelnyxPushLease.allKeys.forEach {
+                UserDefaults.standard.removeObject(forKey: $0)
+            }
             UserDefaults.standard.synchronize()
         }
 
-        private func hasPendingPushData(forDifferentCallThan missedCallId: String?) -> Bool {
-            guard let missedCallId = missedCallId, !missedCallId.isEmpty else {
+        private func hasPendingPushData(forDifferentCallThan callId: String?) -> Bool {
+            guard let callId = callId, !callId.isEmpty else {
                 return false
             }
 
-            let pendingIds = [
-                pendingCallId(fromJsonForKey: "pending_push_metadata"),
-                pendingCallId(fromJsonForKey: "pending_voip_push"),
-                UserDefaults.standard.string(forKey: "@pending_callkit_uuid"),
-            ].compactMap { $0 }
-
-            return pendingIds.contains {
-                !$0.isEmpty && $0.caseInsensitiveCompare(missedCallId) != .orderedSame
+            let pendingIds = pendingPushIdentitiesLocked()
+            guard !pendingIds.isEmpty else {
+                return false
             }
+
+            // A push lease is known by the CallKit UUID of the call answering it and by the
+            // Telnyx call id carried in its payload. It belongs to `callId` when any of those
+            // identities matches; only a lease with no matching identity is foreign.
+            return !pendingIds.contains(where: {
+                $0.caseInsensitiveCompare(callId) == .orderedSame
+            })
+        }
+
+        /// Only authoritative lease identities may authorize delete-all cleanup.
+        /// Legacy payload/UUID slots can still contain a different, older push.
+        /// Caller must hold `pendingVoipPushLock`.
+        private func pendingPushIdentitiesLocked() -> [String] {
+            let leaseIds = [
+                UserDefaults.standard.string(forKey: TelnyxPushLease.ownerKey),
+                UserDefaults.standard.string(forKey: TelnyxPushLease.pushCallIdKey),
+            ].compactMap { $0 }.filter { !$0.isEmpty }
+            if !leaseIds.isEmpty {
+                return leaseIds
+            }
+            // Older SDKs did not record an owner. Prefer the current action's
+            // metadata over an unrelated VoIP payload or global CallKit UUID.
+            if let metadataId = pendingCallId(fromJsonForKey: TelnyxPushLease.metadataKey) {
+                return [metadataId]
+            }
+            if let voipId = pendingCallId(fromJsonForKey: TelnyxPushLease.voipPushKey) {
+                return [voipId]
+            }
+            return [UserDefaults.standard.string(forKey: TelnyxPushLease.callKitUUIDKey)]
+                .compactMap { $0 }.filter { !$0.isEmpty }
         }
 
         /// Stores a push under the lock that `clearPendingVoipPush(ifMatches:)` holds, so a new push
         /// can't land between that method's check and its delete.
-        fileprivate func writePendingVoipPush(_ json: String) {
+        fileprivate func storePendingPushAction(
+            action: String = "incoming_call",
+            metadata: String,
+            ownerCallId: String,
+            pushCallId: String?
+        ) {
             pendingVoipPushLock.lock()
             defer { pendingVoipPushLock.unlock() }
+
+            if hasPendingPushData(forDifferentCallThan: ownerCallId) {
+                clearPendingPushKeysLocked()
+            }
+            UserDefaults.standard.set(action, forKey: TelnyxPushLease.actionKey)
+            UserDefaults.standard.set(metadata, forKey: TelnyxPushLease.metadataKey)
+            recordPendingPushLeaseLocked(ownerCallId: ownerCallId, pushCallId: pushCallId)
+        }
+
+        /// Replaces push data supplied by JavaScript. The caller has no CallKit identity to
+        /// attach, so any previous owner is dropped and the new lease is timestamped.
+        func replacePendingPushAction(action: String, metadata: String) {
+            pendingVoipPushLock.lock()
+            defer { pendingVoipPushLock.unlock() }
+
+            UserDefaults.standard.set(action, forKey: TelnyxPushLease.actionKey)
+            UserDefaults.standard.set(metadata, forKey: TelnyxPushLease.metadataKey)
+            recordPendingPushLeaseLocked(ownerCallId: nil, pushCallId: nil)
+        }
+
+        /// Drops the action a JavaScript consumer just handled. The VoIP payload of a
+        /// still-answering call is left alone so it can keep owning its CallKit identity.
+        func clearPendingPushAction() {
+            pendingVoipPushLock.lock()
+            defer { pendingVoipPushLock.unlock() }
+
+            UserDefaults.standard.removeObject(forKey: TelnyxPushLease.actionKey)
+            UserDefaults.standard.removeObject(forKey: TelnyxPushLease.metadataKey)
+
+            // Keep a VoIP payload that still belongs to a ringing CallKit call; its owner
+            // bookkeeping must survive until that call finishes. With no payload left the
+            // lease has been fully consumed, so drop the remaining bookkeeping too.
+            if UserDefaults.standard.string(forKey: TelnyxPushLease.voipPushKey) == nil {
+                UserDefaults.standard.removeObject(forKey: TelnyxPushLease.ownerKey)
+                UserDefaults.standard.removeObject(forKey: TelnyxPushLease.pushCallIdKey)
+                UserDefaults.standard.removeObject(forKey: TelnyxPushLease.issuedAtKey)
+            }
+            UserDefaults.standard.synchronize()
+        }
+
+        /// Publish the entire accepted push lease under the cleanup lock. No reader
+        /// can observe B's owner/metadata paired with A's payload or CallKit UUID.
+        fileprivate func writePendingVoipPush(
+            _ json: String, metadata: String, ownerCallId: String, pushCallId: String?
+        ) {
+            pendingVoipPushLock.lock()
+            defer { pendingVoipPushLock.unlock() }
+
+            if hasPendingPushData(forDifferentCallThan: ownerCallId) {
+                clearPendingPushKeysLocked()
+            }
+            UserDefaults.standard.set("incoming_call", forKey: TelnyxPushLease.actionKey)
+            UserDefaults.standard.set(metadata, forKey: TelnyxPushLease.metadataKey)
             UserDefaults.standard.set(json, forKey: "pending_voip_push")
+            UserDefaults.standard.set(ownerCallId, forKey: TelnyxPushLease.callKitUUIDKey)
+            recordPendingPushLeaseLocked(ownerCallId: ownerCallId, pushCallId: pushCallId)
+        }
+
+        /// Caller must hold `pendingVoipPushLock`.
+        private func recordPendingPushLeaseLocked(ownerCallId: String?, pushCallId: String?) {
+            if let ownerCallId = ownerCallId, !ownerCallId.isEmpty {
+                UserDefaults.standard.set(ownerCallId, forKey: TelnyxPushLease.ownerKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: TelnyxPushLease.ownerKey)
+            }
+            if let pushCallId = pushCallId, !pushCallId.isEmpty {
+                UserDefaults.standard.set(pushCallId, forKey: TelnyxPushLease.pushCallIdKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: TelnyxPushLease.pushCallIdKey)
+            }
+            UserDefaults.standard.set(
+                Date().timeIntervalSince1970, forKey: TelnyxPushLease.issuedAtKey)
+            UserDefaults.standard.synchronize()
+        }
+
+        struct PendingPushSnapshot {
+            let action: String?
+            let metadata: String?
+            let voipPush: String?
+        }
+
+        /// Returns the push data for the push-answer connection. An expired lease is cleared
+        /// instead of being handed to a later, unrelated connection.
+        func pendingPushSnapshot() -> PendingPushSnapshot {
+            pendingVoipPushLock.lock()
+            defer { pendingVoipPushLock.unlock() }
+
+            if pendingPushLeaseExpiredLocked() {
+                NSLog("TelnyxVoice: Discarding expired pending push data")
+                clearPendingPushKeysLocked()
+                return PendingPushSnapshot(action: nil, metadata: nil, voipPush: nil)
+            }
+
+            return PendingPushSnapshot(
+                action: UserDefaults.standard.string(forKey: TelnyxPushLease.actionKey),
+                metadata: UserDefaults.standard.string(forKey: TelnyxPushLease.metadataKey),
+                voipPush: UserDefaults.standard.string(forKey: TelnyxPushLease.voipPushKey)
+            )
+        }
+
+        /// Caller must hold `pendingVoipPushLock`.
+        private func pendingPushLeaseExpiredLocked(now: Date = Date()) -> Bool {
+            let issuedAt = UserDefaults.standard.double(forKey: TelnyxPushLease.issuedAtKey)
+            guard issuedAt > 0 else {
+                return false
+            }
+
+            return now.timeIntervalSince1970 - issuedAt > TelnyxPushLease.ttl
         }
 
         /// Clears the stored push only if it still belongs to `callId`. Checking and deleting in
@@ -1297,8 +1621,11 @@ import React
             guard UserDefaults.standard.string(forKey: "pending_voip_push") != nil else {
                 return false
             }
-            if let pendingId = pendingCallId(fromJsonForKey: "pending_voip_push"),
-                pendingId.caseInsensitiveCompare(callId) != .orderedSame
+            let pendingIds = pendingPushIdentitiesLocked()
+            if !pendingIds.isEmpty,
+                !pendingIds.contains(where: {
+                    $0.caseInsensitiveCompare(callId) == .orderedSame
+                })
             {
                 return false
             }
@@ -1461,22 +1788,6 @@ import React
                 return
             }
 
-            // Store the VoIP push data for VoicePnBridge (same format as AppDelegate was using)
-            do {
-                let jsonData = try JSONSerialization.data(withJSONObject: payload.dictionaryPayload)
-                let jsonString = String(data: jsonData, encoding: .utf8) ?? ""
-
-                UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
-                UserDefaults.standard.set(jsonString, forKey: "pending_push_metadata")
-                UserDefaults.standard.synchronize()
-                NSLog("TelnyxVoice: Stored VoIP push data for VoicePnBridge")
-            } catch {
-                NSLog("TelnyxVoice: Error converting VoIP payload to JSON: \(error)")
-                UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
-                UserDefaults.standard.set("{}", forKey: "pending_push_metadata")
-                UserDefaults.standard.synchronize()
-            }
-
             let callUUID = UUID()
             var caller = "Unknown Caller"
             var callId: String?
@@ -1493,6 +1804,29 @@ import React
                 callId =
                     payload.dictionaryPayload["call_id"] as? String ?? payload.dictionaryPayload[
                         "callId"] as? String
+            }
+
+            // Scope the push payload to the CallKit call that answers it. The stored
+            // voice_sdk_id/attach metadata must not outlive this push-answer connection.
+            do {
+                let jsonData = try JSONSerialization.data(withJSONObject: payload.dictionaryPayload)
+                let jsonString = String(data: jsonData, encoding: .utf8) ?? ""
+
+                storePendingPushAction(
+                    action: "incoming_call",
+                    metadata: jsonString,
+                    ownerCallId: callUUID.uuidString,
+                    pushCallId: callId
+                )
+                NSLog("TelnyxVoice: Stored VoIP push data for VoicePnBridge")
+            } catch {
+                NSLog("TelnyxVoice: Error converting VoIP payload to JSON: \(error)")
+                storePendingPushAction(
+                    action: "incoming_call",
+                    metadata: "{}",
+                    ownerCallId: callUUID.uuidString,
+                    pushCallId: callId
+                )
             }
 
             activeCalls[callUUID] = [
@@ -1517,6 +1851,7 @@ import React
                 if let error = error {
                     NSLog("TelnyxVoice: CallKit error: \(error.localizedDescription)")
                     self?.activeCalls.removeValue(forKey: callUUID)
+                    self?.clearPendingPushData(for: callUUID.uuidString)
                 } else {
                     self?.markCallKitRegistered(callUUID)
                     NSLog("TelnyxVoice: CallKit incoming call reported successfully")
@@ -1533,10 +1868,11 @@ import React
             NSLog("📞 TelnyxVoice: CALLKIT PROVIDER RESET - Provider: \(provider)")
             NSLog("TelnyxVoice: CallKit provider reset - ending all active calls")
             activeCalls.removeAll()
+            setCallKitAudioSessionActive(false)
             pendingAnswerActions.values.forEach { $0.fail() }
             pendingAnswerActions.removeAll()
-            pendingHeldActions.values.forEach { $0.fail() }
-            pendingHeldActions.removeAll()
+            heldActionsAwaitingSignaling.removeAll()
+            clearPendingPushData(for: nil)
         }
 
         public func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
@@ -1562,6 +1898,7 @@ import React
                 return
             }
 
+            resetWebRTCAudioForNewCall(reason: "CXAnswerCallAction")
             configureCallAudioSession(reason: "CXAnswerCallAction")
 
             // Check if this is a programmatic answer (call already answered in WebRTC)
@@ -1599,8 +1936,8 @@ import React
                 return
             }
 
-            guard pendingHeldActions[action.callUUID] == nil else {
-                NSLog("TelnyxVoice: Failing duplicate held action for UUID: \(action.callUUID)")
+            guard heldActionsAwaitingSignaling[action.callUUID] == nil else {
+                NSLog("TelnyxVoice: Failing held action while signaling is pending for UUID: \(action.callUUID)")
                 action.fail()
                 return
             }
@@ -1611,7 +1948,7 @@ import React
                 configureCallAudioSession(reason: "CXSetHeldCallAction resume")
             }
 
-            pendingHeldActions[action.callUUID] = action
+            heldActionsAwaitingSignaling[action.callUUID] = action.isOnHold
             let emitted = CallKitBridge.shared?.emitHeldCallEvent(
                 callUUID: action.callUUID,
                 isOnHold: action.isOnHold,
@@ -1619,20 +1956,34 @@ import React
             ) ?? false
 
             guard emitted else {
-                pendingHeldActions.removeValue(forKey: action.callUUID)
+                heldActionsAwaitingSignaling.removeValue(forKey: action.callUUID)
                 action.fail()
                 return
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak action] in
-                guard let self = self, let action = action,
-                    self.pendingHeldActions[action.callUUID] === action
-                else { return }
-
-                NSLog("TelnyxVoice: Held action timed out for UUID: \(action.callUUID)")
-                self.pendingHeldActions.removeValue(forKey: action.callUUID)
-                action.fail()
+            // Fulfil now like the native SDK: CallKit only reactivates audio on resume after this.
+            if var callData = activeCalls[action.callUUID] {
+                callData["isOnHold"] = action.isOnHold
+                activeCalls[action.callUUID] = callData
             }
+            action.fulfill()
+            NSLog("TelnyxVoice: Fulfilled held=\(action.isOnHold) for UUID: \(action.callUUID)")
+
+            if !action.isOnHold {
+                verifyAudioAfterConnection(for: action.callUUID)
+            }
+        }
+
+        public func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+            NSLog("TelnyxVoice: CallKit requested muted=\(action.isMuted) for UUID: \(action.callUUID)")
+            guard activeCalls[action.callUUID] != nil,
+                CallKitBridge.shared?.emitMutedCallEvent(
+                    callUUID: action.callUUID, isMuted: action.isMuted) == true
+            else {
+                action.fail()
+                return
+            }
+            action.fulfill()
         }
 
         public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
@@ -1656,7 +2007,8 @@ import React
             _ = advanceAudioLifecycleGeneration()
             activeCalls.removeValue(forKey: action.callUUID)
             pendingAnswerActions.removeValue(forKey: action.callUUID)?.fail()
-            pendingHeldActions.removeValue(forKey: action.callUUID)?.fail()
+            heldActionsAwaitingSignaling.removeValue(forKey: action.callUUID)
+            clearPendingPushData(for: action.callUUID.uuidString)
             NSLog("📞 TelnyxVoice: Fulfilling CXEndCallAction for call UUID: \(action.callUUID)")
             action.fulfill()
             NSLog("📞 TelnyxVoice: ✅ CXEndCallAction fulfilled successfully")
@@ -1665,6 +2017,7 @@ import React
         public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
             NSLog("TelnyxVoice: Starting outgoing call with UUID: \(action.callUUID)")
 
+            resetWebRTCAudioForNewCall(reason: "CXStartCallAction")
             configureCallAudioSession(reason: "CXStartCallAction")
 
             // Notify React Native via CallKit bridge
@@ -1686,16 +2039,17 @@ import React
         public func provider(_ provider: CXProvider, timedOutPerforming action: CXAction) {
             if let answerAction = action as? CXAnswerCallAction {
                 pendingAnswerActions.removeValue(forKey: answerAction.callUUID)
-            } else if let heldAction = action as? CXSetHeldCallAction {
-                pendingHeldActions.removeValue(forKey: heldAction.callUUID)
+                clearPendingPushData(for: answerAction.callUUID.uuidString)
             }
             action.fail()
         }
 
         public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
             NSLog("TelnyxVoice: Audio session activated by CallKit")
-            _ = advanceAudioLifecycleGeneration()
-            activateWebRTCAudio(audioSession, reason: "CallKit didActivate")
+            // No lifecycle generation bump here: a pending connected-call verification must survive
+            // activation so it can still repair audio. didDeactivate and call end invalidate it.
+            setCallKitAudioSessionActive(true)
+            enableWebRTCAudioForCallKitSession(audioSession, reason: "CallKit didActivate")
 
             // Emit audio session activated event to React Native
             CallKitBridge.shared?.emitAudioSessionEvent(
@@ -1710,10 +2064,14 @@ import React
         public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
             NSLog("TelnyxVoice: Audio session deactivated by CallKit")
             _ = advanceAudioLifecycleGeneration()
+            setCallKitAudioSessionActive(false)
 
             let rtcAudioSession = RTCAudioSession.sharedInstance()
 
-            // Reset audio config (matches native iOS SDK resetAudioConfiguration)
+            // Same order as the native SDK: tell WebRTC first, so the setActive(false) below only
+            // balances its count instead of deactivating a session CallKit already ended.
+            rtcAudioSession.audioSessionDidDeactivate(audioSession)
+
             let avAudioSession = AVAudioSession.sharedInstance()
             do {
                 try avAudioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -1721,7 +2079,6 @@ import React
                 NSLog("TelnyxVoice: didDeactivateAudioSession - setCategory error: \(error)")
             }
 
-            // Deactivate (matches native iOS SDK setAudioSessionActive(false))
             rtcAudioSession.lockForConfiguration()
             do {
                 try rtcAudioSession.setActive(false)
@@ -1730,8 +2087,6 @@ import React
             }
             rtcAudioSession.isAudioEnabled = false
             rtcAudioSession.unlockForConfiguration()
-
-            rtcAudioSession.audioSessionDidDeactivate(audioSession)
 
             // Emit audio session deactivated event to React Native
             CallKitBridge.shared?.emitAudioSessionEvent(
@@ -1756,30 +2111,56 @@ import React
             super.init()
         }
 
-        private func storePendingVoipPush(_ payload: [AnyHashable: Any]) {
+        private func storePendingVoipPush(_ payload: [AnyHashable: Any], ownerCallId: String) {
+            // Capture this registration's owner directly, never through a shared UUID slot.
+            storePendingVoipPush(
+                payload, ownerCallId: ownerCallId, pushCallId: Self.callId(from: payload))
+        }
+
+        /// Telnyx call id carried by the push payload, alongside the CallKit UUID that owns it.
+        private static func callId(from payload: [AnyHashable: Any]) -> String? {
+            if let metadata = payload["metadata"] as? [String: Any] {
+                for key in ["call_id", "callId", "telnyx_call_id"] {
+                    if let value = metadata[key] as? String, !value.isEmpty {
+                        return value
+                    }
+                }
+            }
+
+            for key in ["call_id", "callId", "telnyx_call_id"] {
+                if let value = payload[key] as? String, !value.isEmpty {
+                    return value
+                }
+            }
+
+            return nil
+        }
+
+        private func storePendingVoipPush(
+            _ payload: [AnyHashable: Any], ownerCallId: String, pushCallId: String?
+        ) {
             do {
                 let jsonData = try JSONSerialization.data(withJSONObject: payload)
                 let jsonString = String(data: jsonData, encoding: .utf8) ?? ""
 
-                UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
-                UserDefaults.standard.set(jsonString, forKey: "pending_push_metadata")
-
+                let callKitManager = TelnyxCallKitManager.shared
                 let voipPushData = [
                     "payload": payload
                 ]
                 let voipJsonData = try JSONSerialization.data(withJSONObject: voipPushData)
                 let voipJsonString = String(data: voipJsonData, encoding: .utf8) ?? ""
-                TelnyxCallKitManager.shared.writePendingVoipPush(voipJsonString)
-                UserDefaults.standard.synchronize()
+                callKitManager.writePendingVoipPush(
+                    voipJsonString, metadata: jsonString,
+                    ownerCallId: ownerCallId, pushCallId: pushCallId)
                 NSLog(
                     "[TelnyxVoipPushHandler] Stored VoIP push data after CallKit registration succeeded"
                 )
             } catch {
                 NSLog("[TelnyxVoipPushHandler] Error converting VoIP payload to JSON: \(error)")
-                UserDefaults.standard.set("incoming_call", forKey: "pending_push_action")
-                UserDefaults.standard.set("{}", forKey: "pending_push_metadata")
-                TelnyxCallKitManager.shared.writePendingVoipPush("{\"payload\":{}}")
-                UserDefaults.standard.synchronize()
+                let callKitManager = TelnyxCallKitManager.shared
+                callKitManager.writePendingVoipPush(
+                    "{\"payload\":{}}", metadata: "{}",
+                    ownerCallId: ownerCallId, pushCallId: pushCallId)
             }
         }
 
@@ -1923,16 +2304,10 @@ import React
                         )
 
                         callKitManager.markCallKitRegistered(callUUID)
-                        self.storePendingVoipPush(payload.dictionaryPayload)
 
-                        // CRITICAL: Store the CallKit UUID for the React Native CallKitCoordinator
-                        // This allows the coordinator to find the existing CallKit call instead of creating a duplicate
-                        UserDefaults.standard.set(
-                            callUUID.uuidString, forKey: "@pending_callkit_uuid")
-                        UserDefaults.standard.synchronize()
-                        NSLog(
-                            "[TelnyxVoipPushHandler] ✅ Stored CallKit UUID for React Native coordinator: \(callUUID.uuidString)"
-                        )
+                        // UUID, owner, action and payload are one atomic push lease.
+                        self.storePendingVoipPush(
+                            payload.dictionaryPayload, ownerCallId: callUUID.uuidString)
 
                         // Try to emit push received event if CallKit bridge is available
                         if let callKitBridge = CallKitBridge.shared {

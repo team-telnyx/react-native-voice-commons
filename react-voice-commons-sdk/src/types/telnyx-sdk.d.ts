@@ -113,6 +113,13 @@ declare module '@telnyx/react-native-voice-sdk' {
     remoteOutboundAudio: QualityStatsRecord | null;
   }
 
+  /** Payload of `telnyx.call.outboundAudioStalled`: remote audio arrives but none is sent. */
+  export interface OutboundAudioStall {
+    attempt: number;
+    packetsSent: number;
+    packetsReceived: number;
+  }
+
   export class Call extends EventEmitter {
     callId: string;
     state: CallState;

@@ -122,6 +122,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
 
   // Push notification support
   private isCallFromPush: boolean = false;
+  private pushContextGeneration: number = 0;
   private pushNotificationPayload: any = null;
   private pendingInvite: InviteEvent | null = null;
 
@@ -141,6 +142,16 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
   private static readonly PUSH_STATE_KEY = '@telnyx_push_state';
   private static readonly PUSH_VOICE_SDK_ID_KEY = '@telnyx_push_voice_sdk_id';
 
+  // All clients share one persisted slot. Serialize saves and deletes so a delayed
+  // cleanup cannot finish after a newer push has already been saved.
+  private static pushStateOperation: Promise<void> = Promise.resolve();
+
+  private static queuePushStateOperation(operation: () => Promise<void>): Promise<void> {
+    const next = TelnyxRTC.pushStateOperation.then(operation);
+    TelnyxRTC.pushStateOperation = next.catch(() => {});
+    return next;
+  }
+
   /**
    * Save push notification state to AsyncStorage
    */
@@ -154,7 +165,9 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         timestamp: Date.now(),
       };
 
-      await AsyncStorage.setItem(TelnyxRTC.PUSH_STATE_KEY, JSON.stringify(pushState));
+      await TelnyxRTC.queuePushStateOperation(() =>
+        AsyncStorage.setItem(TelnyxRTC.PUSH_STATE_KEY, JSON.stringify(pushState))
+      );
       log.debug('[TelnyxRTC] Saved push state to AsyncStorage:', pushState);
     } catch (error) {
       log.error('[TelnyxRTC] Failed to save push state to AsyncStorage:', error);
@@ -165,8 +178,13 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
    * Load push notification state from AsyncStorage
    */
   private async loadPushState() {
+    const generation = this.pushContextGeneration;
+    // A delivered push is newer than any stored snapshot. Never replace it.
+    if (this.isCallFromPush) return;
     try {
+      await TelnyxRTC.pushStateOperation;
       const pushStateJson = await AsyncStorage.getItem(TelnyxRTC.PUSH_STATE_KEY);
+      if (this.pushContextGeneration !== generation) return;
       if (!pushStateJson) {
         log.debug('[TelnyxRTC] No saved push state found');
         return;
@@ -182,6 +200,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         return;
       }
 
+      this.pushContextGeneration += 1;
       this.isCallFromPush = pushState.isCallFromPush || false;
       this.pushNotificationPayload = pushState.pushNotificationPayload || null;
       this.pushNotificationCallKitUUID = pushState.pushNotificationCallKitUUID || null;
@@ -201,11 +220,46 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
    */
   private async clearPushState() {
     try {
-      await AsyncStorage.removeItem(TelnyxRTC.PUSH_STATE_KEY);
+      await TelnyxRTC.queuePushStateOperation(() =>
+        AsyncStorage.removeItem(TelnyxRTC.PUSH_STATE_KEY)
+      );
       log.debug('[TelnyxRTC] Cleared push state from AsyncStorage');
     } catch (error) {
       log.error('[TelnyxRTC] Failed to clear push state from AsyncStorage:', error);
     }
+  }
+
+  /**
+   * Clear every piece of state that belongs to a single push-notification
+   * flow: the push-carried voice_sdk_id, payload, pending-call identity and
+   * the persisted copy used to survive process restarts.
+   *
+   * Call this when the flow completes or is definitively abandoned (failure,
+   * rejection, cancellation, explicit disconnect) so a later unrelated fresh
+   * connection cannot reuse it. Do not call it for a transient socket failure
+   * during connect: reconnection paths deliberately preserve push state.
+   */
+  private clearPushContext(reason: string, expectedGeneration = this.pushContextGeneration) {
+    if (this.pushContextGeneration !== expectedGeneration) return;
+    this.pushContextGeneration += 1;
+    const hadPushContext =
+      this.isCallFromPush ||
+      this.pushNotificationPayload !== null ||
+      this.pushNotificationCallKitUUID !== null ||
+      (this as any)._pushVoiceSDKId != null;
+
+    this.isCallFromPush = false;
+    this.pushNotificationPayload = null;
+    this.pushNotificationCallKitUUID = null;
+    (this as any)._pushVoiceSDKId = null;
+
+    if (hadPushContext) {
+      log.debug('[TelnyxRTC] Cleared push notification context:', reason);
+    }
+
+    this.clearPushState().catch((error) => {
+      log.warn('[TelnyxRTC] Failed to clear push state:', error);
+    });
   }
 
   constructor(opts: ClientOptions) {
@@ -542,6 +596,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
    */
   public processVoIPNotification(pushNotificationPayload: any) {
     log.debug('[TelnyxRTC] Processing VoIP push notification:', pushNotificationPayload);
+    this.pushContextGeneration += 1;
     this.isCallFromPush = true;
     this.pushNotificationPayload = pushNotificationPayload;
 
@@ -553,6 +608,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       // signaling INVITE callID. Call.createInboundCall attaches this UUID to
       // the new call without changing Call.callId.
       this.setPushNotificationCallKitUUID(this.normalizeCallIdentity(pushCallKitUUID));
+    } else if (this.pushNotificationCallKitUUID !== null) {
+      // A push without its own call id must not inherit the previous flow's
+      // CallKit identity, or answering it would link the wrong call.
+      this.setPushNotificationCallKitUUID(null);
     }
 
     if (metadata?.voice_sdk_id) {
@@ -582,6 +641,13 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       }
     } else {
       log.warn('[TelnyxRTC] No voice_sdk_id found in push notification payload');
+      // Do not carry a previous push's routing id into this new flow.
+      // Otherwise sequential pushes without their own id would reuse stale
+      // affinity instead of allowing fresh routing.
+      if ((this as any)._pushVoiceSDKId) {
+        (this as any)._pushVoiceSDKId = null;
+        log.debug('[TelnyxRTC] Cleared previous push voice_sdk_id for new push flow');
+      }
     }
 
     log.debug('[TelnyxRTC] isCallFromPush flag set to:', this.isCallFromPush);
@@ -753,12 +819,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       this.pendingEndActions.size === 0
     ) {
       log.debug('[TelnyxRTC] Resetting push flags after pending action executed');
-      this.isCallFromPush = false;
-      this.pushNotificationPayload = null;
-      this.pushNotificationCallKitUUID = null;
-      this.clearPushState().catch((error) => {
-        log.warn('[TelnyxRTC] Failed to clear push state after pending action:', error);
-      });
+      this.clearPushContext('push flow completed');
     }
   }
 
@@ -833,6 +894,9 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     }
 
     this.throwIfConnectCanceled(connectionGeneration);
+
+    // Capture the push owned by this connection, not whichever push arrives while login awaits.
+    const pushContextGeneration = this.pushContextGeneration;
 
     // Use custom voice_sdk_id for push notifications (matching iOS SDK behavior)
     const pushVoiceSDKId = (this as any)._pushVoiceSDKId;
@@ -961,7 +1025,10 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     this.keepAliveHandler = new KeepAliveHandler(this.connection);
     this.keepAliveHandler.start();
 
-    // Set push notification flags if this is a push-initiated connection
+    // Set push notification flags only for the connection that is handling
+    // the current push. A previous session id means this connect is a genuine
+    // reconnect/reattach and may claim that session's identity.
+    const isSessionReconnect = this.sessionId !== null;
     log.debug('[TelnyxRTC] Checking isCallFromPush flag:', this.isCallFromPush);
     if (this.isCallFromPush) {
       log.debug('[TelnyxRTC] Setting push notification flags for login');
@@ -969,21 +1036,38 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
       this.loginHandler.setFromPush(true);
     } else {
       log.debug('[TelnyxRTC] Not a push connection, no push flags needed');
+      this.loginHandler.setAttachCall(false);
+      this.loginHandler.setFromPush(false);
     }
+    this.loginHandler.setReconnecting(isSessionReconnect);
 
     log.debug('[TelnyxRTC] Attempting login...');
-    // The attach_call parameter and sessid are now handled automatically in the LoginHandler
     log.debug(
-      '[TelnyxRTC] Login will include attach_call and sessid (if available) for reliable reconnection'
+      '[TelnyxRTC] Login will include push attach metadata only for this push, and sessid only when reconnecting'
     );
 
-    this.sessionId = await this.loginHandler.login(this.options, (sessionId) => {
+    let nextSessionId: string | null;
+    try {
+      nextSessionId = await this.loginHandler.login(this.options, (sessionId) => {
+        if (this.connectionGeneration === connectionGeneration) {
+          this.sessionId = sessionId;
+        }
+      });
+    } catch (error) {
+      // Login failure definitively abandons this push flow. Do not leave its
+      // voice_sdk_id or pending-call attach metadata for the next connect.
       if (this.connectionGeneration === connectionGeneration) {
-        this.sessionId = sessionId;
+        this.clearPushContext('login failed', pushContextGeneration);
       }
-    });
+      throw error;
+    }
+    // Do not adopt a session id from a login that was cancelled mid-flight
+    // (for example disconnect() while the request was pending); a later
+    // connect must be treated as a fresh login, not a reconnect.
     this.throwIfConnectCanceled(connectionGeneration);
+    this.sessionId = nextSessionId;
     if (!this.sessionId) {
+      this.clearPushContext('login failed', pushContextGeneration);
       log.error('Login failed. Please check your credentials and try again.');
       throw new Error('Login failed. Please check your credentials and try again.');
     }
@@ -1066,28 +1150,20 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
         log.warn('[TelnyxRTC] NetInfo subscription cleanup failed:', error);
       }
 
-      // Clear push-specific voice_sdk_id on disconnect to ensure clean state
-      if ((this as any)._pushVoiceSDKId) {
-        log.debug('[TelnyxRTC] Clearing push voice_sdk_id on disconnect');
-        (this as any)._pushVoiceSDKId = null;
-      }
+      // A fresh disconnect ends this session. A later connect must start a
+      // new login without reusing the previous session identity.
+      this.sessionId = null;
     }
 
     // Reset push flags on disconnect to ensure clean state for next connection
     // Preserve push-related flags during reconnection so they survive the disconnect
     if (!this.reconnecting) {
-      this.isCallFromPush = false;
-      this.pushNotificationPayload = null;
       this.pendingInvite = null;
-      this.pushNotificationCallKitUUID = null;
       // Cancel any ongoing reconnection process
       this.reconnecting = false;
       log.debug('[TelnyxRTC] Reset push flags on disconnect');
 
-      // Clear stored push state from AsyncStorage
-      this.clearPushState().catch((error) => {
-        log.error('[TelnyxRTC] Failed to clear push state on disconnect:', error);
-      });
+      this.clearPushContext('disconnect');
     } else {
       log.debug('[TelnyxRTC] Preserving push flags due to ongoing reconnection');
     }
@@ -1276,12 +1352,7 @@ export class TelnyxRTC extends EventEmitter<TelnyxRTCEvents> {
     // consumers deliberately keep their cleanup idempotent.
     this.emit('telnyx.call.remoteEnded', callKitUUID, reason);
 
-    this.isCallFromPush = false;
-    this.pushNotificationPayload = null;
-    this.pushNotificationCallKitUUID = null;
-    this.clearPushState().catch((error) => {
-      log.warn('[TelnyxRTC] Failed to clear push state after pre-INVITE BYE:', error);
-    });
+    this.clearPushContext('pre-INVITE BYE');
   };
 
   private handleCallInvite = async (msg: InviteEvent) => {
