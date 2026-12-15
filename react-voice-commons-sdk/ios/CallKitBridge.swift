@@ -110,6 +110,7 @@ enum TelnyxPushLease {
                 "CallKitDidPerformAnswerCallAction",
                 "CallKitDidPerformEndCallAction",
                 "CallKitDidPerformHeldCallAction",
+                "CallKitDidPerformSetMutedCallAction",
                 "CallKitDidReceivePush",
                 "AudioSessionActivated",
                 "AudioSessionDeactivated",
@@ -157,6 +158,15 @@ enum TelnyxPushLease {
                 "callData": callData ?? [:],
             ]
             sendEvent(withName: "CallKitDidPerformHeldCallAction", body: eventData)
+            return true
+        }
+
+        @discardableResult
+        public func emitMutedCallEvent(callUUID: UUID, isMuted: Bool) -> Bool {
+            guard hasListeners else { return false }
+            sendEvent(
+                withName: "CallKitDidPerformSetMutedCallAction",
+                body: ["callUUID": callUUID.uuidString, "isMuted": isMuted])
             return true
         }
 
@@ -295,19 +305,13 @@ enum TelnyxPushLease {
 
             let manager = getCallKitManager()
             let completeAction = {
-                guard let action = manager.pendingHeldActions.removeValue(forKey: uuid) else {
+                guard manager.heldActionsAwaitingSignaling.removeValue(forKey: uuid) != nil else {
                     reject("NO_PENDING_HELD_ACTION", "No pending held action for UUID", nil)
                     return
                 }
 
-                if success {
-                    if var callData = manager.activeCalls[uuid] {
-                        callData["isOnHold"] = action.isOnHold
-                        manager.activeCalls[uuid] = callData
-                    }
-                    action.fulfill()
-                } else {
-                    action.fail()
+                if !success {
+                    NSLog("TelnyxVoice: held-state signaling failed for \(uuid)")
                 }
                 resolve(["success": success, "callUUID": callUUID])
             }
@@ -495,6 +499,19 @@ enum TelnyxPushLease {
             resolve(["success": true])
         }
 
+        @objc func restartAudioDevice(
+            _ callUUID: String, reason: String,
+            resolver resolve: @escaping RCTPromiseResolveBlock,
+            rejecter reject: @escaping RCTPromiseRejectBlock
+        ) {
+            let uuid = UUID(uuidString: callUUID)
+            DispatchQueue.main.async {
+                let restarted = self.getCallKitManager().restartWebRTCAudio(
+                    for: uuid, reason: reason)
+                resolve(["restarted": restarted])
+            }
+        }
+
         #if DEBUG
             @objc func simulateAudioSetupRace(
                 _ callUUID: String,
@@ -534,7 +551,7 @@ enum TelnyxPushLease {
             provider.reportCall(with: uuid, endedAt: Date(), reason: endReason)
             manager.activeCalls.removeValue(forKey: uuid)
             manager.pendingAnswerActions.removeValue(forKey: uuid)?.fail()
-            manager.pendingHeldActions.removeValue(forKey: uuid)?.fail()
+            manager.heldActionsAwaitingSignaling.removeValue(forKey: uuid)
             manager.clearPendingPushData(for: callUUID)
             resolve(["success": true])
         }
@@ -799,7 +816,8 @@ enum TelnyxPushLease {
         public lazy var activeCalls = LockedDictionary<UUID, [String: Any]>(lock: stateLock)
         public lazy var pendingAnswerActions = LockedDictionary<UUID, CXAnswerCallAction>(
             lock: stateLock)
-        public lazy var pendingHeldActions = LockedDictionary<UUID, CXSetHeldCallAction>(
+        // isOnHold already applied in CallKit, until JS reports the server result.
+        public lazy var heldActionsAwaitingSignaling = LockedDictionary<UUID, Bool>(
             lock: stateLock)
         private var audioLifecycleGeneration = 0
         // True between CallKit's didActivate and didDeactivate. While it is false the app must not
@@ -1123,6 +1141,54 @@ enum TelnyxPushLease {
             }
         }
 
+        /// Starts each call with WebRTC audio off, as the native SDK does, so capture waits for
+        /// CallKit's didActivate. Skipped while CallKit has a session active for another call.
+        fileprivate func resetWebRTCAudioForNewCall(reason: String) {
+            guard !isCallKitAudioSessionActive() else { return }
+            let rtcAudioSession = RTCAudioSession.sharedInstance()
+            rtcAudioSession.lockForConfiguration()
+            let wasAudioEnabled = rtcAudioSession.isAudioEnabled
+            rtcAudioSession.isAudioEnabled = false
+            rtcAudioSession.unlockForConfiguration()
+            if wasAudioEnabled {
+                NSLog("TelnyxVoice: WebRTC audio was still enabled at \(reason); reset until CallKit activates")
+            }
+        }
+
+        /// Rebuilds WebRTC's audio unit on the active CallKit session.
+        fileprivate func restartWebRTCAudio(for callUUID: UUID?, reason: String) -> Bool {
+            let audioSession = AVAudioSession.sharedInstance()
+            guard isCallKitAudioSessionActive() else {
+                NSLog(
+                    "TelnyxVoice: audio restart (\(reason)) skipped: CallKit audio session is not active"
+                )
+                if let callUUID {
+                    verifyAudioAfterConnection(for: callUUID)
+                }
+                return false
+            }
+
+            let rtcAudioSession = RTCAudioSession.sharedInstance()
+            rtcAudioSession.lockForConfiguration()
+            let wasAudioEnabled = rtcAudioSession.isAudioEnabled
+            rtcAudioSession.isAudioEnabled = false
+            rtcAudioSession.unlockForConfiguration()
+
+            // Balanced pair: also clears any stale WebRTC interruption.
+            rtcAudioSession.audioSessionDidDeactivate(audioSession)
+            rtcAudioSession.audioSessionDidActivate(audioSession)
+
+            rtcAudioSession.lockForConfiguration()
+            rtcAudioSession.isAudioEnabled = true
+            rtcAudioSession.unlockForConfiguration()
+
+            let route = audioSession.currentRoute
+            NSLog(
+                "TelnyxVoice: WebRTC audio restarted (\(reason)); wasEnabled=\(wasAudioEnabled) category=\(audioSession.category.rawValue) mode=\(audioSession.mode.rawValue) inputAvailable=\(audioSession.isInputAvailable) inputs=\(route.inputs.map { $0.portType.rawValue }) outputs=\(route.outputs.map { $0.portType.rawValue })"
+            )
+            return true
+        }
+
         #if DEBUG
             fileprivate func simulateAudioSetupRace(for callUUID: UUID, delay: TimeInterval) {
                 NSLog("TelnyxVoice: [VSUP-226] scheduling late audio reset in \(delay)s")
@@ -1199,7 +1265,7 @@ enum TelnyxPushLease {
                 self.activeCalls.removeValue(forKey: callUUID)
 
                 self.pendingAnswerActions.removeValue(forKey: callUUID)?.fail()
-                self.pendingHeldActions.removeValue(forKey: callUUID)?.fail()
+                self.heldActionsAwaitingSignaling.removeValue(forKey: callUUID)
 
                 completion?()
             }
@@ -1259,7 +1325,7 @@ enum TelnyxPushLease {
                 self.activeCalls.removeValue(forKey: callUUID)
 
                 self.pendingAnswerActions.removeValue(forKey: callUUID)?.fail()
-                self.pendingHeldActions.removeValue(forKey: callUUID)?.fail()
+                self.heldActionsAwaitingSignaling.removeValue(forKey: callUUID)
 
                 NSLog("TelnyxVoice: Ended stale CallKit call for missed call UUID: \(callUUID)")
                 self.clearPendingPushData(for: callId)
@@ -1805,8 +1871,7 @@ enum TelnyxPushLease {
             setCallKitAudioSessionActive(false)
             pendingAnswerActions.values.forEach { $0.fail() }
             pendingAnswerActions.removeAll()
-            pendingHeldActions.values.forEach { $0.fail() }
-            pendingHeldActions.removeAll()
+            heldActionsAwaitingSignaling.removeAll()
             clearPendingPushData(for: nil)
         }
 
@@ -1833,6 +1898,7 @@ enum TelnyxPushLease {
                 return
             }
 
+            resetWebRTCAudioForNewCall(reason: "CXAnswerCallAction")
             configureCallAudioSession(reason: "CXAnswerCallAction")
 
             // Check if this is a programmatic answer (call already answered in WebRTC)
@@ -1870,8 +1936,8 @@ enum TelnyxPushLease {
                 return
             }
 
-            guard pendingHeldActions[action.callUUID] == nil else {
-                NSLog("TelnyxVoice: Failing duplicate held action for UUID: \(action.callUUID)")
+            guard heldActionsAwaitingSignaling[action.callUUID] == nil else {
+                NSLog("TelnyxVoice: Failing held action while signaling is pending for UUID: \(action.callUUID)")
                 action.fail()
                 return
             }
@@ -1882,7 +1948,7 @@ enum TelnyxPushLease {
                 configureCallAudioSession(reason: "CXSetHeldCallAction resume")
             }
 
-            pendingHeldActions[action.callUUID] = action
+            heldActionsAwaitingSignaling[action.callUUID] = action.isOnHold
             let emitted = CallKitBridge.shared?.emitHeldCallEvent(
                 callUUID: action.callUUID,
                 isOnHold: action.isOnHold,
@@ -1890,20 +1956,34 @@ enum TelnyxPushLease {
             ) ?? false
 
             guard emitted else {
-                pendingHeldActions.removeValue(forKey: action.callUUID)
+                heldActionsAwaitingSignaling.removeValue(forKey: action.callUUID)
                 action.fail()
                 return
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak action] in
-                guard let self = self, let action = action,
-                    self.pendingHeldActions[action.callUUID] === action
-                else { return }
-
-                NSLog("TelnyxVoice: Held action timed out for UUID: \(action.callUUID)")
-                self.pendingHeldActions.removeValue(forKey: action.callUUID)
-                action.fail()
+            // Fulfil now like the native SDK: CallKit only reactivates audio on resume after this.
+            if var callData = activeCalls[action.callUUID] {
+                callData["isOnHold"] = action.isOnHold
+                activeCalls[action.callUUID] = callData
             }
+            action.fulfill()
+            NSLog("TelnyxVoice: Fulfilled held=\(action.isOnHold) for UUID: \(action.callUUID)")
+
+            if !action.isOnHold {
+                verifyAudioAfterConnection(for: action.callUUID)
+            }
+        }
+
+        public func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+            NSLog("TelnyxVoice: CallKit requested muted=\(action.isMuted) for UUID: \(action.callUUID)")
+            guard activeCalls[action.callUUID] != nil,
+                CallKitBridge.shared?.emitMutedCallEvent(
+                    callUUID: action.callUUID, isMuted: action.isMuted) == true
+            else {
+                action.fail()
+                return
+            }
+            action.fulfill()
         }
 
         public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
@@ -1927,7 +2007,7 @@ enum TelnyxPushLease {
             _ = advanceAudioLifecycleGeneration()
             activeCalls.removeValue(forKey: action.callUUID)
             pendingAnswerActions.removeValue(forKey: action.callUUID)?.fail()
-            pendingHeldActions.removeValue(forKey: action.callUUID)?.fail()
+            heldActionsAwaitingSignaling.removeValue(forKey: action.callUUID)
             clearPendingPushData(for: action.callUUID.uuidString)
             NSLog("📞 TelnyxVoice: Fulfilling CXEndCallAction for call UUID: \(action.callUUID)")
             action.fulfill()
@@ -1937,6 +2017,7 @@ enum TelnyxPushLease {
         public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
             NSLog("TelnyxVoice: Starting outgoing call with UUID: \(action.callUUID)")
 
+            resetWebRTCAudioForNewCall(reason: "CXStartCallAction")
             configureCallAudioSession(reason: "CXStartCallAction")
 
             // Notify React Native via CallKit bridge
@@ -1959,8 +2040,6 @@ enum TelnyxPushLease {
             if let answerAction = action as? CXAnswerCallAction {
                 pendingAnswerActions.removeValue(forKey: answerAction.callUUID)
                 clearPendingPushData(for: answerAction.callUUID.uuidString)
-            } else if let heldAction = action as? CXSetHeldCallAction {
-                pendingHeldActions.removeValue(forKey: heldAction.callUUID)
             }
             action.fail()
         }
@@ -1989,7 +2068,10 @@ enum TelnyxPushLease {
 
             let rtcAudioSession = RTCAudioSession.sharedInstance()
 
-            // Reset audio config (matches native iOS SDK resetAudioConfiguration)
+            // Same order as the native SDK: tell WebRTC first, so the setActive(false) below only
+            // balances its count instead of deactivating a session CallKit already ended.
+            rtcAudioSession.audioSessionDidDeactivate(audioSession)
+
             let avAudioSession = AVAudioSession.sharedInstance()
             do {
                 try avAudioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -1997,7 +2079,6 @@ enum TelnyxPushLease {
                 NSLog("TelnyxVoice: didDeactivateAudioSession - setCategory error: \(error)")
             }
 
-            // Deactivate (matches native iOS SDK setAudioSessionActive(false))
             rtcAudioSession.lockForConfiguration()
             do {
                 try rtcAudioSession.setActive(false)
@@ -2006,8 +2087,6 @@ enum TelnyxPushLease {
             }
             rtcAudioSession.isAudioEnabled = false
             rtcAudioSession.unlockForConfiguration()
-
-            rtcAudioSession.audioSessionDidDeactivate(audioSession)
 
             // Emit audio session deactivated event to React Native
             CallKitBridge.shared?.emitAudioSessionEvent(

@@ -320,9 +320,9 @@ describe('iOS CallKitBridge call waiting contract', () => {
 
   it('keeps answer and held actions keyed by UUID', () => {
     expect(swiftSource).toContain('LockedDictionary<UUID, CXAnswerCallAction>');
-    expect(swiftSource).toContain('LockedDictionary<UUID, CXSetHeldCallAction>');
+    expect(swiftSource).toContain('heldActionsAwaitingSignaling = LockedDictionary<UUID, Bool>');
     expect(swiftSource).toContain('pendingAnswerActions.removeValue(forKey: uuid)');
-    expect(swiftSource).toContain('pendingHeldActions.removeValue(forKey: uuid)');
+    expect(swiftSource).toContain('heldActionsAwaitingSignaling.removeValue(forKey: uuid)');
   });
 
   it('rejects programmatic answers before submitting a transaction for an unknown UUID', () => {
@@ -469,16 +469,94 @@ describe('iOS CallKitBridge call waiting contract', () => {
     expect(pushKitCompletions).toBe(1);
   });
 
-  it('emits held actions and waits for explicit JavaScript completion', () => {
+  it('fulfils held actions once emitted, without waiting for the server', () => {
     const heldAction = extractFunction(
       'public func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction)'
     );
     const completion = extractFunction('@objc func completeHeldCallAction(');
 
-    expect(heldAction).toContain('emitHeldCallEvent(');
-    expect(heldAction).not.toContain('action.fulfill()');
-    expect(completion).toContain('action.fulfill()');
-    expect(completion).toContain('action.fail()');
+    const emit = heldAction.indexOf('emitHeldCallEvent(');
+    const fulfill = heldAction.indexOf('action.fulfill()');
+    expect(emit).toBeGreaterThan(-1);
+    expect(fulfill).toBeGreaterThan(emit);
+    // A failed emit still fails the action, and no timer can fail it later.
+    expect(heldAction.slice(emit, fulfill)).toContain('action.fail()');
+    expect(heldAction).not.toContain('asyncAfter');
+    // Resuming re-checks audio in case CallKit does not reactivate the session.
+    expect(heldAction.slice(fulfill)).toContain('verifyAudioAfterConnection(for: action.callUUID)');
+
+    expect(completion).not.toContain('action.fulfill()');
+    expect(completion).not.toContain('action.fail()');
+    expect(completion).toContain('heldActionsAwaitingSignaling.removeValue(forKey: uuid)');
+  });
+
+  it('passes CallKit mute actions to JavaScript', () => {
+    const muted = extractFunction(
+      'public func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction)'
+    );
+    const emit = muted.indexOf('emitMutedCallEvent(');
+    expect(emit).toBeGreaterThan(-1);
+    expect(muted.indexOf('action.fail()')).toBeGreaterThan(emit);
+    expect(muted.lastIndexOf('action.fulfill()')).toBeGreaterThan(muted.indexOf('action.fail()'));
+    expect(swiftSource).toContain('"CallKitDidPerformSetMutedCallAction",');
+  });
+
+  it('tells WebRTC about deactivation before resetting the session, like the native SDK', () => {
+    const deactivate = extractFunction(
+      'public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession)'
+    );
+    const tellWebRTC = deactivate.indexOf(
+      'rtcAudioSession.audioSessionDidDeactivate(audioSession)'
+    );
+    expect(tellWebRTC).toBeGreaterThan(-1);
+    expect(deactivate.indexOf('setCategory(.playback')).toBeGreaterThan(tellWebRTC);
+    expect(deactivate.indexOf('rtcAudioSession.setActive(false)')).toBeGreaterThan(tellWebRTC);
+  });
+
+  it('starts each call with WebRTC audio off unless CallKit already has a session active', () => {
+    const reset = extractFunction('fileprivate func resetWebRTCAudioForNewCall(');
+    const guardInactive = reset.indexOf('guard !isCallKitAudioSessionActive() else { return }');
+    expect(guardInactive).toBeGreaterThan(-1);
+    expect(reset.indexOf('rtcAudioSession.isAudioEnabled = false')).toBeGreaterThan(guardInactive);
+    expect(reset).not.toContain('isAudioEnabled = true');
+
+    for (const [signature, reason] of [
+      [
+        'public func provider(_ provider: CXProvider, perform action: CXStartCallAction)',
+        'CXStartCallAction',
+      ],
+      [
+        'public func provider(_ provider: CXProvider, perform action: CXAnswerCallAction)',
+        'CXAnswerCallAction',
+      ],
+    ]) {
+      const handler = extractFunction(signature);
+      const resetCall = handler.indexOf(`resetWebRTCAudioForNewCall(reason: "${reason}")`);
+      expect(resetCall).toBeGreaterThan(-1);
+      expect(handler.indexOf(`configureCallAudioSession(reason: "${reason}")`)).toBeGreaterThan(
+        resetCall
+      );
+    }
+  });
+
+  it('restarts WebRTC audio only on an active CallKit session, with a balanced activation', () => {
+    const restart = extractFunction('fileprivate func restartWebRTCAudio(');
+    const guardActive = restart.indexOf('guard isCallKitAudioSessionActive()');
+    const disable = restart.indexOf('rtcAudioSession.isAudioEnabled = false');
+    const deactivate = restart.indexOf('rtcAudioSession.audioSessionDidDeactivate(audioSession)');
+    const activate = restart.indexOf('rtcAudioSession.audioSessionDidActivate(audioSession)');
+    const enable = restart.indexOf('rtcAudioSession.isAudioEnabled = true');
+
+    expect(guardActive).toBeGreaterThan(-1);
+    expect(restart.slice(guardActive, disable)).toContain(
+      'verifyAudioAfterConnection(for: callUUID)'
+    );
+    expect(disable).toBeGreaterThan(guardActive);
+    expect(deactivate).toBeGreaterThan(disable);
+    expect(activate).toBeGreaterThan(deactivate);
+    expect(enable).toBeGreaterThan(activate);
+    expect(restart).not.toContain('setActive(');
+    expect(objectiveCSource).toContain('RCT_EXTERN_METHOD(restartAudioDevice:');
   });
 
   it('requests an atomic two-action transaction when swapping calls', () => {

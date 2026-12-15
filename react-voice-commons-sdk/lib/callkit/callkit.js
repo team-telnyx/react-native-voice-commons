@@ -73,6 +73,11 @@ class CallKitManager {
       console.log('CallKit: Received held call action', normalizedEvent);
       this.notifyListeners('heldCall', normalizedEvent);
     });
+    this.eventEmitter.addListener('CallKitDidPerformSetMutedCallAction', (event) => {
+      const normalizedEvent = this.normalizeEvent(event);
+      console.log('CallKit: Received muted call action', normalizedEvent);
+      this.notifyListeners('mutedCall', normalizedEvent);
+    });
     this.eventEmitter.addListener('CallKitDidReceivePush', (event) => {
       const normalizedEvent = this.normalizeEvent(event);
       console.log('CallKit: Received push notification event', normalizedEvent);
@@ -235,6 +240,19 @@ class CallKitManager {
       return false;
     }
   }
+  /** Rebuilds WebRTC's iOS audio unit when a call's microphone stops sending audio. */
+  async restartAudioDevice(callUUID, reason) {
+    if (!this.bridge || react_native_1.Platform.OS !== 'ios') {
+      return false;
+    }
+    try {
+      const result = await this.bridge.restartAudioDevice(this.denormalizeUUID(callUUID), reason);
+      return result.restarted;
+    } catch (error) {
+      console.error('CallKit: Failed to restart audio device', error);
+      return false;
+    }
+  }
   async reportCallEnded(callUUID, reason = CallEndReason.RemoteEnded) {
     if (!this.bridge || react_native_1.Platform.OS !== 'ios') {
       return false;
@@ -292,6 +310,9 @@ class CallKitManager {
   }
   onHeldCall(listener) {
     return this.addListener('heldCall', listener);
+  }
+  onMutedCall(listener) {
+    return this.addListener('mutedCall', listener);
   }
   onReceivePush(listener) {
     return this.addListener('receivePush', listener);

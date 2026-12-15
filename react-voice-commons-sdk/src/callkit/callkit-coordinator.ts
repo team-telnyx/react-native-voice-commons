@@ -1,8 +1,9 @@
 import { Platform, AppState } from 'react-native';
 import CallKit, { CallEndReason } from './callkit';
-import { Call } from '@telnyx/react-native-voice-sdk';
+import { Call, type OutboundAudioStall } from '@telnyx/react-native-voice-sdk';
 import { VoicePnBridge } from '../internal/voice-pn-bridge';
 import type { TelnyxVoipClient } from '../telnyx-voip-client';
+import { AUDIO_RESET_DELAY_MS, watchIceRecovery } from '../internal/calls/ice-audio-reset';
 
 export type RemoteCallEndedReason = {
   cause?: string;
@@ -64,6 +65,10 @@ class CallKitCoordinator {
   // Push answers are keyed so answering B cannot auto-answer another invite.
   private autoAnswerCallUUIDs = new Set<string>();
 
+  private iceRecoveryWatchers = new Map<string, () => void>();
+  private audioResetTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastCallStates = new Map<string, string>();
+
   // Reference to the VoIP client for triggering reconnection when needed
   private voipClient: TelnyxVoipClient | null = null;
 
@@ -93,6 +98,10 @@ class CallKitCoordinator {
 
     CallKit.onHeldCall((event) => {
       void this.handleCallKitHeld(event.callUUID, Boolean(event.isOnHold));
+    });
+
+    CallKit.onMutedCall((event) => {
+      void this.handleCallKitMuted(event.callUUID, Boolean(event.isMuted));
     });
 
     // Handle CallKit start actions (for outgoing calls)
@@ -535,9 +544,17 @@ class CallKitCoordinator {
       this.finishPendingHeldRequest(processingKey, completed);
     } catch (error) {
       console.error('CallKitCoordinator: Held action failed', { callKitUUID, isOnHold, error });
+      const partOfSwap =
+        this.pendingSwap?.activeCallKitUUID === callKitUUID ||
+        this.pendingSwap?.heldCallKitUUID === callKitUUID;
       await CallKit.completeHeldCallAction(callKitUUID, false);
       this.recordPendingSwapAction(callKitUUID, isOnHold, false);
       this.finishPendingHeldRequest(processingKey, false);
+      // CallKit already applied the change, so move it back to the state the server kept.
+      // A swap has its own rollback.
+      if (!partOfSwap && this.callMap.get(callKitUUID) === call) {
+        void CallKit.setCallHeld(callKitUUID, !isOnHold);
+      }
     } finally {
       this.processingCalls.delete(processingKey);
     }
@@ -891,6 +908,17 @@ class CallKitCoordinator {
         state,
       });
 
+      const previousState = this.lastCallStates.get(callKitUUID);
+      this.lastCallStates.set(callKitUUID, state);
+      if (state === 'active') {
+        this.startIceRecoveryWatch(call, callKitUUID);
+        if (previousState === 'dropped') {
+          this.scheduleAudioReset(callKitUUID, 'call reconnected');
+        }
+      } else {
+        this.stopIceRecoveryWatch(callKitUUID);
+      }
+
       switch (state) {
         case 'active':
           this.selectCall(call);
@@ -943,12 +971,88 @@ class CallKitCoordinator {
       }
     };
 
+    // The core SDK detects a microphone that stopped sending; restarting capture is iOS work.
+    const handleOutboundAudioStalled = (_call: Call, stall: OutboundAudioStall) => {
+      if (Platform.OS !== 'ios') {
+        return;
+      }
+      const reason = `outbound audio stalled (attempt ${stall.attempt})`;
+      console.warn('CallKitCoordinator: restarting audio device', { callKitUUID, ...stall });
+      void CallKit.restartAudioDevice(callKitUUID, reason);
+    };
+
     call.on('telnyx.call.state', handleStateChange);
+    call.on('telnyx.call.outboundAudioStalled', handleOutboundAudioStalled);
 
     // Store the listener cleanup function
     (call as any)._callKitStateListener = () => {
       call.removeListener('telnyx.call.state', handleStateChange);
+      call.removeListener('telnyx.call.outboundAudioStalled', handleOutboundAudioStalled);
     };
+  }
+
+  private startIceRecoveryWatch(call: Call, callKitUUID: string): void {
+    if (Platform.OS !== 'ios' || this.iceRecoveryWatchers.has(callKitUUID)) {
+      return;
+    }
+    this.iceRecoveryWatchers.set(
+      callKitUUID,
+      watchIceRecovery(call, () => this.scheduleAudioReset(callKitUUID, 'ICE reconnected'))
+    );
+  }
+
+  private stopIceRecoveryWatch(callKitUUID: string): void {
+    this.iceRecoveryWatchers.get(callKitUUID)?.();
+    this.iceRecoveryWatchers.delete(callKitUUID);
+    const timer = this.audioResetTimers.get(callKitUUID);
+    if (timer) {
+      clearTimeout(timer);
+      this.audioResetTimers.delete(callKitUUID);
+    }
+  }
+
+  /** Rebuilds the audio device after the network comes back, as the native SDK does. */
+  private scheduleAudioReset(callKitUUID: string, reason: string): void {
+    if (Platform.OS !== 'ios') {
+      return;
+    }
+    const existing = this.audioResetTimers.get(callKitUUID);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    this.audioResetTimers.set(
+      callKitUUID,
+      setTimeout(() => {
+        this.audioResetTimers.delete(callKitUUID);
+        console.warn('CallKitCoordinator: resetting audio device', { callKitUUID, reason });
+        void CallKit.restartAudioDevice(callKitUUID, reason);
+      }, AUDIO_RESET_DELAY_MS)
+    );
+  }
+
+  /** Handle a mute or unmute from the CallKit call screen. */
+  public async handleCallKitMuted(callKitUUID: string, isMuted: boolean): Promise<void> {
+    callKitUUID = this.normalizeUUID(callKitUUID);
+    const call = this.callMap.get(callKitUUID);
+    if (!call) {
+      console.warn('CallKitCoordinator: No WebRTC call found for muted action', { callKitUUID });
+      return;
+    }
+
+    try {
+      const appCall = this.voipClient?.findCallByTelnyxCall(call);
+      if (appCall) {
+        if (appCall.currentIsMuted !== isMuted) {
+          await (isMuted ? appCall.mute() : appCall.unmute());
+        }
+      } else if (isMuted) {
+        call.mute();
+      } else {
+        call.unmute();
+      }
+    } catch (error) {
+      console.error('CallKitCoordinator: Muted action failed', { callKitUUID, isMuted, error });
+    }
   }
 
   /**
@@ -956,6 +1060,8 @@ class CallKitCoordinator {
    */
   private cleanupCall(callKitUUID: string) {
     callKitUUID = this.normalizeUUID(callKitUUID);
+    this.stopIceRecoveryWatch(callKitUUID);
+    this.lastCallStates.delete(callKitUUID);
     if (
       this.pendingSwap?.activeCallKitUUID === callKitUUID ||
       this.pendingSwap?.heldCallKitUUID === callKitUUID

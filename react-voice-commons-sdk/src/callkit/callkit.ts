@@ -30,6 +30,7 @@ interface CallKitBridgeInterface {
   reportCallEnded(callUUID: string, reason: number): Promise<{ success: boolean }>;
   updateCall(callUUID: string, displayName: string, handle: string): Promise<{ success: boolean }>;
   getActiveCalls(): Promise<any[]>;
+  restartAudioDevice(callUUID: string, reason: string): Promise<{ restarted: boolean }>;
 }
 
 // Call end reasons
@@ -45,6 +46,7 @@ export enum CallEndReason {
 export interface CallKitEvent {
   callUUID: string;
   isOnHold?: boolean;
+  isMuted?: boolean;
   [key: string]: any;
 }
 
@@ -118,6 +120,12 @@ class CallKitManager {
       const normalizedEvent = this.normalizeEvent(event);
       console.log('CallKit: Received held call action', normalizedEvent);
       this.notifyListeners('heldCall', normalizedEvent);
+    });
+
+    this.eventEmitter.addListener('CallKitDidPerformSetMutedCallAction', (event) => {
+      const normalizedEvent = this.normalizeEvent(event);
+      console.log('CallKit: Received muted call action', normalizedEvent);
+      this.notifyListeners('mutedCall', normalizedEvent);
     });
 
     this.eventEmitter.addListener('CallKitDidReceivePush', (event) => {
@@ -311,6 +319,21 @@ class CallKitManager {
     }
   }
 
+  /** Rebuilds WebRTC's iOS audio unit when a call's microphone stops sending audio. */
+  public async restartAudioDevice(callUUID: string, reason: string): Promise<boolean> {
+    if (!this.bridge || Platform.OS !== 'ios') {
+      return false;
+    }
+
+    try {
+      const result = await this.bridge.restartAudioDevice(this.denormalizeUUID(callUUID), reason);
+      return result.restarted;
+    } catch (error) {
+      console.error('CallKit: Failed to restart audio device', error);
+      return false;
+    }
+  }
+
   public async reportCallEnded(
     callUUID: string,
     reason: CallEndReason = CallEndReason.RemoteEnded
@@ -381,6 +404,10 @@ class CallKitManager {
 
   public onHeldCall(listener: (event: CallKitEvent) => void): () => void {
     return this.addListener('heldCall', listener);
+  }
+
+  public onMutedCall(listener: (event: CallKitEvent) => void): () => void {
+    return this.addListener('mutedCall', listener);
   }
 
   public onReceivePush(listener: (event: CallKitEvent) => void): () => void {

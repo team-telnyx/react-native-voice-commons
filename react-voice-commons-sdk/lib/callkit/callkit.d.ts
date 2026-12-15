@@ -8,6 +8,7 @@ export declare enum CallEndReason {
 export interface CallKitEvent {
   callUUID: string;
   isOnHold?: boolean;
+  isMuted?: boolean;
   [key: string]: any;
 }
 declare class CallKitManager {
@@ -40,6 +41,8 @@ declare class CallKitManager {
   setCallHeld(callUUID: string, isOnHold: boolean): Promise<boolean>;
   swapCalls(activeCallUUID: string, heldCallUUID: string): Promise<boolean>;
   reportCallConnected(callUUID: string): Promise<boolean>;
+  /** Rebuilds WebRTC's iOS audio unit when a call's microphone stops sending audio. */
+  restartAudioDevice(callUUID: string, reason: string): Promise<boolean>;
   reportCallEnded(callUUID: string, reason?: CallEndReason): Promise<boolean>;
   updateCall(callUUID: string, displayName: string, handle: string): Promise<boolean>;
   getActiveCalls(): Promise<any[]>;
@@ -47,6 +50,7 @@ declare class CallKitManager {
   onAnswerCall(listener: (event: CallKitEvent) => void): () => void;
   onEndCall(listener: (event: CallKitEvent) => void): () => void;
   onHeldCall(listener: (event: CallKitEvent) => void): () => void;
+  onMutedCall(listener: (event: CallKitEvent) => void): () => void;
   onReceivePush(listener: (event: CallKitEvent) => void): () => void;
   private addListener;
   generateCallUUID(): string;
