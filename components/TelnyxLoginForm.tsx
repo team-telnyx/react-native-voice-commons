@@ -50,20 +50,14 @@ const PROFILE_LIST_STORAGE_KEY = '@telnyx_demo_profiles';
 const telnyxLogo = require('../assets/images/telnyx_logo.png');
 const appPackage = require('../package.json');
 const sdkPackage = require('../react-voice-commons-sdk/package.json');
-const USE_TRICKLE_ICE_STORAGE_KEY = '@use_trickle_ice';
 const SIGNALING_ENVIRONMENT_STORAGE_KEY = '@telnyx_signaling_environment';
 const DEMO_USE_TRICKLE_ICE = true;
 
-async function buildProfileConnectionConfig(
+function buildProfileConnectionConfig(
   nextProfile: SavedProfile,
   pushToken: string | null,
   environment: TelnyxEnvironment
-): Promise<CredentialConfig | TokenConfig> {
-  await Promise.all([
-    AsyncStorage.setItem(USE_TRICKLE_ICE_STORAGE_KEY, String(DEMO_USE_TRICKLE_ICE)),
-    AsyncStorage.setItem(SIGNALING_ENVIRONMENT_STORAGE_KEY, environment),
-  ]);
-
+): CredentialConfig | TokenConfig {
   const options = {
     debug: true,
     pushNotificationDeviceToken: pushToken || undefined,
@@ -222,7 +216,6 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
   const handleTokenReceived = (nextToken: string) => {
     log('TelnyxLoginForm: Push token received:', nextToken);
     setPushToken(nextToken);
-    AsyncStorage.setItem('@push_token', nextToken);
   };
 
   const loadProfile = async () => {
@@ -314,20 +307,12 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
 
   const persistProfile = async (nextProfile: SavedProfile) => {
     // Demo-only persistence. Production apps should store SIP secrets in Keychain/Keystore.
+    // Never write the SDK's own saved login here: that hides SDK storage bugs.
     await AsyncStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(nextProfile));
     await Promise.all([
       AsyncStorage.setItem('@caller_id_name', nextProfile.callerIdName.trim()),
       AsyncStorage.setItem('@caller_id_number', nextProfile.callerIdNumber.trim()),
       AsyncStorage.setItem('@force_relay_candidate', String(nextProfile.forceRelayCandidate)),
-      nextProfile.loginMode === 'credentials'
-        ? AsyncStorage.setItem('@telnyx_username', nextProfile.sipUsername.trim())
-        : AsyncStorage.removeItem('@telnyx_username'),
-      nextProfile.loginMode === 'credentials'
-        ? AsyncStorage.setItem('@telnyx_password', nextProfile.sipPassword)
-        : AsyncStorage.removeItem('@telnyx_password'),
-      nextProfile.loginMode === 'token'
-        ? AsyncStorage.setItem('@credential_token', nextProfile.sipToken.trim())
-        : AsyncStorage.removeItem('@credential_token'),
     ]);
   };
 
@@ -436,7 +421,7 @@ export const TelnyxLoginForm: React.FC<TelnyxLoginFormProps> = ({
     setIsLoading(true);
 
     try {
-      const config = await buildProfileConnectionConfig(nextProfile, pushToken, environment);
+      const config = buildProfileConnectionConfig(nextProfile, pushToken, environment);
       if (config.type === 'token') {
         await voipClient.loginWithToken(config);
       } else {
