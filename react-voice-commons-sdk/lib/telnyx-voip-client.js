@@ -152,6 +152,17 @@ class TelnyxVoipClient {
       }
     }
   }
+  /** iOS: logs CallKit audio activation and interruptions in Call Report V2. */
+  _observeCallAudioEvents() {
+    const bridge = react_native_1.NativeModules.CallKitBridge;
+    if (react_native_1.Platform.OS !== 'ios' || !bridge || !this._options.enableCallReportsV2)
+      return;
+    this._nativePushSubscriptions.push(
+      new react_native_1.NativeEventEmitter(bridge).addListener('CallAudioEvent', (event) => {
+        void this._callReportV2.noteCallAudioEvent(event);
+      })
+    );
+  }
   /**
    * Check if the app was launched from a push notification.
    *
@@ -219,6 +230,7 @@ class TelnyxVoipClient {
     // When the engine is down the native side stores the record instead, so a
     // cold start can report the delivery with its original callback time.
     this._observeNativePushEvents();
+    this._observeCallAudioEvents();
     this._callReportV2.setPushCorrelationSources({
       receiptsTaker: () => voice_pn_bridge_1.VoicePnBridge.takePendingPushReceipts(),
       cleanupsTaker: () => voice_pn_bridge_1.VoicePnBridge.takePendingCallCleanups(),

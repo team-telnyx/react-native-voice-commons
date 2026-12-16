@@ -98,6 +98,12 @@ export declare function newTelemetryId(): string;
 /** RFC 4122 v4 UUID; the telemetry proxy rejects any other sdk_instance_id (invalid_sdk_instance_id). */
 export declare function newSdkInstanceId(): string;
 export declare function loadOrCreateSdkInstanceId(): Promise<string>;
+/** One `CallAudioEvent` from the iOS CallKit bridge. */
+export interface CallAudioEvent {
+  name: string;
+  timestampMs?: number;
+  fields?: Record<string, unknown>;
+}
 export declare class CallReportV2Telemetry {
   private owner;
   private ownerConfig;
@@ -116,6 +122,11 @@ export declare class CallReportV2Telemetry {
   private correlationSources;
   /** B3: a microphone denial observed before the owner existed, reported once it does. */
   private pendingMicrophoneDenial;
+  /** iOS call audio events seen before the owner existed (lock-screen answers), bounded. */
+  private pendingCallAudioEvents;
+  /** Logs one iOS call audio event: CallKit activation, its result, or an interruption. */
+  noteCallAudioEvent(event: CallAudioEvent): Promise<void>;
+  private reportCallAudioEvent;
   /**
    * B3: the Android RECORD_AUDIO gate refused the microphone, so the SDK never ran
    * getUserMedia. Reported like JS `media_permission` for a refused request:

@@ -69,6 +69,12 @@ enum TelnyxPushLease {
             }
         }
 
+        public var keys: [Key] {
+            lock.lock()
+            defer { lock.unlock() }
+            return Array(storage.keys)
+        }
+
         public var values: [Value] {
             lock.lock()
             defer { lock.unlock() }
@@ -116,6 +122,7 @@ enum TelnyxPushLease {
                 "AudioSessionDeactivated",
                 "AudioSessionFailed",
                 "AudioRouteChanged",
+                "CallAudioEvent",
             ]
         }
 
@@ -1008,6 +1015,11 @@ enum TelnyxPushLease {
                 selector: #selector(handleAudioRouteChange(_:)),
                 name: AVAudioSession.routeChangeNotification,
                 object: nil)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleAudioInterruption(_:)),
+                name: AVAudioSession.interruptionNotification,
+                object: nil)
 
             _ = installCallKitProvider()
         }
@@ -1031,6 +1043,54 @@ enum TelnyxPushLease {
                     "isSpeakerEnabled": isSpeakerEnabled,
                     "outputPortType": outputs.first?.portType.rawValue ?? "",
                 ])
+        }
+
+        @objc private func handleAudioInterruption(_ notification: Notification) {
+            guard let info = notification.userInfo,
+                let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                let type = AVAudioSession.InterruptionType(rawValue: rawType)
+            else { return }
+
+            var fields: [String: Any] = [
+                "phase": type == .began ? "began" : "ended",
+                "webrtc_audio_enabled": RTCAudioSession.sharedInstance().isAudioEnabled,
+            ]
+            if #available(iOS 14.5, *), type == .began,
+                let reason = info[AVAudioSessionInterruptionReasonKey] as? UInt
+            {
+                fields["reason_code"] = reason
+            }
+            if type == .ended, let options = info[AVAudioSessionInterruptionOptionKey] as? UInt {
+                fields["should_resume"] =
+                    AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+            }
+            emitCallAudioEvent("audio_session_interruption", fields: fields)
+        }
+
+        /// Sends one call audio event to JS, which logs it in Call Report V2.
+        private func emitCallAudioEvent(_ name: String, fields: [String: Any]) {
+            var fields = fields
+            let callIds = activeCalls.keys.map { $0.uuidString.lowercased() }.sorted()
+            if !callIds.isEmpty { fields["call_ids"] = callIds }
+            let data: [String: Any] = [
+                "name": name, "timestampMs": Date().timeIntervalSince1970 * 1000, "fields": fields,
+            ]
+            let send = { CallKitBridge.shared?.emitAudioSessionEvent("CallAudioEvent", data: data) }
+            if Thread.isMainThread { send() } else { DispatchQueue.main.async { send() } }
+        }
+
+        private func emitAudioActivationResult(active: Bool, reason: String, error: Error?) {
+            var fields: [String: Any] = [
+                "active": active,
+                "succeeded": error == nil,
+                "webrtc_audio_enabled": RTCAudioSession.sharedInstance().isAudioEnabled,
+                "reason": reason,
+            ]
+            if let error = error as NSError? {
+                fields["error_domain"] = error.domain
+                fields["error_code"] = error.code
+            }
+            emitCallAudioEvent("callkit_audio_activation_result", fields: fields)
         }
 
         /// Applies the call audio configuration. CallKit's UI tracks the session's route, and Apple
@@ -1078,10 +1138,12 @@ enum TelnyxPushLease {
             NSLog("TelnyxVoice: activating WebRTC audio (\(reason)); enabled=\(wasAudioEnabled)")
 
             var activationSucceeded = false
+            var activationError: Error?
             do {
                 try rtcAudioSession.setActive(true)
                 activationSucceeded = true
             } catch {
+                activationError = error
                 NSLog("TelnyxVoice: activateWebRTCAudio activation (\(reason)) error: \(error)")
             }
             if activationSucceeded {
@@ -1093,6 +1155,7 @@ enum TelnyxPushLease {
             if activationSucceeded && !wasAudioEnabled {
                 rtcAudioSession.audioSessionDidActivate(audioSession)
             }
+            emitAudioActivationResult(active: true, reason: reason, error: activationError)
         }
 
         /// Hands a session CallKit has already activated to WebRTC (VSDK-1396).
@@ -1116,11 +1179,13 @@ enum TelnyxPushLease {
 
             rtcAudioSession.lockForConfiguration()
             let wasAudioEnabled = rtcAudioSession.isAudioEnabled
+            var activationError: Error?
             do {
                 // WebRTC now sees the session as active, so this does not touch AVAudioSession. It
                 // only balances the activation count that didDeactivate's setActive(false) releases.
                 try rtcAudioSession.setActive(true)
             } catch {
+                activationError = error
                 NSLog("TelnyxVoice: CallKit audio (\(reason)) setActive bookkeeping error: \(error)")
             }
             rtcAudioSession.isAudioEnabled = true
@@ -1130,6 +1195,7 @@ enum TelnyxPushLease {
             NSLog(
                 "TelnyxVoice: WebRTC audio enabled on CallKit session (\(reason)); wasEnabled=\(wasAudioEnabled) category=\(audioSession.category.rawValue) mode=\(audioSession.mode.rawValue) inputAvailable=\(audioSession.isInputAvailable) inputs=\(route.inputs.map { $0.portType.rawValue }) outputs=\(route.outputs.map { $0.portType.rawValue })"
             )
+            emitAudioActivationResult(active: true, reason: reason, error: activationError)
         }
 
         private static let audioVerificationInterval: TimeInterval = 0.75
@@ -2123,6 +2189,7 @@ enum TelnyxPushLease {
             // No lifecycle generation bump here: a pending connected-call verification must survive
             // activation so it can still repair audio. didDeactivate and call end invalidate it.
             setCallKitAudioSessionActive(true)
+            emitCallAudioEvent("callkit_audio_activation", fields: ["active": true])
             enableWebRTCAudioForCallKitSession(audioSession, reason: "CallKit didActivate")
 
             // Emit audio session activated event to React Native
@@ -2139,6 +2206,7 @@ enum TelnyxPushLease {
             NSLog("TelnyxVoice: Audio session deactivated by CallKit")
             _ = advanceAudioLifecycleGeneration()
             setCallKitAudioSessionActive(false)
+            emitCallAudioEvent("callkit_audio_activation", fields: ["active": false])
 
             let rtcAudioSession = RTCAudioSession.sharedInstance()
 
@@ -2154,13 +2222,17 @@ enum TelnyxPushLease {
             }
 
             rtcAudioSession.lockForConfiguration()
+            var deactivationError: Error?
             do {
                 try rtcAudioSession.setActive(false)
             } catch {
+                deactivationError = error
                 NSLog("TelnyxVoice: didDeactivateAudioSession - setActive(false) error: \(error)")
             }
             rtcAudioSession.isAudioEnabled = false
             rtcAudioSession.unlockForConfiguration()
+            emitAudioActivationResult(
+                active: false, reason: "CallKit didDeactivate", error: deactivationError)
 
             // Emit audio session deactivated event to React Native
             CallKitBridge.shared?.emitAudioSessionEvent(

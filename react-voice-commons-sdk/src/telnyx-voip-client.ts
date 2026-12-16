@@ -1,5 +1,5 @@
 import { Observable } from 'rxjs';
-import { Platform } from 'react-native';
+import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import type { EmitterSubscription } from 'react-native';
 import { TelnyxConnectionState } from './models/connection-state';
 import { Call } from './models/call';
@@ -20,7 +20,7 @@ import {
 import { CallStateController, type CustomHeaders } from './internal/calls/call-state-controller';
 import { VoicePnBridge } from './internal/voice-pn-bridge';
 import { CallReportV2Telemetry, loadOrCreateSdkInstanceId } from './internal/call-report-v2';
-import type { CallReportV2FlushOptions } from './internal/call-report-v2';
+import type { CallAudioEvent, CallReportV2FlushOptions } from './internal/call-report-v2';
 import type { V2LoginType, V2Environment } from './internal/call-report-v2';
 import { resolveSignalingHost } from '@telnyx/react-native-voice-sdk';
 import type { CallReportV2Client } from '@telnyx/react-native-voice-sdk';
@@ -167,6 +167,17 @@ export class TelnyxVoipClient {
     }
   }
 
+  /** iOS: logs CallKit audio activation and interruptions in Call Report V2. */
+  private _observeCallAudioEvents(): void {
+    const bridge = NativeModules.CallKitBridge;
+    if (Platform.OS !== 'ios' || !bridge || !this._options.enableCallReportsV2) return;
+    this._nativePushSubscriptions.push(
+      new NativeEventEmitter(bridge).addListener('CallAudioEvent', (event: CallAudioEvent) => {
+        void this._callReportV2.noteCallAudioEvent(event);
+      })
+    );
+  }
+
   /**
    * Check if the app was launched from a push notification.
    *
@@ -231,6 +242,7 @@ export class TelnyxVoipClient {
     // When the engine is down the native side stores the record instead, so a
     // cold start can report the delivery with its original callback time.
     this._observeNativePushEvents();
+    this._observeCallAudioEvents();
     this._callReportV2.setPushCorrelationSources({
       receiptsTaker: () => VoicePnBridge.takePendingPushReceipts(),
       cleanupsTaker: () => VoicePnBridge.takePendingCallCleanups(),
