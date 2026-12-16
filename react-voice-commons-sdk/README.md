@@ -310,7 +310,7 @@ The SDK persists this setting for incoming FCM pushes. If the resource is missin
 
 ### Automatic Storage & Reconnection
 
-The library automatically stores authentication data securely for seamless reconnection. **You don't need to manually manage these storage keys** - the library handles everything internally.
+The library automatically saves authentication data on the device for seamless reconnection. It is stored unencrypted in the app's private storage. **You don't need to manually manage these storage keys** - the library handles everything internally.
 
 ### Internal Storage (Managed Automatically)
 
@@ -323,6 +323,39 @@ The library uses these AsyncStorage keys internally:
 - `@push_when_active` - Whether the device remains eligible for PushKit calls while connected
 
 **Note**: These are managed automatically by the library. You only need to call `login()` once, and the library will handle storage and future reconnections.
+
+**Android backups**: these values are not encrypted, so keep them out of Android backups and device transfers. Either set `android:allowBackup="false"`, or exclude both files in your backup rules. On Android 12 and higher, some devices still allow device transfers when `allowBackup` is `false`, so add the `dataExtractionRules` in either case.
+
+```xml
+<!-- res/xml/telnyx_voice_data_extraction_rules.xml (Android 12 and higher) -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="database" path="RKStorage" />
+        <exclude domain="database" path="RKStorage-journal" />
+        <exclude domain="database" path="RKStorage-wal" />
+        <exclude domain="database" path="RKStorage-shm" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="database" path="RKStorage" />
+        <exclude domain="database" path="RKStorage-journal" />
+        <exclude domain="database" path="RKStorage-wal" />
+        <exclude domain="database" path="RKStorage-shm" />
+    </device-transfer>
+</data-extraction-rules>
+```
+
+For Android 11 and lower, put the same `<exclude>` lines in a `<full-backup-content>` file. Then reference both files in `AndroidManifest.xml`:
+
+```xml
+<application
+    android:fullBackupContent="@xml/telnyx_voice_backup_rules"
+    android:dataExtractionRules="@xml/telnyx_voice_data_extraction_rules"
+    ... >
+```
+
+`RKStorage` is the AsyncStorage database, so this also keeps your app's own AsyncStorage data out of backups.
 
 ### Auto-Reconnection
 
@@ -347,21 +380,15 @@ if (!success) {
 
 ### Manual Storage Management (Advanced Use Only)
 
-If you need to clear stored authentication data manually:
+If you need to clear stored authentication data, for example when a user signs out, call `clearStoredCredentials()`:
 
 ```tsx
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
-// Clear all Telnyx authentication data
-await AsyncStorage.multiRemove([
-  '@telnyx_username',
-  '@telnyx_password',
-  '@credential_token',
-  '@push_token',
-]);
+await client.logout();
+// Deletes the saved SIP login, credential token and push token
+await client.clearStoredCredentials();
 ```
 
-**Important**: This is typically not needed. The library manages authentication storage automatically. Only use this for advanced scenarios like implementing a "logout" feature that clears all stored data.
+`logout()` only disconnects. Without `clearStoredCredentials()`, the SDK can still reconnect with the saved account, for example when a push arrives.
 
 ### Native Integration
 

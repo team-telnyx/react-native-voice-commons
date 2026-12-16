@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cloud backup and device transfer rules for Android 12 and higher
+  (dataExtractionRules).
+  The SDK saves the SIP login, tokens and push details unencrypted, in
+  AsyncStorage (the RKStorage database) and telnyx_voice_prefs.xml. The other
+  two files are encrypted stores that 1.3.0 may have left behind. The demo also
+  sets android:allowBackup="false"; these rules still apply if that changes,
+  and to device transfers on Android 12+.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+        <exclude domain="sharedpref" path="RN_ENCRYPTED_STORAGE_SHARED_PREF.xml" />
+        <exclude domain="database" path="RKStorage" />
+        <exclude domain="database" path="RKStorage-journal" />
+        <exclude domain="database" path="RKStorage-wal" />
+        <exclude domain="database" path="RKStorage-shm" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
+        <exclude domain="sharedpref" path="RN_ENCRYPTED_STORAGE_SHARED_PREF.xml" />
+        <exclude domain="database" path="RKStorage" />
+        <exclude domain="database" path="RKStorage-journal" />
+        <exclude domain="database" path="RKStorage-wal" />
+        <exclude domain="database" path="RKStorage-shm" />
+    </device-transfer>
+</data-extraction-rules>

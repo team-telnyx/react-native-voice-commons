@@ -365,6 +365,23 @@ class TelnyxVoipClient {
     await this._sessionManager.disconnect();
   }
   /**
+   * Deletes the SIP login, credential token and push token that the SDK saved
+   * for automatic reconnection.
+   *
+   * `logout()` only disconnects, so call this as well when the account should
+   * be forgotten. Other saved preferences are kept. Encrypted copies saved by
+   * 1.3.0 are not deleted, but this version never reads them.
+   */
+  async clearStoredCredentials() {
+    this._throwIfDisposed();
+    const AsyncStorage = require('@react-native-async-storage/async-storage').default;
+    await Promise.all(
+      ['@telnyx_username', '@telnyx_password', '@credential_token', '@push_token'].map((key) =>
+        AsyncStorage.removeItem(key)
+      )
+    );
+  }
+  /**
    * Attempts to reconnect using previously stored configuration.
    *
    * This method is used for auto-reconnection scenarios where the app

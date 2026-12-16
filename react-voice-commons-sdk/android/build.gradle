@@ -39,7 +39,7 @@ dependencies {
     implementation "com.google.firebase:firebase-messaging:23.1.2"
     implementation "androidx.core:core-ktx:1.8.0"
     implementation "org.jetbrains.kotlin:kotlin-stdlib:1.8.21"
-    
+
     // React Native dependencies
     implementation "com.facebook.react:react-native:+"
 }

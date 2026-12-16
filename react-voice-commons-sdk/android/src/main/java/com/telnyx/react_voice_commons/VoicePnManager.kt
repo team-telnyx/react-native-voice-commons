@@ -272,7 +272,7 @@ object VoicePnManager {
             return editor.commit()
         }
     }
-    
+
     /**
      * Returns the push flow for [callId] when one is provided, otherwise the most
      * recent flow. A call id that does not own the stored flow never receives it,
@@ -350,7 +350,7 @@ object VoicePnManager {
             return callId
         }
     }
-    
+
     /**
      * Clears the most recent flow only. Other calls' retained flows survive so
      * answering one push cannot drop another push that is still pending.

@@ -16,7 +16,8 @@
 - Users who signed in on 1.3.0 need to sign in once more, because this version can't read the login that 1.3.0 saved.
 - Run `pod install`, then rebuild the iOS and Android apps.
 - `react-native-encrypted-storage` is no longer needed. You can remove it if your app doesn't use it.
-- `TelnyxVoipClient.clearStoredCredentials()`, added in 1.3.0, is removed. To delete the saved login, remove the storage keys listed in the README.
+- `clearStoredCredentials()` still works, and now deletes the unencrypted login. It can't delete an encrypted login that 1.3.0 saved, but this version never reads that one.
+- On Android, keep the saved login out of backups. The README lists the files to exclude.
 
 ## [1.3.0] (2026-12-15)
 
