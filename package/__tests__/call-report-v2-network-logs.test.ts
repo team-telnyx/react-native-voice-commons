@@ -194,6 +194,10 @@ describe('network_changed observations', () => {
       callReportV2: new CallReportV2Client(options),
     });
     await settleV2();
+    // A type change while reachable schedules a 1.5 s reconnect timer; keep it from
+    // outliving the test (it would log after Jest tears the file down). Plain
+    // assignment, not a spy: restored spies would be live again when the timer fires.
+    (client as any).onNetworkAvailable = () => {};
 
     const observe = (state: Record<string, unknown>) => (client as any).onNetInfoStateChange(state);
     observe({ type: 'cellular', isConnected: true, isInternetReachable: true });
