@@ -1,6 +1,6 @@
 # CHANGELOG.md
 
-## Unreleased
+## [1.3.1] (2026-12-17)
 
 ### Bug Fixing
 
