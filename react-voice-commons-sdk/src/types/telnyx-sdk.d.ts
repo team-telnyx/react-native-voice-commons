@@ -192,6 +192,11 @@ declare module '@telnyx/react-native-voice-sdk' {
       input: Omit<V2PushNotificationObservation, 'kind' | 'stage'>
     ): Promise<void>;
     reportCallNotification(input: Omit<V2CallNotificationObservation, 'kind'>): Promise<void>;
+    reportLogEntry(input: {
+      level: 'trace' | 'debug' | 'info' | 'warn' | 'error';
+      message: string;
+      timestamp?: string;
+    }): Promise<void>;
     /** JS `media_permission`: one answer to a microphone/camera access request. */
     reportMediaPermission(input: {
       callHandle?: string;

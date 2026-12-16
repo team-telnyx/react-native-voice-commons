@@ -96,6 +96,20 @@ const invalidateIncomingRegistration = extractFunction(
 );
 
 describe('iOS CallKitBridge audio lifecycle', () => {
+  it('reports CallKit audio activation, its result and interruptions to JS', () => {
+    expect(swiftSource).toContain('"CallAudioEvent",\n            ]');
+    expect(setupCallKit).toContain('AVAudioSession.interruptionNotification');
+    expect(didActivate).toContain('"callkit_audio_activation", fields: ["active": true]');
+    expect(didDeactivate).toContain('"callkit_audio_activation", fields: ["active": false]');
+    for (const body of [activateWebRTCAudio, enableForCallKit]) {
+      expect(body).toContain('activationError = error');
+      expect(body.indexOf('emitAudioActivationResult(')).toBeGreaterThan(
+        body.indexOf('unlockForConfiguration()')
+      );
+    }
+    expect(didDeactivate).toContain('error: deactivationError');
+  });
+
   it('does not reset audio when CallKit is already installed', () => {
     const providerGuard = setupCallKit.indexOf('guard callKitProvider == nil');
     const initialDisable = setupCallKit.indexOf('isAudioEnabled = false');

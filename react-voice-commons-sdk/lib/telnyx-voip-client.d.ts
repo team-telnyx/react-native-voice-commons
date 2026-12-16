@@ -79,6 +79,8 @@ export declare class TelnyxVoipClient {
   awaitCallReportV2Flush(options?: CallReportV2FlushOptions): Promise<boolean>;
   /** Subscribes to the native push relays so V2 observations stay genuine. */
   private _observeNativePushEvents;
+  /** iOS: logs CallKit audio activation and interruptions in Call Report V2. */
+  private _observeCallAudioEvents;
   /**
    * Check if the app was launched from a push notification.
    *

@@ -138,6 +138,31 @@ class CallReportV2Telemetry {
     this.correlationSources = {};
     /** B3: a microphone denial observed before the owner existed, reported once it does. */
     this.pendingMicrophoneDenial = null;
+    /** iOS call audio events seen before the owner existed (lock-screen answers), bounded. */
+    this.pendingCallAudioEvents = [];
+  }
+  /** Logs one iOS call audio event: CallKit activation, its result, or an interruption. */
+  async noteCallAudioEvent(event) {
+    if (!event?.name) return;
+    if (!this.owner) {
+      if (this.pendingCallAudioEvents.length >= 16) this.pendingCallAudioEvents.shift();
+      this.pendingCallAudioEvents.push(event);
+      return;
+    }
+    await this.reportCallAudioEvent(this.owner, event);
+  }
+  async reportCallAudioEvent(owner, event) {
+    try {
+      await owner.reportLogEntry({
+        level: 'info',
+        message: `${event.name} ${JSON.stringify(event.fields ?? {})}`,
+        ...(typeof event.timestampMs === 'number' && {
+          timestamp: new Date(event.timestampMs).toISOString(),
+        }),
+      });
+    } catch {
+      // Reporting never affects the call flow.
+    }
   }
   /**
    * B3: the Android RECORD_AUDIO gate refused the microphone, so the SDK never ran
@@ -274,6 +299,9 @@ class CallReportV2Telemetry {
     const deniedAt = this.pendingMicrophoneDenial;
     this.pendingMicrophoneDenial = null;
     if (deniedAt) await this.reportMicrophoneDenied(replacement, deniedAt);
+    for (const event of this.pendingCallAudioEvents.splice(0)) {
+      await this.reportCallAudioEvent(replacement, event);
+    }
     return replacement;
   }
   current() {

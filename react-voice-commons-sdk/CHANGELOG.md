@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Enhancement
+
+- iOS: Call Report V2 now logs when CallKit turns call audio on or off (`callkit_audio_activation`), whether that worked and the error if it didn't (`callkit_audio_activation_result`), and audio session interruptions (`audio_session_interruption`). Each entry lists the calls CallKit was tracking.
+
 ### Security
 
 - Encrypt the Android push token and pending push payload at rest: `VoicePnManager` now stores `voip_token` and `pending_voip_push` in EncryptedSharedPreferences (master key in the Android Keystore on API 23+; AndroidX `security-crypto` does not use AndroidKeyStore on API 21–22) instead of plain SharedPreferences, and legacy plaintext copies are migrated and removed on the next read. The demo app now also sets `android:allowBackup="false"` with backup rules excluding both prefs files, so the values are never included in cloud backups or device transfers.
