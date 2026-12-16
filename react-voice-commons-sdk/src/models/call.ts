@@ -26,6 +26,9 @@ export class Call {
 
   private _durationTimer?: NodeJS.Timeout;
   private _startTime?: Date;
+  // Kept so lifecycle handlers can tell a freshly dropped call that the SDK
+  // may still reattach from one that exhausted its reattach window.
+  private _droppedAt: number | null = null;
 
   constructor(
     private readonly _telnyxCall: TelnyxCall,
@@ -95,6 +98,13 @@ export class Call {
    */
   get currentState(): TelnyxCallState {
     return this._callState.value;
+  }
+
+  /**
+   * Timestamp when the call entered the DROPPED state, or null when it did not.
+   */
+  get droppedAt(): number | null {
+    return this._droppedAt;
   }
 
   /**
@@ -481,6 +491,7 @@ export class Call {
    */
   setConnecting(): void {
     console.log('Call: Setting state to CONNECTING for push notification answer');
+    this._droppedAt = null;
     this._callState.next(TelnyxCallState.CONNECTING);
   }
 
@@ -504,6 +515,15 @@ export class Call {
     // Map Telnyx call states to our simplified states
     this._telnyxCall.on('telnyx.call.state', (call: any, state: any) => {
       const telnyxState = this._mapToTelnyxCallState(state);
+
+      if (telnyxState === TelnyxCallState.DROPPED) {
+        if (this._droppedAt === null) {
+          this._droppedAt = Date.now();
+        }
+      } else {
+        this._droppedAt = null;
+      }
+
       this._callState.next(telnyxState);
 
       // Keep the dedicated held observable derived from call state. Updating

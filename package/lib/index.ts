@@ -39,6 +39,8 @@ export { DEFAULT_CALL_REPORT_CONFIG } from './call-report-models';
 export { resolveSignalingHost, DEV_HOST, PROD_HOST } from './env';
 
 // Call Quality Metrics
+export { OutboundAudioMonitor } from './outbound-audio-monitor';
+export type { OutboundAudioStall, AudioPacketCounts } from './outbound-audio-monitor';
 export { CallQualityLevel, calculateMOS, getQuality } from './quality-metrics';
 export type { CallQualityMetrics, QualityStatsRecord } from './quality-metrics';
 export {

@@ -82,6 +82,7 @@ jest.mock('../lib/login-handler', () => {
     login: jest.fn(() => Promise.resolve('sessid')),
     setAttachCall: jest.fn(),
     setFromPush: jest.fn(),
+    setReconnecting: jest.fn(),
     cancelPendingLogin: jest.fn(),
   }));
   LoginHandler.persistedSessionId = jest.fn(() => null);

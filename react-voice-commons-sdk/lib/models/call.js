@@ -91,6 +91,9 @@ class Call {
     this._onQualityMetrics = (metrics) => {
       this._qualityMetrics.next(metrics);
     };
+    // Kept so lifecycle handlers can tell a freshly dropped call that the SDK
+    // may still reattach from one that exhausted its reattach window.
+    this._droppedAt = null;
     // Set initial state based on whether this is a reattached call
     if (isReattached) {
       console.log('Call: Setting initial state to ACTIVE for reattached call');
@@ -141,6 +144,12 @@ class Call {
    */
   get currentState() {
     return this._callState.value;
+  }
+  /**
+   * Timestamp when the call entered the DROPPED state, or null when it did not.
+   */
+  get droppedAt() {
+    return this._droppedAt;
   }
   /**
    * Current mute state (synchronous access)
@@ -493,6 +502,7 @@ class Call {
    */
   setConnecting() {
     console.log('Call: Setting state to CONNECTING for push notification answer');
+    this._droppedAt = null;
     this._callState.next(call_state_1.TelnyxCallState.CONNECTING);
   }
   /**
@@ -514,6 +524,13 @@ class Call {
     // Map Telnyx call states to our simplified states
     this._telnyxCall.on('telnyx.call.state', (call, state) => {
       const telnyxState = this._mapToTelnyxCallState(state);
+      if (telnyxState === call_state_1.TelnyxCallState.DROPPED) {
+        if (this._droppedAt === null) {
+          this._droppedAt = Date.now();
+        }
+      } else {
+        this._droppedAt = null;
+      }
       this._callState.next(telnyxState);
       // Keep the dedicated held observable derived from call state. Updating
       // this only after the low-level SDK emits its successful transition

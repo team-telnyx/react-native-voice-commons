@@ -28,6 +28,9 @@ declare class CallKitCoordinator {
   private pendingHeldRequests;
   private autoAnswerCallUUIDs;
   private reportedV2Actions;
+  private iceRecoveryWatchers;
+  private audioResetTimers;
+  private lastCallStates;
   private voipClient;
   static getInstance(): CallKitCoordinator;
   private constructor();
@@ -107,6 +110,12 @@ declare class CallKitCoordinator {
    * Set up listeners for WebRTC call state changes
    */
   private setupWebRTCCallListeners;
+  private startIceRecoveryWatch;
+  private stopIceRecoveryWatch;
+  /** Rebuilds the audio device after the network comes back, as the native SDK does. */
+  private scheduleAudioReset;
+  /** Handle a mute or unmute from the CallKit call screen. */
+  handleCallKitMuted(callKitUUID: string, isMuted: boolean): Promise<void>;
   /**
    * Clean up call mappings and listeners
    */

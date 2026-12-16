@@ -45,6 +45,8 @@ import type { CallReportConfig, CallReportSummary } from './call-report-models';
 import { DEFAULT_CALL_REPORT_CONFIG } from './call-report-models';
 import { QualityMetricsCollector } from './quality-metrics-collector';
 import { QualityWarningMonitor, type TelnyxQualityWarning } from './quality-warning-monitor';
+import { OutboundAudioMonitor, readAudioPacketCounts } from './outbound-audio-monitor';
+import type { OutboundAudioStall } from './outbound-audio-monitor';
 import type { CallQualityMetrics } from './quality-metrics';
 import { CALL_REPORT_ID, VOICE_SDK_ID } from './global';
 import { DEFAULT_SDK_IDENTITY, type SDKIdentity } from './env';
@@ -52,6 +54,7 @@ import { DEFAULT_SDK_IDENTITY, type SDKIdentity } from './env';
 type CallEvents = {
   'telnyx.call.state': (call: Call, state: CallState) => void;
   'telnyx.call.qualityMetrics': (metrics: CallQualityMetrics) => void;
+  'telnyx.call.outboundAudioStalled': (call: Call, stall: OutboundAudioStall) => void;
 };
 
 /** Coded SDK error vocabulary mirrored from the JS/Flutter error registries. */
@@ -410,6 +413,7 @@ export class Call extends EventEmitter<CallEvents> {
   private readonly sdkIdentity: SDKIdentity;
   private recoveryHooks?: CallRecoveryHooks;
   private signalingHealthMonitor: SignalingHealthMonitor | null = null;
+  private outboundAudioMonitor: OutboundAudioMonitor | null = null;
 
   constructor({
     connection,
@@ -808,16 +812,19 @@ export class Call extends EventEmitter<CallEvents> {
 
     this.markV2Timing('send-sdp');
     await this.connection.sendAndWait(
-      createAnswerMessage({
-        callId: this.callId,
-        dialogParams: {},
-        sdp: this.getLocalSdpForSignaling(),
-        telnyxLegId: this.telnyxLegId!,
-        telnyxSessionId: this.telnyxSessionId!,
-        sessionId: this.sessionId,
-        customHeaders,
-        ...pushAnswerParams,
-      }, this.sdkIdentity)
+      createAnswerMessage(
+        {
+          callId: this.callId,
+          dialogParams: {},
+          sdp: this.getLocalSdpForSignaling(),
+          telnyxLegId: this.telnyxLegId!,
+          telnyxSessionId: this.telnyxSessionId!,
+          sessionId: this.sessionId,
+          customHeaders,
+          ...pushAnswerParams,
+        },
+        this.sdkIdentity
+      )
     );
 
     if (this.isTrickleIceEnabled()) {
@@ -875,17 +882,20 @@ export class Call extends EventEmitter<CallEvents> {
         throw new Error('[Call] Local SDP not available');
       }
 
-      const attachMessage = createAttachMessage({
-        callId: this.callId,
-        sessionId: this.sessionId,
-        sdp: this.getLocalSdpForSignaling(),
-        customHeaders: this.inviteCustomHeaders || [],
-        destinationNumber: this.options.destinationNumber || '',
-        callerIdName: this.options.callerIdName || '',
-        callerIdNumber: this.options.callerIdNumber || '',
-        clientState: this.options.clientState || '',
-        userVariables: [], // Not available in CallOptions, using empty array
-      }, this.sdkIdentity);
+      const attachMessage = createAttachMessage(
+        {
+          callId: this.callId,
+          sessionId: this.sessionId,
+          sdp: this.getLocalSdpForSignaling(),
+          customHeaders: this.inviteCustomHeaders || [],
+          destinationNumber: this.options.destinationNumber || '',
+          callerIdName: this.options.callerIdName || '',
+          callerIdNumber: this.options.callerIdNumber || '',
+          clientState: this.options.clientState || '',
+          userVariables: [], // Not available in CallOptions, using empty array
+        },
+        this.sdkIdentity
+      );
 
       log.debug('[Call] Sending attach message for reattachment:', {
         callId: this.callId,
@@ -1258,13 +1268,16 @@ export class Call extends EventEmitter<CallEvents> {
     try {
       this.markV2Timing('send-sdp');
       const msg = await this.connection.sendAndWait(
-        createInviteMessage({
-          attach: false,
-          callOptions: this.options,
-          sessionId: this.sessionId,
-          callId: this.callId,
-          sdp: this.getLocalSdpForSignaling(),
-        }, this.sdkIdentity)
+        createInviteMessage(
+          {
+            attach: false,
+            callOptions: this.options,
+            sessionId: this.sessionId,
+            callId: this.callId,
+            sdp: this.getLocalSdpForSignaling(),
+          },
+          this.sdkIdentity
+        )
       );
 
       if (!isInviteACKMessage(msg)) {
@@ -1398,6 +1411,9 @@ export class Call extends EventEmitter<CallEvents> {
     // network-loss drops, and hold renegotiations must not race recovery.
     if (state !== 'active') {
       this.signalingHealthMonitor?.cancel(`call-state:${state}`);
+      this.outboundAudioMonitor?.stop();
+    } else {
+      this.startOutboundAudioMonitor();
     }
 
     // Start stats collection when call becomes active
@@ -1652,6 +1668,40 @@ export class Call extends EventEmitter<CallEvents> {
 
   private describeRecoveryError(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  /**
+   * Watches an active call for remote audio arriving while no local audio is sent, and emits
+   * `telnyx.call.outboundAudioStalled` so the platform layer can restart audio capture.
+   */
+  private startOutboundAudioMonitor(): void {
+    if (!this.outboundAudioMonitor) {
+      this.outboundAudioMonitor = new OutboundAudioMonitor({
+        readPacketCounts: () => readAudioPacketCounts(this.peer?.getPeerConnection() as any),
+        isMuted: () => this.isLocalAudioMuted(),
+        onStall: (stall) => {
+          log.warn('[Call] Outbound audio stalled', { callId: this.callId, ...stall });
+          this.callReportCollector?.log('warn', 'Outbound audio stalled', stall);
+          this.emit('telnyx.call.outboundAudioStalled', this, stall);
+        },
+        onGiveUp: (counts) => {
+          log.warn('[Call] Outbound audio still stalled; no more reports', {
+            callId: this.callId,
+            ...counts,
+          });
+          this.callReportCollector?.log('warn', 'Outbound audio still stalled', {
+            packetsSent: counts.sent,
+            packetsReceived: counts.received,
+          });
+        },
+      });
+    }
+    this.outboundAudioMonitor.start();
+  }
+
+  private isLocalAudioMuted(): boolean {
+    const tracks: any[] = (this.options.localStream as any)?.getAudioTracks?.() ?? [];
+    return tracks.length === 0 || tracks.every((track) => track.enabled === false);
   }
 
   /**

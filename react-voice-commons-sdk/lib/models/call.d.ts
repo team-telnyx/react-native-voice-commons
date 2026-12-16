@@ -26,6 +26,7 @@ export declare class Call {
   private readonly _onQualityMetrics;
   private _durationTimer?;
   private _startTime?;
+  private _droppedAt;
   constructor(
     _telnyxCall: TelnyxCall,
     _callId: string,
@@ -66,6 +67,10 @@ export declare class Call {
    * Current call state (synchronous access)
    */
   get currentState(): TelnyxCallState;
+  /**
+   * Timestamp when the call entered the DROPPED state, or null when it did not.
+   */
+  get droppedAt(): number | null;
   /**
    * Current mute state (synchronous access)
    */

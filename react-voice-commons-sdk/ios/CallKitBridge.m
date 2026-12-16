@@ -60,6 +60,11 @@ RCT_EXTERN_METHOD(updateCall:(NSString *)callUUID
 RCT_EXTERN_METHOD(getActiveCalls:(RCTPromiseResolveBlock)resolve 
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(restartAudioDevice:(NSString *)callUUID
+                  reason:(NSString *)reason
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 #if DEBUG
 RCT_EXTERN_METHOD(simulateAudioSetupRace:(NSString *)callUUID
                   delayMilliseconds:(nonnull NSNumber *)delayMilliseconds
