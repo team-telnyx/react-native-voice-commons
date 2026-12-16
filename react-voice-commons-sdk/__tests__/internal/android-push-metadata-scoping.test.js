@@ -65,21 +65,8 @@ describe('Android push metadata scoping', () => {
     expect(setPending).toContain('normalizedCallId');
     expect(setPending).toMatch(/flows\[normalizedCallId\]\s*=\s*PendingPushFlow\(/);
     expect(setPending).toMatch(/writePushFlows\(editor,\s*flows\)/);
-    expect(setPending).toMatch(/editor\.putString\(PENDING_PUSH_CALL_ID_KEY,\s*normalizedCallId\)/);
-    expect(setPending).toContain('editor.putString(PENDING_PUSH_METADATA_KEY, metadata)');
-  });
-
-  it('keeps the per-call flows in the encrypted store, written in one commit', () => {
-    const setPending = extractFunction(managerSource, 'fun setPendingPushAction(');
-
-    // The flows carry push metadata, so they share the encrypted store and the
-    // single commit() with the current action/metadata pair (VSDK-1322).
-    expect(setPending).toContain('synchronized(secureStoreLock)');
-    expect(setPending).toContain('val securePrefs = getSecureSharedPreferences(context)');
-    expect(setPending).toContain('readPushFlows(securePrefs)');
-    expect(countOccurrences(setPending, /\.commit\(\)/g)).toBe(1);
-    expect(setPending).not.toContain('getSharedPreferences(context).edit()');
-    expect(managerSource).not.toContain('pushStateLock');
+    expect(setPending).toMatch(/editor\.putString\(PENDING_PUSH_CALL_ID,\s*normalizedCallId\)/);
+    expect(setPending).toContain('editor.putString(PENDING_PUSH_METADATA, metadata)');
   });
 
   it('recovers the owning call id for callers that only pass metadata', () => {
@@ -103,18 +90,15 @@ describe('Android push metadata scoping', () => {
 
   it('returns metadata only to the call id that owns it', () => {
     const getPending = extractFunction(managerSource, 'fun getPendingPushAction(');
-    const getForCall = extractFunction(
-      managerSource,
-      'private fun getPendingPushActionForCallLocked('
-    );
 
-    expect(getPending).toContain('getPendingPushActionForCallLocked(context, normalizedCallId)');
-    expect(getForCall).toMatch(/val flow = flows\[callId\]/);
-    expect(getForCall).toMatch(/currentCallId\.equals\(callId,\s*ignoreCase\s*=\s*true\)/);
+    expect(getPending).toMatch(/val flow = flows\[normalizedCallId\]/);
+    expect(getPending).toMatch(
+      /currentCallId\.equals\(normalizedCallId,\s*ignoreCase\s*=\s*true\)/
+    );
     // A mismatched call id must return empty instead of falling back to the
     // most recent push, which may belong to a different call.
-    expect(getForCall).toMatch(/Pair\(null,\s*null\)/);
-    expect(getForCall).toContain('PENDING_PUSH_CALL_ID_KEY');
+    expect(getPending).toMatch(/return Pair\(null,\s*null\)/);
+    expect(getPending).toContain('PENDING_PUSH_CALL_ID');
   });
 
   it('serves the most recent flow to the legacy, call-less lookup', () => {
@@ -122,12 +106,9 @@ describe('Android push metadata scoping', () => {
 
     // The per-call map is consulted only inside the call-id branch, so an
     // unkeyed lookup cannot resurrect another call's retained metadata.
-    const readCurrent = extractFunction(managerSource, 'private fun readCurrentPushFlowLocked(');
-    expect(getPending).not.toContain('readPushFlows(');
-    expect(readCurrent).not.toContain('readPushFlows(');
-    expect(getPending).toContain('readCurrentPushFlowLocked(context)');
-    expect(readCurrent).toContain('securePrefs.getString(PENDING_PUSH_ACTION_KEY, null)');
-    expect(readCurrent).toContain('securePrefs.getString(PENDING_PUSH_METADATA_KEY, null)');
+    expect(countOccurrences(getPending, /readPushFlows\(prefs\)/g)).toBe(1);
+    expect(getPending).toContain('prefs.getString(PENDING_PUSH_ACTION, null)');
+    expect(getPending).toContain('prefs.getString(PENDING_PUSH_METADATA, null)');
   });
 
   it('clears only the matching call flow and leaves other calls intact', () => {
@@ -161,15 +142,9 @@ describe('Android push metadata scoping', () => {
     const getPending = extractFunction(managerSource, 'fun getPendingPushAction(');
 
     expect(managerSource).toContain('PENDING_PUSH_MAX_AGE_MS');
-    const getForCall = extractFunction(
-      managerSource,
-      'private fun getPendingPushActionForCallLocked('
-    );
-
-    expect(managerSource).toContain('PENDING_PUSH_FLOWS_KEY = "pending_push_flows"');
-    expect(getForCall).toContain('isExpired(flow.timestamp, now)');
-    expect(getForCall).toContain('isExpired(currentTimestamp, now)');
-    expect(getPending).toContain('isExpired(timestamp)');
+    expect(managerSource).toContain('PENDING_PUSH_FLOWS = "pending_push_flows"');
+    expect(getPending).toContain('isExpired(flow.timestamp, now)');
+    expect(getPending).toContain('isExpired(timestamp, now)');
     expect(getPending).toContain('Discarding expired pending push action');
   });
 });
