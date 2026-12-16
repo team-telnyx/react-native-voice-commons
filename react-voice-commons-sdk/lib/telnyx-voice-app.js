@@ -692,9 +692,12 @@ const TelnyxVoiceAppComponent = ({
               targetCall.hangup().catch((error) => {
                 log(`Error ending call ${event.callId}:`, error);
               });
-              // The live call fulfilled the action itself; the stored action
-              // must not be re-read later as a declined push call.
-              void VoicePnBridge.clearPendingCallAction().catch(() => undefined);
+              // The live call fulfilled a Decline itself; the stored action must
+              // not be re-read later as a declined push call. Hangup/endCall
+              // keep main's stored-action handling untouched.
+              if (event.action === 'reject') {
+                void VoicePnBridge.clearPendingCallAction().catch(() => undefined);
+              }
             } else if (event.action === 'reject') {
               // Call Report V2: a Decline for a call the SDK never attached to
               // (the push flow was cleared natively before JS ran) closes here.
