@@ -445,6 +445,18 @@ The `TelnyxMainActivity` provides:
 
 See [Push Notification Flow](#push-notification-flow) below for how to detect push-launched cold starts and avoid double-login.
 
+### 3. Call Report V2 flush before your call foreground service stops
+
+On Android 15+ a background app loses network ~5 s after leaving the foreground unless a foreground service (FGS) is running. When a call ends in the background, the SDK therefore defers stopping its own `CallForegroundService` until the final Call Report V2 records (`call_ended`, last metrics, summary) have been handed off and lingered — bounded by the same 4 s cap as Android, never delaying hang-up UX. If your app owns its own call foreground service (or stops `CallForegroundService` itself), await the flush first:
+
+```ts
+// Stop even on timeout; a new call keeps the service.
+await voipClient.awaitCallReportV2Flush({ timeoutMs: 4000 });
+// ...stop your foreground service here.
+```
+
+`awaitCallReportV2Flush` returns promptly (`true`) when Call Report V2 is disabled or has no reporting owner; otherwise it waits for pending reports to reach the native bridge and then lingers ~2 s so the proxy forwards them. A `true` result is **not** a server acknowledgement (the transport has no per-frame acks) — it means the records left the local queues.
+
 ### iOS Integration
 
 ### 1. AppDelegate Setup
@@ -497,6 +509,7 @@ public class AppDelegate: ExpoAppDelegate, PKPushRegistryDelegate {
 4. **Background Processing**: Seamless app state transitions and background call handling
 5. **Intent Processing**: Android intent handling for notification actions (Answer/Decline)
 6. **Token Management**: Automatic push token registration and updates
+7. **Call Report V2 Flush (Android)**: the call foreground service stays up for a bounded window (with a silent "Call ended" notification) after a call ends, so the final Call Report V2 records are not queued behind a stopped service — see [the flush section](#3-call-report-v2-flush-before-your-call-foreground-service-stops)
 
 ## Running the Demo Application
 

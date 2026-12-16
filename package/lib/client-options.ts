@@ -3,6 +3,8 @@ import type { TelnyxEnvironment } from './env';
 import type { TelnyxIceServer } from './ice-servers';
 
 export interface ClientOptions {
+  /** Explicit local-candidate native V2 owner; omitted preserves existing V1-only hosts. */
+  callReportV2?: import('./call-report-v2').CallReportV2Client;
   /**
    * Signaling environment used by the WebSocket connection.
    * @default 'production'

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["telnyx", "callreportv2"],
+  "ios": {
+    "iosModuleName": "TelnyxCallReportV2RN"
+  },
+  "android": {
+    "androidNamespace": ["telnyx", "callreportv2"],
+    "androidCxxLibName": "TelnyxCallReportV2RN"
+  },
+  "autolinking": {
+    "TelnyxCallReportV2": {
+      "swift": "HybridTelnyxCallReportV2",
+      "kotlin": "HybridTelnyxCallReportV2"
+    }
+  }
+}

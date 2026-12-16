@@ -24,11 +24,7 @@ import log from 'loglevel';
  */
 
 export type SignalingHealthMonitorState =
-  | 'idle'
-  | 'probing'
-  | 'iceRestarting'
-  | 'verifyingMedia'
-  | 'reattaching';
+  'idle' | 'probing' | 'iceRestarting' | 'verifyingMedia' | 'reattaching';
 
 export type RecoveryFailureKind = 'failed' | 'disconnected';
 export type RecoveryOutcome = 'iceRestart' | 'reattach';
@@ -58,6 +54,53 @@ export type RecoveryLogger = {
   warn(message: string, context?: Record<string, unknown>): void;
   error(message: string, context?: Record<string, unknown>): void;
 };
+
+/** JS SignalingHealthMonitor `_triggerSignalingRecovery` source values. */
+export type SignalingRecoverySource = 'probe' | 'request' | 'peer_failure' | 'no_rtp';
+
+/**
+ * The JS SDK's recovery warnings (warnings.ts 36003/36004), raised where JS
+ * `SignalingHealthMonitor` triggers them and native #903 `SignalingHealthMonitor`
+ * calls `onWarning`: 36003 when signaling recovery (reconnect/reattach) is
+ * forced, with the reason and source; 36004 when a media-only ICE restart
+ * starts, with the reason.
+ */
+export type RecoveryWarning =
+  | {
+      code: 36003;
+      name: 'SIGNALING_RECOVERY_REQUIRED';
+      message: 'Signaling recovery required';
+      extra: { reason: string; source: SignalingRecoverySource };
+    }
+  | {
+      code: 36004;
+      name: 'MEDIA_RECOVERY_REQUIRED';
+      message: 'Media recovery required';
+      extra: { reason: string };
+    };
+
+/**
+ * JS source of a fallback reason: an unanswered probe is 'probe', missing RTP
+ * after the restart is 'no_rtp', and every peer/ICE failure path (restart
+ * failed or timed out, failure again during verification, signaling
+ * unavailable for a media failure) is 'peer_failure', as in native #903.
+ */
+export function signalingRecoverySource(reason: string): SignalingRecoverySource {
+  if (reason.startsWith('signaling-probe')) return 'probe';
+  if (reason === 'no-rtp-growth') return 'no_rtp';
+  return 'peer_failure';
+}
+
+/**
+ * The 36003 `reason` in native #903's tokens (`probe_timeout`, `probe_send_failed`,
+ * `restart_timeout`, `restart_failed`, `signaling_unavailable`, ...): this monitor's
+ * fallback reason with the probe outcome named as native names it.
+ */
+export function signalingRecoveryReason(reason: string): string {
+  if (reason === 'signaling-probe-timeout') return 'probe_timeout';
+  if (reason === 'signaling-probe-error') return 'probe_send_failed';
+  return reason.replace(/-/g, '_');
+}
 
 /**
  * Timing configuration. Defaults match the iOS `SignalingHealthMonitor`
@@ -161,6 +204,9 @@ export type SignalingHealthMonitorDeps = {
   /** Invoked when recovery completed successfully, with the path that recovered it. */
   onRecovered?(outcome: RecoveryOutcome): void;
 
+  /** Invoked with each JS recovery warning (36003/36004) the monitor raises. */
+  onWarning?(warning: RecoveryWarning): void;
+
   config?: Partial<SignalingHealthMonitorConfig>;
   logger?: RecoveryLogger;
   now?(): number;
@@ -213,6 +259,8 @@ export class SignalingHealthMonitor {
    * `shouldEvaluateRelayFallback`).
    */
   private shouldEvaluateRelayFallback = false;
+  /** What started the current media recovery: the 36004 reason (JS `_triggerIceRestart`). */
+  private mediaRecoveryTrigger: string | null = null;
 
   constructor(deps: SignalingHealthMonitorDeps) {
     this.deps = deps;
@@ -425,6 +473,7 @@ export class SignalingHealthMonitor {
     this.episodeSource = null;
     this.probePurpose = null;
     this.pendingMediaRecovery = null;
+    this.mediaRecoveryTrigger = null;
     this.currentGeneration += 1;
     this.currentState = 'idle';
   }
@@ -519,9 +568,7 @@ export class SignalingHealthMonitor {
         this.logger.info('Peer connection recovered before the disconnected delay elapsed');
         return;
       }
-      this.logger.warn(
-        `Peer connection remained disconnected for ${delayMs}ms; starting recovery`
-      );
+      this.logger.warn(`Peer connection remained disconnected for ${delayMs}ms; starting recovery`);
       this.requestMediaRecovery('disconnected', 'peerConnection');
     }, delayMs);
   }
@@ -551,6 +598,17 @@ export class SignalingHealthMonitor {
 
   private describeSource(source: RecoveryFailureSource): string {
     return source === 'ice' ? 'ICE' : 'Peer connection';
+  }
+
+  /** A warning observer never affects recovery. */
+  private emitWarning(warning: RecoveryWarning): void {
+    try {
+      this.deps.onWarning?.(warning);
+    } catch (error) {
+      this.logger.debug('Recovery warning observer threw', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private startEpisode(kind: RecoveryFailureKind, source: RecoveryFailureSource): void {
@@ -596,6 +654,7 @@ export class SignalingHealthMonitor {
    * otherwise probe signaling before restarting.
    */
   private beginMediaRecovery(trigger: string): void {
+    this.mediaRecoveryTrigger = trigger;
     if (!this.deps.isSignalingAvailable()) {
       this.logger.warn(`${trigger} with signaling unavailable; starting reconnect/reattach`);
       void this.performFallback('signaling-unavailable');
@@ -656,6 +715,7 @@ export class SignalingHealthMonitor {
         // The answered probe just proved signaling is alive, so the deferred
         // media failure goes straight to an ICE restart.
         this.episodeSource = pending.source;
+        this.mediaRecoveryTrigger = `${this.describeSource(pending.source)} ${pending.kind}`;
         this.logger.info('Signaling health probe answered; starting deferred media recovery', {
           kind: pending.kind,
           source: pending.source,
@@ -691,6 +751,15 @@ export class SignalingHealthMonitor {
       }
       void this.performFallback('restart-timeout');
     }, this.config.iceRestartTimeoutMs);
+
+    // JS `_triggerIceRestart` / native #903 `beginMediaRecovery`: a media-only
+    // recovery (signaling healthy) is underway.
+    this.emitWarning({
+      code: 36004,
+      name: 'MEDIA_RECOVERY_REQUIRED',
+      message: 'Media recovery required',
+      extra: { reason: this.mediaRecoveryTrigger ?? 'ice-restart' },
+    });
 
     try {
       const offerSdp = await this.deps.restartIce();
@@ -796,6 +865,14 @@ export class SignalingHealthMonitor {
     this.clearVerifyTimers();
     this.setState('reattaching');
     this.logger.info('Falling back to reconnect/register/reattach', { reason });
+    // JS `_triggerSignalingRecovery` / native #903 `performReattachOnce`: socket-level
+    // recovery is being forced.
+    this.emitWarning({
+      code: 36003,
+      name: 'SIGNALING_RECOVERY_REQUIRED',
+      message: 'Signaling recovery required',
+      extra: { reason: signalingRecoveryReason(reason), source: signalingRecoverySource(reason) },
+    });
 
     const evaluateRelayFallback = this.shouldEvaluateRelayFallback;
     this.shouldEvaluateRelayFallback = false;

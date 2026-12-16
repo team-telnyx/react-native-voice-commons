@@ -3,5 +3,6 @@ module.exports = {
   LoginHandler: jest.fn(() => ({
     login: jest.fn(),
     logout: jest.fn(),
+    cancelPendingLogin: jest.fn(),
   })),
 };

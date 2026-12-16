@@ -1,0 +1,7 @@
+# This companion is source/codegen only; generated native build products and local
+# private shared binaries must never become part of the parent SDK's npm archive.
+android/build/
+android/.cxx/
+LocalArtifacts/
+node_modules/
+tests/

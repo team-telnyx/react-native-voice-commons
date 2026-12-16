@@ -17,6 +17,13 @@ export declare class CallStateController {
   private readonly _calls;
   private readonly _callMap;
   private _disposed;
+  /** Outgoing calls whose SDK newCall (getUserMedia, which may show the OS mic prompt) is still pending. */
+  private _startingCalls;
+  /**
+   * True while an outgoing call is being created and has no Call yet: the SDK is
+   * still in getUserMedia, whose Android permission dialog pauses the activity.
+   */
+  get isStartingCall(): boolean;
   private _listenerClient?;
   private _isWaitingForInvite?;
   private _onInviteAutoAccepted?;
@@ -93,6 +100,7 @@ export declare class CallStateController {
     callerNumber?: string,
     customHeaders?: CustomHeaders
   ): Promise<Call>;
+  private _startingCall;
   /**
    * Normalize public custom headers into the format expected by the underlying SDK.
    */

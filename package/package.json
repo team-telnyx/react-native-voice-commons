@@ -11,7 +11,8 @@
     "lib",
     "ios",
     "TelnyxReactNativeVoiceSdk.podspec",
-    "README.md"
+    "README.md",
+    "call-report-v2-native"
   ],
   "scripts": {
     "test": "jest",
@@ -43,7 +44,8 @@
   },
   "peerDependencies": {
     "react": ">=16.8.0",
-    "react-native": ">=0.60.0"
+    "react-native": ">=0.60.0",
+    "react-native-nitro-modules": "0.16.0"
   },
   "dependencies": {
     "@react-native-community/netinfo": "^11.4.1",
@@ -66,5 +68,10 @@
   "publishConfig": {
     "access": "public",
     "provenance": true
+  },
+  "peerDependenciesMeta": {
+    "react-native-nitro-modules": {
+      "optional": true
+    }
   }
 }

@@ -1,0 +1,21 @@
+require 'pathname'
+host = ENV.fetch('TELNYX_V2_RN_HOST')
+rn_path = Pathname.new(File.join(host, 'node_modules/react-native')).relative_path_from(Pathname.new(__dir__)).to_s
+companion = ENV.fetch('TELNYX_V2_RN_COMPANION')
+ENV['RCT_NEW_ARCH_ENABLED'] = '0'
+require File.join(host, 'node_modules/react-native/scripts/react_native_pods')
+platform :ios, '15.1'
+install! 'cocoapods', :deterministic_uuids => false
+prepare_react_native_project!
+target 'V2Probe' do
+  pod 'NitroModules', :path => File.join(host, 'node_modules/react-native-nitro-modules')
+  pod 'TelnyxCallReportV2RN', :path => companion
+  use_react_native!(:path => rn_path, :hermes_enabled => true,
+    :fabric_enabled => false, :app_path => File.expand_path('..', __dir__), :privacy_file_aggregation_enabled => false)
+  post_install do |installer|
+    react_native_post_install(installer, rn_path, :mac_catalyst_enabled => false, :ccache_enabled => false)
+    installer.pods_project.targets.each do |target|
+      target.build_configurations.each { |c| c.build_settings['CLANG_CXX_LANGUAGE_STANDARD'] = 'c++17' } if target.name == 'fmt'
+    end
+  end
+end

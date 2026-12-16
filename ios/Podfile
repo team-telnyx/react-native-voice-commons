@@ -18,6 +18,9 @@ target 'telnyxreactnativevoicesdkdemo' do
 
   # Local development pod for TelnyxVoiceCommons
   pod 'TelnyxVoiceCommons', :path => '../react-voice-commons-sdk'
+  # CocoaPods Trunk is read-only (since 2026-12-02), so TelnyxSharedModule 0.2.10 (Call Report V2)
+  # is resolved from its release podspec. Apps using the V2 native adapter need the same line.
+  pod 'TelnyxSharedModule', :podspec => 'https://raw.githubusercontent.com/team-telnyx/telnyx-shared-module/0.2.10/TelnyxSharedModule.podspec'
 
   if ENV['EXPO_USE_COMMUNITY_AUTOLINKING'] == '1'
     config_command = ['node', '-e', "process.argv=['', '', 'config'];require('@react-native-community/cli').run()"];

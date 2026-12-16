@@ -1,3 +1,5 @@
+import { v2PeerConfiguration } from './call-report-v2-media';
+import { V2TimingMarks } from './v2-host-events';
 import log from 'loglevel';
 import {
   mediaDevices,
@@ -28,11 +30,12 @@ export type TrickleIceCandidate = {
 };
 
 export class Peer {
-  public static createOffer = async (callOptions: CallOptions) => {
+  public static createOffer = async (callOptions: CallOptions, onPeerReady?: (peer: Peer) => void) => {
     const peer = await new Peer(callOptions)
       .createPeerConnection()
-      .attachLocalStream({ audio: true, video: false })
-      .then((peer) => peer.createOffer());
+      .attachLocalStream({ audio: true, video: false });
+    onPeerReady?.(peer);
+    await peer.createOffer();
 
     if (!peer.useTrickleIce) {
       await peer.waitForIceGatheringComplete();
@@ -43,6 +46,11 @@ export class Peer {
 
   public mediaConstraints: MediaConstraints;
   private instance: RTCPeerConnection | null;
+  private v2Configuration?: ReturnType<typeof v2PeerConfiguration>;
+
+  public get v2MediaConfiguration() {
+    return this.v2Configuration;
+  }
   private options: CallOptions;
   private iceGatheringComplete: DeferredPromise<boolean> | null;
   private reporter: WebRTCReporter | null = null;
@@ -72,6 +80,30 @@ export class Peer {
    * can coexist with connected ICE) from an ICE failure.
    */
   public onPeerConnectionStateChange: ((state: string) => void) | null = null;
+
+  /**
+   * Callback for every gathered local ICE candidate, for Call Report V2
+   * observations. Independent of Trickle ICE: gathered candidates are
+   * reported to telemetry even when they are not signaled.
+   */
+  public onV2LocalCandidate: ((candidate: TrickleIceCandidate) => void) | null = null;
+  /** Call Report V2: an ICE or peer connection state transition (native #903 state callbacks). */
+  public onV2PeerStateChange: (() => void) | null = null;
+  /** B3: getUserMedia granted this peer's stream; read once by the call's V2 report. */
+  private v2MediaGranted = false;
+
+  /** B3: true once after this peer's own getUserMedia granted the local stream. */
+  public takeV2MediaGranted(): boolean {
+    const granted = this.v2MediaGranted;
+    this.v2MediaGranted = false;
+    return granted;
+  }
+
+  /** True while any gathered local candidate has been observed for V2 timing. */
+  private v2IceGatheringStartedAtMs: number | null = null;
+  private v2IceGatheringStateName: string | null = null;
+  /** JS call_timings marks of this peer (performance-mark suffixes); the call merges them. */
+  public readonly v2Marks = new V2TimingMarks();
 
   /** True while an ICE restart exchange is in progress on this peer. */
   public isIceRestarting = false;
@@ -184,6 +216,7 @@ export class Peer {
     await this.instance.setRemoteDescription(
       new RTCSessionDescription(snapshot as RTCSessionDescriptionInit)
     );
+    this.v2Marks.mark('set-remote-description');
     await this.flushPendingRemoteCandidates();
     return this;
   };
@@ -205,15 +238,18 @@ export class Peer {
     log.debug('[Peer] Creating peer connection');
 
     this.iceGatheringComplete = createDeferredPromise(1000);
-    const instance = new RTCPeerConnection({
+    const configuration: NonNullable<ConstructorParameters<typeof RTCPeerConnection>[0]> = {
       bundlePolicy: this.options.peerConnectionOptions?.bundlePolicy || 'max-compat',
       iceServers: this.getIceServers(),
       iceTransportPolicy: this.options.peerConnectionOptions?.iceTransportPolicy || 'all',
       rtcpMuxPolicy: this.options.peerConnectionOptions?.rtcpMuxPolicy || 'require',
       iceCandidatePoolSize: this.options.peerConnectionOptions?.prefetchIceCandidates ? 10 : 0,
-    });
+    };
+    this.v2Configuration = v2PeerConfiguration(configuration);
+    const instance = new RTCPeerConnection(configuration);
 
     this.instance = instance;
+    this.v2Marks.mark('new-peer');
     this.instance.addEventListener('icecandidate', this.onIceCandidate);
     this.instance.addEventListener('icecandidateerror', this.onIceCandidateError);
     this.instance.addEventListener('icegatheringstatechange', this.onIceGatheringStateChange);
@@ -230,8 +266,10 @@ export class Peer {
     if (!this.instance) {
       throw new Error('[Peer] Cannot create answer before peer connection');
     }
+    this.v2Marks.mark('start-negotiation');
     const answer = await this.instance.createAnswer();
-    await this.instance.setLocalDescription(answer).catch((error) => {
+    this.v2Marks.mark('create-answer');
+    await this.instance.setLocalDescription(answer).then(() => this.v2Marks.mark('set-local-description')).catch((error) => {
       log.error('[Peer] Error setting local description', error);
     });
 
@@ -241,12 +279,14 @@ export class Peer {
     if (!this.instance) {
       throw new Error('[Peer] Cannot create offer before peer connection');
     }
+    this.v2Marks.mark('start-negotiation');
     const offer = await this.instance.createOffer({
       offerToReceiveAudio: true,
       offerToReceiveVideo: false,
     });
+    this.v2Marks.mark('create-offer');
 
-    await this.instance.setLocalDescription(offer).catch((error) => {
+    await this.instance.setLocalDescription(offer).then(() => this.v2Marks.mark('set-local-description')).catch((error) => {
       log.error('[Peer] Error setting local description', error);
     });
 
@@ -262,12 +302,15 @@ export class Peer {
 
     if (this.options.localStream == null) {
       this.options.localStream = await mediaDevices.getUserMedia(constraints);
+      this.v2MediaGranted = true;
+      this.v2Marks.mark('get-user-media');
     }
 
     this.options.localStream.getTracks().forEach((track) => {
       log.debug('[Peer] Adding track', track);
       this.instance?.addTrack(track, this.options.localStream!);
     });
+    this.v2Marks.mark('peer-creation-end');
 
     return this;
   };
@@ -476,9 +519,29 @@ export class Peer {
     return this.instance?.connectionState ?? null;
   };
 
+  /**
+   * Milliseconds since V2-visible ICE gathering started, or null before the
+   * first gathered candidate or gathering transition.
+   */
+  public get sinceIceGatheringStartedMs(): number | null {
+    if (this.v2IceGatheringStartedAtMs == null) return null;
+    return Math.min(Math.max(0, Date.now() - this.v2IceGatheringStartedAtMs), 2147483647);
+  }
+
+  public get iceGatheringStateName(): string | null {
+    return this.v2IceGatheringStateName;
+  }
+
   private onIceGatheringStateChange = () => {
     const iceGatheringState = this.instance?.iceGatheringState;
     log.debug('[Peer] ICE gathering state change', iceGatheringState);
+
+    if (typeof iceGatheringState === 'string' && iceGatheringState.length > 0) {
+      this.v2IceGatheringStateName = iceGatheringState.toLowerCase();
+      if (this.v2IceGatheringStateName === 'gathering') {
+        this.v2IceGatheringStartedAtMs ??= Date.now();
+      }
+    }
 
     // Report to WebRTCReporter if available
     if (this.reporter && iceGatheringState) {
@@ -499,6 +562,18 @@ export class Peer {
 
   private onIceCandidate = (ev: RTCIceCandidateEvent<'icecandidate'>) => {
     log.debug('[Peer] ICE candidate', redactSensitiveFields(ev));
+
+    if (ev.candidate) {
+      // V2 telemetry observes every gathered candidate, signaled or not.
+      this.v2IceGatheringStartedAtMs ??= Date.now();
+      this.v2Marks.mark('ice-gathering-started');
+      this.v2Marks.mark('first-candidate');
+      const line = String((ev.candidate as unknown as TrickleIceCandidate).candidate ?? '');
+      if (/ typ (srflx|relay|prflx)\b/.test(line)) this.v2Marks.mark('first-non-host-candidate');
+      this.onV2LocalCandidate?.(ev.candidate as unknown as TrickleIceCandidate);
+    } else {
+      this.v2Marks.mark('ice-gathering-completed');
+    }
 
     // Report to WebRTCReporter if available
     if (this.reporter && ev.candidate) {
@@ -525,7 +600,10 @@ export class Peer {
   };
 
   private onIceCandidateError = (event: RTCIceCandidateEvent<'icecandidateerror'>) => {
-    log.error('[Peer] ICE candidate error', event);
+    // JS BaseCall/native Peer: the line starts with "ICE candidate error" so the report files
+    // it under the ice_candidate_error log category.
+    const failure = event as unknown as { errorCode?: number; errorText?: string; url?: string };
+    log.debug(`ICE candidate error: ${failure?.errorCode ?? ''} ${(failure?.errorText ?? '').slice(0, 256)} ${failure?.url ?? ''}`.trim());
   };
 
   private getIceServersInternal() {
@@ -543,6 +621,7 @@ export class Peer {
 
   private onTrackEvent = (event: RTCTrackEvent<'track'>) => {
     log.debug('[Peer] Remote track event', event);
+    this.v2Marks.mark('first-remote-media-track');
     if (event.streams && event.streams.length > 0) {
       this.options.remoteStream = event.streams[0];
     }
@@ -555,7 +634,8 @@ export class Peer {
 
   private onSignalingStateChange = () => {
     const signalingState = this.instance?.signalingState;
-    log.debug('[Peer] Signaling state change', signalingState);
+    // JS Peer.handleSignalingStateChangeEvent logs this at info.
+    log.info('[Peer] Signaling state change', signalingState);
 
     // Report to WebRTCReporter if available
     if (this.reporter && signalingState) {
@@ -584,9 +664,18 @@ export class Peer {
 
     // Feed the signaling health monitor (VSDK-679)
     if (iceConnectionState) {
+      if (iceConnectionState === 'checking') this.v2Marks.mark('cr2-ice-checking');
+      if (iceConnectionState === 'connected' || iceConnectionState === 'completed') this.v2Marks.mark('ice-connected');
       this.onIceStateChange?.(iceConnectionState);
     }
+    this.notifyV2PeerStateChange();
   };
+
+  private notifyV2PeerStateChange(): void {
+    try {
+      this.onV2PeerStateChange?.();
+    } catch { /* reporting never affects the call */ }
+  }
 
   private onConnectionStateChange = () => {
     const connectionState = this.instance?.connectionState;
@@ -595,7 +684,10 @@ export class Peer {
     // Feed the signaling health monitor (VSDK-679): peer connection
     // failures must trigger recovery even when ICE still reports connected.
     if (connectionState) {
+      if (connectionState === 'connecting') this.v2Marks.mark('cr2-peer-connecting');
+      if (connectionState === 'connected') this.v2Marks.mark('dtls-connected');
       this.onPeerConnectionStateChange?.(connectionState);
     }
+    this.notifyV2PeerStateChange();
   };
 }

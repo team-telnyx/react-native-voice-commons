@@ -1,0 +1,12 @@
+// Private local test app only. Existing RN host supplies cached Gradle/RN/Nitro
+// tooling, while all probe code and generated bundle stay in this companion.
+def companion = System.getenv('TELNYX_V2_RN_COMPANION')
+if (!companion) throw new GradleException('Set TELNYX_V2_RN_COMPANION to the local companion root')
+def host = System.getenv('TELNYX_V2_RN_HOST')
+if (!host) throw new GradleException('Set TELNYX_V2_RN_HOST to the existing RN host checkout')
+settingsEvaluated { settings ->
+  if (settings.rootDir.canonicalPath != new File(host, 'android').canonicalPath) return
+  settings.include(':telnyx-v2', ':v2-runtime-probe')
+  settings.project(':telnyx-v2').projectDir = new File(companion, 'android')
+  settings.project(':v2-runtime-probe').projectDir = new File(companion, 'tests/runtime/android')
+}
