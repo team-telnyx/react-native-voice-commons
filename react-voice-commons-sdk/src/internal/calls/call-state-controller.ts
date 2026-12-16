@@ -453,8 +453,6 @@ export class CallStateController {
       'isReattached:',
       isReattached
     );
-    console.log('CallStateController: TelnyxCall object:', telnyxCall);
-    console.log('CallStateController: Invite message:', inviteMsg);
 
     // For reattached calls, remove existing call and create new one
     if (isReattached && this._callMap.has(callId)) {

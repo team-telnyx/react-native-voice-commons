@@ -19,8 +19,7 @@
     "module": "commonjs",
     "baseUrl": ".",
     "paths": {
-      "@telnyx/react-native-voice-sdk": ["./src/types/telnyx-sdk"],
-      "react-native-encrypted-storage": ["./src/types/react-native-encrypted-storage"]
+      "@telnyx/react-native-voice-sdk": ["./src/types/telnyx-sdk"]
     }
   },
   "include": ["src/**/*"],

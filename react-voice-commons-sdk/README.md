@@ -310,25 +310,52 @@ The SDK persists this setting for incoming FCM pushes. If the resource is missin
 
 ### Automatic Storage & Reconnection
 
-The library automatically stores authentication data securely for seamless reconnection. **You don't need to manually manage these storage keys** - the library handles everything internally.
+The library automatically saves authentication data on the device for seamless reconnection. It is stored unencrypted in the app's private storage. **You don't need to manually manage these storage keys** - the library handles everything internally.
 
 ### Internal Storage (Managed Automatically)
 
-The SIP username, SIP password, credential token and push token are stored in encrypted storage, never plain AsyncStorage: on iOS through the SDK's own Keychain bridge, which stores items with the After First Unlock accessibility class so a PushKit cold-start can read the stored login and answer an incoming call while the device is locked, and on Android through the SDK's own fail-closed `EncryptedSharedPreferences` bridge (over the same prefs file as `react-native-encrypted-storage`, so values written by it stay readable). When the bridge is not linked, the SDK falls back to `react-native-encrypted-storage` (EncryptedSharedPreferences backed by the Android Keystore). Values stored by earlier versions are migrated to the encrypted store on the first read or write, and their plain AsyncStorage copies are deleted. If no secure backend is available, credentials are not persisted at all and a warning is logged once — they are never written back to plain storage.
+The library uses these AsyncStorage keys internally:
 
-Because `react-native-encrypted-storage` silently uses ordinary `SharedPreferences` when it cannot initialize `EncryptedSharedPreferences` — which happens, for example, when Auto Backup restores its prefs file without the Android Keystore key — keep `RN_ENCRYPTED_STORAGE_SHARED_PREF` out of Auto Backup and device transfer. The demo app does this by shipping with `android:allowBackup="false"`; host apps with backup enabled must exclude that file from their `fullBackupContent` and `dataExtractionRules` rules.
-
-The library keeps these non-secret keys in plain AsyncStorage:
-
-- `@telnyx_secure_creds_installed` - install marker that lets the load path tell a same-installation read from a reinstall (a reinstall's retained Keychain credentials are purged, not silently reconnected)
-- `@use_trickle_ice` - whether ICE candidates are sent trickle-style
+- `@telnyx_username` - SIP username (credential auth)
+- `@telnyx_password` - SIP password (credential auth)
+- `@credential_token` - JWT authentication token (token auth)
+- `@push_token` - Push notification device token
 - `@push_when_active` - Whether the device remains eligible for PushKit calls while connected
-- `@enable_missed_call_notifications` - missed call notification preference
-- `@enable_quality_metrics` - call quality metrics preference
-- `@ice_servers` - custom ICE server configuration
-- `@telnyx_signaling_environment` - selected signaling environment
 
 **Note**: These are managed automatically by the library. You only need to call `login()` once, and the library will handle storage and future reconnections.
+
+**Android backups**: these values are not encrypted, so keep them out of Android backups and device transfers. Either set `android:allowBackup="false"`, or exclude both files in your backup rules. On Android 12 and higher, some devices still allow device transfers when `allowBackup` is `false`, so add the `dataExtractionRules` in either case.
+
+```xml
+<!-- res/xml/telnyx_voice_data_extraction_rules.xml (Android 12 and higher) -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="database" path="RKStorage" />
+        <exclude domain="database" path="RKStorage-journal" />
+        <exclude domain="database" path="RKStorage-wal" />
+        <exclude domain="database" path="RKStorage-shm" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
+        <exclude domain="database" path="RKStorage" />
+        <exclude domain="database" path="RKStorage-journal" />
+        <exclude domain="database" path="RKStorage-wal" />
+        <exclude domain="database" path="RKStorage-shm" />
+    </device-transfer>
+</data-extraction-rules>
+```
+
+For Android 11 and lower, put the same `<exclude>` lines in a `<full-backup-content>` file. Then reference both files in `AndroidManifest.xml`:
+
+```xml
+<application
+    android:fullBackupContent="@xml/telnyx_voice_backup_rules"
+    android:dataExtractionRules="@xml/telnyx_voice_data_extraction_rules"
+    ... >
+```
+
+`RKStorage` is the AsyncStorage database, so this also keeps your app's own AsyncStorage data out of backups.
 
 ### Auto-Reconnection
 
@@ -353,57 +380,15 @@ if (!success) {
 
 ### Manual Storage Management (Advanced Use Only)
 
-If you need to clear stored authentication data manually (for example when implementing a "logout" feature that clears all stored data), call the `clearStoredCredentials()` method on the `TelnyxVoipClient`:
+If you need to clear stored authentication data, for example when a user signs out, call `clearStoredCredentials()`:
 
 ```tsx
-// Deletes the encrypted credential copies (iOS Keychain / Android
-// EncryptedSharedPreferences) plus any legacy plain-AsyncStorage copies of
-// the SIP username, SIP password, credential token and push token.
+await client.logout();
+// Deletes the saved SIP login, credential token and push token
 await client.clearStoredCredentials();
 ```
 
-Credentials no longer live in plain AsyncStorage, so removing those keys alone is not enough — `loginFromStoredConfig()` and the push-notification flow read the encrypted copies and would still reconnect with the stored account. `logout()` disconnects without touching stored credentials; call `clearStoredCredentials()` as well when the account should be forgotten.
-
-**Important**: This is typically not needed. The library manages authentication storage automatically.
-
-### Android Native Storage & Backups
-
-On Android the library's pending push payload, its pending push action label, and the native `voip_token` / `pending_voip_push` entries are stored in an encrypted `SharedPreferences` file (`telnyx_voice_secure_prefs.xml`) rather than as plaintext in `SharedPreferences`; the pending action label and its payload are written together in a single transaction so a crash can never pair one action with another call's metadata. On Android 6.0 (API 23) and above the file is protected by a non-exportable Android Keystore master key. On API 21–22 the AndroidX `security-crypto` library does not use AndroidKeyStore, so the at-rest protection there is not hardware-backed. If the secure store cannot be decrypted, the library recreates it automatically — a push token is simply re-issued by the next refresh, so encrypted storage keeps working after a restore.
-
-Note that the FCM push notification device token used by the JavaScript login flow is a different storage surface: it is written as `@push_token` in AsyncStorage (`telnyx-voip-client.ts`) and is not covered by this library's native encrypted store. Encrypting that value is tracked as separate work; this section covers the library's native keys only.
-
-On API 23+ the Keystore master key is never included in Android backups or device transfers, and the XML exclusions below cover Android's Auto Backup (cloud backup and device transfer), which is available from API 23 (`full-backup-content` for API 23–30, the `dataExtractionRules` shown for API 31+). On API 21–22 Auto Backup does not exist and those XML rules do not apply — `allowBackup` also permits full-system/ADB backup there that the rules cannot restrict, so set `android:allowBackup="false"` on API 21–22 (as the demo app does) or configure a custom backup-agent policy for those versions. Either way, keep the two Telnyx prefs files excluded from backups so secrets never leave the device in the first place:
-
-```xml
-<!-- res/xml/telnyx_voice_backup_rules.xml (API < 31) -->
-<full-backup-content>
-    <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
-    <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
-</full-backup-content>
-```
-
-```xml
-<!-- res/xml/telnyx_voice_data_extraction_rules.xml (API 31+) -->
-<data-extraction-rules>
-    <cloud-backup>
-        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
-        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
-    </cloud-backup>
-    <device-transfer>
-        <exclude domain="sharedpref" path="telnyx_voice_prefs.xml" />
-        <exclude domain="sharedpref" path="telnyx_voice_secure_prefs.xml" />
-    </device-transfer>
-</data-extraction-rules>
-```
-
-Then reference both rules on the `<application>` element of `AndroidManifest.xml`:
-
-```xml
-<application
-    android:fullBackupContent="@xml/telnyx_voice_backup_rules"
-    android:dataExtractionRules="@xml/telnyx_voice_data_extraction_rules"
-    ... >
-```
+`logout()` only disconnects. Without `clearStoredCredentials()`, the SDK can still reconnect with the saved account, for example when a push arrives.
 
 ### Native Integration
 
@@ -528,7 +513,6 @@ public class AppDelegate: ExpoAppDelegate, PKPushRegistryDelegate {
    ```
 
 4. **Configure Firebase for Android**:
-
    - Download the `google-services.json` file from your Firebase project
    - Place it in the root directory of the project
 
