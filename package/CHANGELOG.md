@@ -1,5 +1,23 @@
 # CHANGELOG.md
 
+## [1.3.0] (2026-12-15)
+
+### Enhancement
+
+- Add the `telnyx.call.outboundAudioStalled` call event. It fires when an active, unmuted call keeps receiving audio but stops sending any, for example when the microphone stops capturing. The payload has `attempt`, `packetsSent` and `packetsReceived`. It fires at most three times each time the call becomes active, and is also recorded in the call report. `@telnyx/react-voice-commons-sdk` 1.3.0 uses it to restart audio on iOS.
+- Export `OutboundAudioMonitor` and the `OutboundAudioStall` and `AudioPacketCounts` types.
+
+### Security
+
+- Redact SIP passwords, login tokens and ICE credentials from debug logs, including signaling messages that can't be parsed.
+- Print the `RELEASE DEBUG` console logs only in development builds. They included push payloads and the WebSocket URL with its `voice_sdk_id`.
+
+### Bug Fixing
+
+- Keep push details with the push they belong to. A login no longer reuses the `voice_sdk_id`, call ID or payload of an earlier push, and these are cleared when the push flow completes, login fails or the client disconnects.
+- Send `attach_call` only when logging in for a push or reconnecting, and the previous `sessid` only when reconnecting. Every login used to send `attach_call`, so a fresh login could ask for calls from an unrelated session.
+- Ignore a login response that arrives after the login was canceled.
+
 ## [1.2.1] (2026-11-10)
 
 ### Bug Fixing
