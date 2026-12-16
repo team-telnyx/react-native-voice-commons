@@ -9,6 +9,7 @@
 ### Security
 
 - Roll back the encrypted storage added in 1.3.0, on iOS and Android. As in 1.2.2, the SIP login, tokens and Android push details are saved unencrypted in the app's private storage. Encryption will return in a later release.
+- Stop printing the SIP password to the app's logs on every incoming call. Change the password if you have shared logs from an earlier version.
 
 ### Upgrade Steps
 
