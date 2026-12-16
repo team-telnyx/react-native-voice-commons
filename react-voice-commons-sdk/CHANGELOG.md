@@ -1,5 +1,22 @@
 # CHANGELOG.md
 
+## Unreleased
+
+### Bug Fixing
+
+- Fix incoming calls that rang but never connected on iOS in 1.3.0. The SDK deleted its own saved login the first time it needed it, so it could not reconnect when a call was accepted from the background.
+
+### Security
+
+- Roll back the encrypted storage added in 1.3.0, on iOS and Android. As in 1.2.2, the SIP login, tokens and Android push details are saved unencrypted in the app's private storage. Encryption will return in a later release.
+
+### Upgrade Steps
+
+- Users who signed in on 1.3.0 need to sign in once more, because this version can't read the login that 1.3.0 saved.
+- Run `pod install`, then rebuild the iOS and Android apps.
+- `react-native-encrypted-storage` is no longer needed. You can remove it if your app doesn't use it.
+- `TelnyxVoipClient.clearStoredCredentials()`, added in 1.3.0, is removed. To delete the saved login, remove the storage keys listed in the README.
+
 ## [1.3.0] (2026-12-15)
 
 ### Upgrade Steps
