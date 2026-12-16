@@ -116,6 +116,12 @@ export declare class CallReportV2Telemetry {
   private correlationSources;
   /** B3: a microphone denial observed before the owner existed, reported once it does. */
   private pendingMicrophoneDenial;
+  /** Call ids whose declined-push report already ran in this runtime, bounded. */
+  private declinedPushCalls;
+  /** Declines observed before the owner existed, reported by the receipt replay. */
+  private pendingDeclinedPushCalls;
+  /** Bounds an id-keyed registry so bursts cannot grow without limit. */
+  private rememberBounded;
   /**
    * B3: the Android RECORD_AUDIO gate refused the microphone, so the SDK never ran
    * getUserMedia. Reported like JS `media_permission` for a refused request:
@@ -124,6 +130,22 @@ export declare class CallReportV2Telemetry {
    */
   noteMicrophoneDenied(): Promise<void>;
   private reportMicrophoneDenied;
+  /**
+   * Reports a Decline tapped on the notification for a call the SDK never
+   * attached to. The Android notification action resolves the decline natively
+   * and clears the retained push flow before JS runs, so no JS call exists to
+   * carry the record: the call closes with one inbound `call_started` (shared
+   * with the missed-call replay, deduped by its durable marker) and one
+   * terminal `call_ended` classified the way the SDK classifies a declined
+   * pre-answer call — reason rejected, cause USER_BUSY/17, answered false. The
+   * push correlation comes from the delivery registry when it knows the call;
+   * otherwise it stays absent. Observed before the reporting owner exists,
+   * the record waits for the session's receipt replay.
+   */
+  noteDeclinedPushCall(callId: string | undefined | null): Promise<void>;
+  private reportDeclinedPushCall;
+  /** Reports every decline observed before the owner existed, in receipt order. */
+  private flushPendingDeclinedPushCalls;
   /** Installs the durable push correlation sources (native receipts). */
   setPushCorrelationSources(sources: PushCorrelationSources): void;
   /** Remembers a push's genuine OS-callback arrival time, bounded like the deliveries. */

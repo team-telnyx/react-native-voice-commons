@@ -14,6 +14,9 @@ import {
 let sharedBackgroundClient: TelnyxVoipClient | null = null;
 let sharedBackgroundDisposePromise: Promise<void> | null = null;
 
+/** Native push flows expire after 10 minutes; the decline report follows them. */
+const PENDING_CALL_ACTION_MAX_AGE_MS = 10 * 60 * 1000;
+
 const disposeSharedBackgroundClient = async (
   log: (message: string, ...args: any[]) => void,
   expectedClient?: TelnyxVoipClient
@@ -433,6 +436,28 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
         return { pushData: null, earlyReturn: true };
       }
 
+      // Call Report V2: a Decline tapped on the Android notification resolves
+      // the call natively — the push-lease design clears the retained push flow
+      // before JS runs, so no JS call exists to carry the record. When no live
+      // call matches the action, the declined push call closes here, under the
+      // call id the notification action carried, within the native push-flow
+      // retention window (10 minutes) so an abandoned action is never
+      // resurrected as a report. A live call (the immediate event already hung
+      // it up) keeps its own real records instead.
+      if (pendingCallAction?.action === 'reject' && pendingCallAction.callId) {
+        const liveCall = voipClient.currentCalls.find(
+          (call) => call.callId === pendingCallAction.callId
+        );
+        const actionAgeMs = pendingCallAction.timestamp
+          ? Date.now() - pendingCallAction.timestamp
+          : 0;
+        if (!liveCall && actionAgeMs <= PENDING_CALL_ACTION_MAX_AGE_MS) {
+          log('Reporting declined push call from notification action:', pendingCallAction.callId);
+          void voipClient.callReportV2.noteDeclinedPushCall(pendingCallAction.callId);
+        }
+        await VoicePnBridge.clearPendingCallAction();
+      }
+
       // Check for regular push notification data
       const pendingAction = await VoicePnBridge.getPendingPushAction();
       log('Raw pending action response:', pendingAction);
@@ -820,6 +845,14 @@ const TelnyxVoiceAppComponent: React.FC<TelnyxVoiceAppProps> = ({
               targetCall.hangup().catch((error) => {
                 log(`Error ending call ${event.callId}:`, error);
               });
+              // The live call fulfilled the action itself; the stored action
+              // must not be re-read later as a declined push call.
+              void VoicePnBridge.clearPendingCallAction().catch(() => undefined);
+            } else if (event.action === 'reject') {
+              // Call Report V2: a Decline for a call the SDK never attached to
+              // (the push flow was cleared natively before JS ran) closes here.
+              log(`Reporting declined push call for callId: ${event.callId}`);
+              void voipClient.callReportV2.noteDeclinedPushCall(event.callId);
             } else {
               log(`No active call found with ID ${event.callId}`);
             }

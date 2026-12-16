@@ -221,6 +221,17 @@ export class CallReportV2Telemetry {
   private correlationSources: PushCorrelationSources = {};
   /** B3: a microphone denial observed before the owner existed, reported once it does. */
   private pendingMicrophoneDenial: string | null = null;
+  /** Call ids whose declined-push report already ran in this runtime, bounded. */
+  private declinedPushCalls = new Map<string, number>();
+  /** Declines observed before the owner existed, reported by the receipt replay. */
+  private pendingDeclinedPushCalls: string[] = [];
+
+  /** Bounds an id-keyed registry so bursts cannot grow without limit. */
+  private rememberBounded(map: Map<string, number>, callId: string): void {
+    if (map.has(callId)) return;
+    if (map.size >= 64) map.delete(map.keys().next().value!);
+    map.set(callId, Date.now());
+  }
 
   /**
    * B3: the Android RECORD_AUDIO gate refused the microphone, so the SDK never ran
@@ -247,6 +258,61 @@ export class CallReportV2Telemetry {
       });
     } catch {
       // Reporting never affects the call flow.
+    }
+  }
+
+  /**
+   * Reports a Decline tapped on the notification for a call the SDK never
+   * attached to. The Android notification action resolves the decline natively
+   * and clears the retained push flow before JS runs, so no JS call exists to
+   * carry the record: the call closes with one inbound `call_started` (shared
+   * with the missed-call replay, deduped by its durable marker) and one
+   * terminal `call_ended` classified the way the SDK classifies a declined
+   * pre-answer call — reason rejected, cause USER_BUSY/17, answered false. The
+   * push correlation comes from the delivery registry when it knows the call;
+   * otherwise it stays absent. Observed before the reporting owner exists,
+   * the record waits for the session's receipt replay.
+   */
+  async noteDeclinedPushCall(callId: string | undefined | null): Promise<void> {
+    if (!callId || this.declinedPushCalls.has(callId)) return;
+    this.rememberBounded(this.declinedPushCalls, callId);
+    const client = this.owner;
+    if (!client) {
+      if (!this.pendingDeclinedPushCalls.includes(callId)) {
+        this.pendingDeclinedPushCalls.push(callId);
+      }
+      return;
+    }
+    await this.reportDeclinedPushCall(client, callId);
+  }
+
+  private async reportDeclinedPushCall(client: CallReportV2Client, callId: string): Promise<void> {
+    const pushId = this.deliveryForCallId(callId)?.pushId;
+    await this.beginMissedCallStart(callId, pushId);
+    try {
+      const callHandle = await client.beginCall(callId);
+      await client.reportCallEndedWithCause({
+        callHandle,
+        reason: 'rejected',
+        lastState: 'ringing',
+        answered: false,
+        durationMs: 0,
+        cause: 'USER_BUSY',
+        causeCode: 17,
+      });
+    } catch {
+      // A missing native bridge or a rejected terminal fact degrades to no V2.
+    }
+  }
+
+  /** Reports every decline observed before the owner existed, in receipt order. */
+  private async flushPendingDeclinedPushCalls(): Promise<void> {
+    const owner = this.owner;
+    if (!owner) return;
+    const pending = this.pendingDeclinedPushCalls;
+    this.pendingDeclinedPushCalls = [];
+    for (const callId of pending) {
+      await this.reportDeclinedPushCall(owner, callId);
     }
   }
 
@@ -527,6 +593,7 @@ export class CallReportV2Telemetry {
       }
     }
     await this.replayPendingCallCleanups();
+    await this.flushPendingDeclinedPushCalls();
   }
 
   /**
